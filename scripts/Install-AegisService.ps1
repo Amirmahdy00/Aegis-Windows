@@ -48,7 +48,6 @@ if ($LASTEXITCODE -ne 0) { throw "Could not set the service description." }
 & sc.exe failure $serviceName "reset= 86400" "actions= restart/5000/restart/15000/restart/60000"
 if ($LASTEXITCODE -ne 0) { throw "Could not configure service recovery actions." }
 
-Set-Service -Name $serviceName -StartupType Automatic
 Start-Service -Name $serviceName
 (Get-Service -Name $serviceName).WaitForStatus("Running", [TimeSpan]::FromSeconds(30))
 
