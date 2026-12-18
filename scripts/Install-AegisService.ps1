@@ -58,11 +58,10 @@ $serviceExecutable = Join-Path $serviceDirectory "Aegis.Service.exe"
 $agentExecutable = Join-Path $agentDirectory "Aegis.ActivityAgent.exe"
 
 if ($null -eq $existing) {
-    & sc.exe create $serviceName "binPath= `"$serviceExecutable`"" "start= delayed-auto" "DisplayName= $displayName"
-    if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed with exit code $LASTEXITCODE." }
+    New-Service -Name $serviceName -BinaryPathName "`"$serviceExecutable`"" -DisplayName $displayName -StartupType Automatic | Out-Null
 }
 else {
-    & sc.exe config $serviceName "binPath= `"$serviceExecutable`"" "start= delayed-auto" "DisplayName= $displayName"
+    & sc.exe config $serviceName binPath= "`"$serviceExecutable`"" start= auto DisplayName= "$displayName"
     if ($LASTEXITCODE -ne 0) { throw "sc.exe config failed with exit code $LASTEXITCODE." }
 }
 
@@ -70,7 +69,7 @@ else {
 if ($LASTEXITCODE -ne 0) { throw "Could not set the service description." }
 
 # Restart after an unexpected service failure: 5 s, then 15 s, then 60 s.
-& sc.exe failure $serviceName "reset= 86400" "actions= restart/5000/restart/15000/restart/60000"
+& sc.exe failure $serviceName reset= 86400 actions= restart/5000/restart/15000/restart/60000
 if ($LASTEXITCODE -ne 0) { throw "Could not configure service recovery actions." }
 
 # Start the per-user agent at each user's interactive logon. It runs unelevated.
