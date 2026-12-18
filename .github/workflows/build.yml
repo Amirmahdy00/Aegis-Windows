@@ -64,5 +64,6 @@ jobs:
           path: |
             src/Aegis.Service/bin/Release/net10.0-windows/
             src/Aegis.UI/bin/Release/net10.0-windows/
+            src/Aegis.ActivityAgent/bin/Release/net10.0-windows/
           if-no-files-found: error
           retention-days: 14
