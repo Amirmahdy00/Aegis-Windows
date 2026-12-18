@@ -1,8 +1,10 @@
 using System.Collections.ObjectModel;
 using System.IO;
 using System.IO.Pipes;
+using System.Text;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Data;
 using Aegis.Core;
 
 namespace Aegis.UI;
@@ -10,15 +12,19 @@ namespace Aegis.UI;
 public partial class MainWindow : Window
 {
     private readonly ObservableCollection<ApplicationEntry> _applications = new();
+    private readonly ICollectionView _applicationView;
 
     public MainWindow()
     {
         InitializeComponent();
 
         var profile = ProtectionProfile.Default;
-        ProfileSummaryText.Text = $"{profile.Scope} • {profile.Intensity} • {profile.BrowserMode} browser mode";
+        ProfileSummaryText.Text = $" {profile.Scope} • {profile.Intensity} • {profile.BrowserMode} browser mode";
 
-        ApplicationsGrid.ItemsSource = _applications;
+        _applicationView = CollectionViewSource.GetDefaultView(_applications);
+        _applicationView.Filter = MatchesApplicationSearch;
+        ApplicationsGrid.ItemsSource = _applicationView;
+
         RefreshApplicationCatalog();
         Loaded += MainWindow_Loaded;
     }
@@ -26,6 +32,19 @@ public partial class MainWindow : Window
     private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
         await SyncSelectionWithServiceAsync(showErrors: false);
+    }
+
+    private bool MatchesApplicationSearch(object item)
+    {
+        if (item is not ApplicationEntry application)
+            return false;
+
+        var query = ApplicationSearchTextBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(query))
+            return true;
+
+        return application.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+               application.ExecutablePath.Contains(query, StringComparison.OrdinalIgnoreCase);
     }
 
     private void RefreshApplicationCatalog()
@@ -45,6 +64,7 @@ public partial class MainWindow : Window
                 _applications.Add(application);
             }
 
+            _applicationView.Refresh();
             UpdateCatalogStatus();
         }
         catch (Exception)
@@ -56,7 +76,14 @@ public partial class MainWindow : Window
     private void UpdateCatalogStatus()
     {
         var selectedCount = _applications.Count(item => item.IsSelected);
-        CatalogStatusText.Text = $"{_applications.Count} found • {selectedCount} selected";
+        var visibleCount = _applicationView.Cast<ApplicationEntry>().Count();
+        CatalogStatusText.Text = $"{visibleCount} shown / {_applications.Count} found • {selectedCount} selected";
+    }
+
+    private void ApplicationSearchTextBox_TextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
+    {
+        _applicationView.Refresh();
+        UpdateCatalogStatus();
     }
 
     private void RefreshApplicationsButton_Click(object sender, RoutedEventArgs e)
@@ -108,10 +135,13 @@ public partial class MainWindow : Window
                 PipeDirection.InOut,
                 PipeOptions.Asynchronous);
 
-            await pipe.ConnectAsync(2000);
+            await pipe.ConnectAsync(5000);
 
-            using var writer = new StreamWriter(pipe) { AutoFlush = true };
-            using var reader = new StreamReader(pipe);
+            using var writer = new StreamWriter(
+                pipe, new UTF8Encoding(false), 1024, leaveOpen: true) { AutoFlush = true };
+            using var reader = new StreamReader(
+                pipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: true,
+                bufferSize: 1024, leaveOpen: true);
 
             var payload = JsonSerializer.Serialize(selectedPaths);
             var command = $"{ServiceProtocol.SetApplicationsCommand} {payload}";
@@ -178,10 +208,13 @@ public partial class MainWindow : Window
                 PipeDirection.InOut,
                 PipeOptions.Asynchronous);
 
-            await pipe.ConnectAsync(2000);
+            await pipe.ConnectAsync(5000);
 
-            using var writer = new StreamWriter(pipe) { AutoFlush = true };
-            using var reader = new StreamReader(pipe);
+            using var writer = new StreamWriter(
+                pipe, new UTF8Encoding(false), 1024, leaveOpen: true) { AutoFlush = true };
+            using var reader = new StreamReader(
+                pipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: true,
+                bufferSize: 1024, leaveOpen: true);
 
             await writer.WriteLineAsync(ServiceProtocol.StatusCommand);
             var response = await reader.ReadLineAsync();
