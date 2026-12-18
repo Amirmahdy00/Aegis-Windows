@@ -57,6 +57,9 @@ jobs:
       - name: Build browser activity agent
         run: dotnet build src/Aegis.ActivityAgent/Aegis.ActivityAgent.csproj --configuration Release
 
+      - name: Run browser catalog smoke tests
+        run: dotnet run --project tests/Aegis.ActivityAgent.SmokeTests/Aegis.ActivityAgent.SmokeTests.csproj --configuration Release
+
       - name: Publish Windows service
         run: dotnet publish src/Aegis.Service/Aegis.Service.csproj --configuration Release --self-contained false --output artifacts/publish/Aegis.Service
 
