@@ -54,6 +54,9 @@ jobs:
       - name: Build WPF application
         run: dotnet build src/Aegis.UI/Aegis.UI.csproj --configuration Release
 
+      - name: Build browser activity agent
+        run: dotnet build src/Aegis.ActivityAgent/Aegis.ActivityAgent.csproj --configuration Release
+
       - name: Upload build output
         uses: actions/upload-artifact@v4
         with:
