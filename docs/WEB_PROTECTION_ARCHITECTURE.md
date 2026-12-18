@@ -33,7 +33,7 @@ Do not install a global keyboard hook or record keystrokes. Use foreground-windo
 A lightweight per-user component is responsible for:
 
 - Detecting the foreground window and resolving its owning process.
-- Identifying browser executables using the Windows StartMenuInternet registration catalog (HKCU/HKLM, 32-bit/64-bit registry views) plus a maintained fallback list of common browser process names.
+- Identifying browser executables using the Windows StartMenuInternet registration catalog (HKCU/HKLM, 32-bit/64-bit registry views), a maintained fallback list of common browser process names, and cached ProductName/FileDescription/CompanyName metadata for unregistered portable browsers.
 - Checking the last-input idle duration.
 - Sending only state transitions (BrowserActive, BrowserInactive) to the Windows service over an authenticated, ACL-restricted IPC channel.
 - Sleeping or using a low-frequency check when no browser process is present; avoiding continuous polling when no browser is open.
@@ -94,4 +94,4 @@ No enforcement technology is selected as production-ready by this design note. A
 
 ## Current status
 
-The browser activity agent and its named-pipe service integration are implemented as a prototype. Browser identity uses registered StartMenuInternet entries plus a fallback list of common browsers; portable browsers that are not registered and are not in the fallback list may not be detected. Runtime testing is still required. No browser-domain enforcement, WFP filter, DNS interception, or URL/content blocking is implemented yet.
+The browser activity agent and its named-pipe service integration are implemented as a prototype. Browser identity uses registered StartMenuInternet entries, common process names, and a 15-minute-cached executable metadata heuristic for unregistered portable apps. Apps with absent or generic version metadata may still be missed, so runtime coverage is not guaranteed. Runtime testing is still required. No browser-domain enforcement, WFP filter, DNS interception, or URL/content blocking is implemented yet.
