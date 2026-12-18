@@ -240,9 +240,18 @@ internal sealed class WindowCaptureSession : IDisposable
             Direct3D11CaptureFrame? frame = null;
             try
             {
-                // Always drain the frame pool, even when this frame is outside the
-                // configured sampling interval. Otherwise the bounded pool can fill.
-                frame = sender.TryGetNextFrame();
+                // Drain pending frames and keep only the newest one. This avoids
+                // analyzing stale content if the callback was delayed or coalesced.
+                while (true)
+                {
+                    var nextFrame = sender.TryGetNextFrame();
+                    if (nextFrame is null)
+                        break;
+
+                    frame?.Dispose();
+                    frame = nextFrame;
+                }
+
                 if (frame is null)
                     return;
 
