@@ -63,6 +63,14 @@ Run PowerShell as Administrator from the extracted artifact directory:
 
 The installer copies all three components under `%ProgramFiles%\Aegis`, creates or updates the `AegisProtection` service, configures delayed automatic startup and recovery restarts, and registers the unelevated Activity Agent to start at each user's next Windows sign-in. The Agent communicates browser activity state only; it does not yet enforce domain blocking.
 
+Run the Windows runtime IPC checks from an elevated PowerShell session after installation:
+
+```powershell
+.\\scripts\\Test-AegisRuntime.ps1
+```
+
+The check verifies service startup, the read-only status command, rejection of application-selection changes from an untrusted process, and recovery after an idle IPC client. GitHub Actions also runs this check on its Windows runner and removes the temporary service afterward.
+
 Control and inspect the service:
 
 ```powershell
