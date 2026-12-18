@@ -291,8 +291,8 @@ internal sealed class WindowCaptureSession : IDisposable
                 }
             }
             catch (Exception ex) when (
-                ex is COMException or InvalidOperationException or
-                ArgumentException or OverflowException)
+                ex is COMException or InvalidOperationException or NotSupportedException or
+                ArgumentException or UnauthorizedAccessException or OverflowException)
             {
                 Trace.WriteLine($"Aegis window capture stopped after a frame error: {ex.Message}");
                 RequestStopOnce("Window capture became unavailable.");
