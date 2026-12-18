@@ -7,29 +7,34 @@ namespace Aegis.ActivityAgent;
 internal static class BrowserCatalog
 {
     private static readonly TimeSpan RefreshInterval = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan MetadataCacheLifetime = TimeSpan.FromMinutes(15);
     private static readonly object Sync = new();
     private static DateTimeOffset _lastRefreshUtc = DateTimeOffset.MinValue;
     private static HashSet<string> _registeredExecutablePaths = new(StringComparer.OrdinalIgnoreCase);
     private static HashSet<string> _registeredProcessNames = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, (bool IsBrowser, DateTimeOffset ExpiresUtc)> MetadataCache =
+        new(StringComparer.OrdinalIgnoreCase);
 
     private static readonly HashSet<string> KnownBrowserProcessNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "chrome", "msedge", "firefox", "brave", "opera", "opera_gx",
         "vivaldi", "browser", "waterfox", "librewolf", "chromium",
         "thorium", "arc", "zen", "floorp", "duckduckgo", "yandex",
-        "safari", "maxthon", "seamonkey", "palemoon", " iridium".Trim()
+        "safari", "maxthon", "seamonkey", "palemoon", "iridium", "midori"
     };
 
-    public static bool IsBrowserProcess(Process process, string executablePath)
+    private static readonly string[] BrowserMetadataTokens =
+    [
+        "web browser", "browser", "microsoft edge", "google chrome",
+        "chromium", "chrome", "firefox", "brave", "opera", "vivaldi",
+        "waterfox", "librewolf", "floorp", "duckduckgo", "yandex",
+        "pale moon", "seamonkey", "maxthon", "iridium", "midori",
+        "arc browser", "zen browser", "safari"
+    ];
+
+    public static bool IsBrowserProcess(string executablePath)
     {
         RefreshIfNeeded();
-
-        var processName = Path.GetFileNameWithoutExtension(executablePath);
-        if (KnownBrowserProcessNames.Contains(processName) ||
-            _registeredProcessNames.Contains(processName))
-        {
-            return true;
-        }
 
         string normalizedPath;
         try
@@ -41,7 +46,62 @@ internal static class BrowserCatalog
             return false;
         }
 
-        return _registeredExecutablePaths.Contains(normalizedPath);
+        var processName = Path.GetFileNameWithoutExtension(normalizedPath);
+        if (KnownBrowserProcessNames.Contains(processName) ||
+            _registeredProcessNames.Contains(processName) ||
+            _registeredExecutablePaths.Contains(normalizedPath))
+        {
+            return true;
+        }
+
+        return IsBrowserByFileMetadata(normalizedPath);
+    }
+
+    internal static bool LooksLikeBrowserMetadata(
+        string? productName,
+        string? fileDescription,
+        string? companyName)
+    {
+        var metadata = string.Join(
+            " ",
+            productName ?? string.Empty,
+            fileDescription ?? string.Empty,
+            companyName ?? string.Empty);
+
+        return BrowserMetadataTokens.Any(token =>
+            metadata.Contains(token, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool IsBrowserByFileMetadata(string executablePath)
+    {
+        lock (Sync)
+        {
+            var now = DateTimeOffset.UtcNow;
+            if (MetadataCache.TryGetValue(executablePath, out var cached) &&
+                cached.ExpiresUtc > now)
+            {
+                return cached.IsBrowser;
+            }
+
+            var isBrowser = false;
+            try
+            {
+                var version = FileVersionInfo.GetVersionInfo(executablePath);
+                isBrowser = LooksLikeBrowserMetadata(
+                    version.ProductName,
+                    version.FileDescription,
+                    version.CompanyName);
+            }
+            catch (Exception ex) when (ex is ArgumentException or
+                                       System.ComponentModel.Win32Exception or
+                                       UnauthorizedAccessException or IOException)
+            {
+                Trace.WriteLine($"Aegis could not read browser executable metadata: {ex.Message}");
+            }
+
+            MetadataCache[executablePath] = (isBrowser, now + MetadataCacheLifetime);
+            return isBrowser;
+        }
     }
 
     private static void RefreshIfNeeded()
@@ -101,8 +161,6 @@ internal static class BrowserCatalog
         catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or
                                    System.Security.SecurityException or ArgumentException)
         {
-            // Registry views can be unavailable or inaccessible on some Windows editions.
-            // Other registry views and the built-in browser identity set remain usable.
             Trace.WriteLine($"Aegis could not read the {hive}/{view} browser registration catalog: {ex.Message}");
         }
     }
