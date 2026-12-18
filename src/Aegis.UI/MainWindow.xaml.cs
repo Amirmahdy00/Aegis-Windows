@@ -139,8 +139,12 @@ public partial class MainWindow : Window
             var accepted = root.TryGetProperty("accepted", out var acceptedValue)
                 ? acceptedValue.GetInt32()
                 : selectedPaths.Length;
+            var monitoringEnabled = root.TryGetProperty("monitoringEnabled", out var monitoringValue) &&
+                                    monitoringValue.ValueKind == JsonValueKind.True;
 
-            ServiceStatusText.Text = $"Service: Running • {accepted} selected app(s) received";
+            ServiceStatusText.Text = monitoringEnabled
+                ? $"Service: Running • monitoring {accepted} selected app(s)"
+                : $"Service: Running • {accepted} saved • monitoring unavailable";
             return true;
         }
         catch (Exception ex) when (
@@ -198,9 +202,16 @@ public partial class MainWindow : Window
             var count = root.TryGetProperty("protectedApplicationCount", out var countValue)
                 ? countValue.GetInt32()
                 : 0;
+            var monitoringEnabled = root.TryGetProperty("monitoringEnabled", out var monitoringValue) &&
+                                    monitoringValue.ValueKind == JsonValueKind.True;
+            var activeCount = root.TryGetProperty("activeSelectedProcessCount", out var activeValue)
+                ? activeValue.GetInt32()
+                : 0;
 
             ServiceStatusText.Text = ok
-                ? $"Service: {state ?? "Running"} • {count} selected app(s)"
+                ? monitoringEnabled
+                    ? $"Service: {state ?? "Running"} • {count} selected • {activeCount} running"
+                    : $"Service: {state ?? "Running"} • monitoring unavailable"
                 : "Service status: rejected";
         }
         catch (TimeoutException)
