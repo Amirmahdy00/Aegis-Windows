@@ -136,5 +136,5 @@ if (failures > 0)
     return 1;
 }
 
-Console.WriteLine($"All {commandCases.Length + metadataCases.Length} browser identity smoke tests passed.");
+Console.WriteLine($"All {commandCases.Length + metadataCases.Length + searchCases.Length} browser identity and application search smoke tests passed.");
 return 0;
