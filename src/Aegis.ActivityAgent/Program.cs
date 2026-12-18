@@ -1,8 +1,10 @@
 using System.Diagnostics;
-using System.IO.Pipes;
+using System.IO;
 using System.Runtime.InteropServices;
-using System.Text.Json;
+using System.Security;
+using System.Text;
 using Aegis.Core;
+using Microsoft.Win32.SafeHandles;
 
 namespace Aegis.ActivityAgent;
 
@@ -12,25 +14,49 @@ internal static class Program
     private const uint WineventOutOfContext = 0x0000;
     private const uint WineventSkipOwnProcess = 0x0002;
     private const uint WmTimer = 0x0113;
-    private const uint ActiveTimerIntervalMilliseconds = 1000;
-    private const uint IdleTimerIntervalMilliseconds = 10_000;
-    private const uint IdleThresholdMilliseconds = 60_000;
-    private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(10);
+    private const uint WmSettingsChanged = 0x8001;
+    private const uint ActiveCheckIntervalMilliseconds = 1_000;
+    private const uint IdleCheckIntervalMilliseconds = 10_000;
+    private const uint UserIdleThresholdMilliseconds = 60_000;
 
     private static WinEventDelegate? _eventCallback;
     private static IntPtr _eventHook;
     private static UIntPtr _timerId = UIntPtr.Zero;
     private static uint _currentTimerInterval;
-    private static bool _browserActive;
-    private static int _activeBrowserProcessId;
-    private static string? _activeBrowserPath;
-    private static DateTimeOffset _lastSentUtc = DateTimeOffset.MinValue;
+    private static uint _mainThreadId;
+    private static FileSystemWatcher? _settingsWatcher;
+    private static HashSet<string> _selectedApplications = new(StringComparer.OrdinalIgnoreCase);
+    private static bool _protectionEnabled;
+    private static bool _applicationActive;
+    private static int _activeProcessId;
+    private static string? _activeExecutablePath;
 
     [STAThread]
-    private static void Main()
+    private static int Main(string[] args)
     {
         if (!OperatingSystem.IsWindows())
-            return;
+            return 1;
+
+        if (args.Any(argument =>
+                string.Equals(argument, "--self-test", StringComparison.OrdinalIgnoreCase)))
+        {
+            return RunSelfTest();
+        }
+
+        _mainThreadId = GetCurrentThreadId();
+        ReloadSettings();
+
+        Directory.CreateDirectory(AegisSettingsStore.SettingsDirectory);
+        _settingsWatcher = new FileSystemWatcher(
+            AegisSettingsStore.SettingsDirectory,
+            Path.GetFileName(AegisSettingsStore.SettingsPath))
+        {
+            NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
+            EnableRaisingEvents = true
+        };
+        _settingsWatcher.Changed += OnSettingsFileChanged;
+        _settingsWatcher.Created += OnSettingsFileChanged;
+        _settingsWatcher.Renamed += OnSettingsFileRenamed;
 
         _eventCallback = OnForegroundChanged;
         _eventHook = SetWinEventHook(
@@ -45,17 +71,30 @@ internal static class Program
         if (_eventHook == IntPtr.Zero)
         {
             Trace.WriteLine("Aegis Activity Agent could not register the foreground-window event hook.");
-            return;
+            _settingsWatcher.Dispose();
+            return 2;
         }
 
         try
         {
-            EvaluateForegroundBrowser();
-            while (GetMessage(out var message, IntPtr.Zero, 0, 0) > 0)
+            EvaluateForegroundApplication();
+
+            while (true)
             {
+                var messageResult = GetMessage(out var message, IntPtr.Zero, 0, 0);
+                if (messageResult <= 0)
+                    break;
+
                 if (message.Message == WmTimer)
                 {
-                    EvaluateForegroundBrowser();
+                    EvaluateForegroundApplication();
+                    continue;
+                }
+
+                if (message.Message == WmSettingsChanged)
+                {
+                    ReloadSettings();
+                    EvaluateForegroundApplication();
                     continue;
                 }
 
@@ -65,10 +104,64 @@ internal static class Program
         }
         finally
         {
-            SetBrowserActive(false, 0, null);
+            SetApplicationActive(false, 0, null);
             DisableTimer();
             UnhookWinEvent(_eventHook);
+            _settingsWatcher.Dispose();
         }
+
+        return 0;
+    }
+
+    private static int RunSelfTest()
+    {
+        try
+        {
+            var settings = AegisSettingsStore.Load();
+            _ = AegisSettingsStore.Normalize(settings);
+            Trace.WriteLine(
+                $"Aegis Activity Agent self-test passed. Selected applications: {settings.ProtectedApplicationPaths.Length}.");
+            return 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+                                   JsonException or ArgumentException or SecurityException)
+        {
+            Trace.WriteLine($"Aegis Activity Agent self-test failed: {ex}");
+            return 3;
+        }
+    }
+
+    private static void ReloadSettings()
+    {
+        try
+        {
+            var settings = AegisSettingsStore.Load();
+            _selectedApplications = new HashSet<string>(
+                settings.ProtectedApplicationPaths,
+                StringComparer.OrdinalIgnoreCase);
+            _protectionEnabled = settings.ProtectionEnabled;
+
+            Trace.WriteLine(
+                $"Aegis Activity Agent loaded {_selectedApplications.Count} selected application(s).");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+                                   JsonException or ArgumentException or SecurityException)
+        {
+            // Invalid or unreadable settings must never broaden protection to other apps.
+            _selectedApplications = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            _protectionEnabled = false;
+            Trace.WriteLine($"Aegis could not read local settings; protection is inactive: {ex.Message}");
+        }
+    }
+
+    private static void OnSettingsFileChanged(object sender, FileSystemEventArgs e)
+    {
+        PostThreadMessage(_mainThreadId, WmSettingsChanged, UIntPtr.Zero, IntPtr.Zero);
+    }
+
+    private static void OnSettingsFileRenamed(object sender, RenamedEventArgs e)
+    {
+        PostThreadMessage(_mainThreadId, WmSettingsChanged, UIntPtr.Zero, IntPtr.Zero);
     }
 
     private static void OnForegroundChanged(
@@ -80,15 +173,22 @@ internal static class Program
         uint eventThread,
         uint eventTime)
     {
-        EvaluateForegroundBrowser();
+        EvaluateForegroundApplication();
     }
 
-    private static void EvaluateForegroundBrowser()
+    private static void EvaluateForegroundApplication()
     {
+        if (!_protectionEnabled || _selectedApplications.Count == 0)
+        {
+            SetApplicationActive(false, 0, null);
+            DisableTimer();
+            return;
+        }
+
         var foregroundWindow = GetForegroundWindow();
         if (foregroundWindow == IntPtr.Zero)
         {
-            SetBrowserActive(false, 0, null);
+            SetApplicationActive(false, 0, null);
             DisableTimer();
             return;
         }
@@ -96,7 +196,7 @@ internal static class Program
         _ = GetWindowThreadProcessId(foregroundWindow, out var processId);
         if (processId == 0)
         {
-            SetBrowserActive(false, 0, null);
+            SetApplicationActive(false, 0, null);
             DisableTimer();
             return;
         }
@@ -104,31 +204,64 @@ internal static class Program
         try
         {
             using var process = Process.GetProcessById(checked((int)processId));
-            var executablePath = process.MainModule?.FileName;
+            var executablePath = GetProcessImagePath(process.Id);
+
             if (string.IsNullOrWhiteSpace(executablePath) ||
-                !BrowserCatalog.IsBrowserProcess(executablePath))
+                !SelectedApplicationMatcher.IsSelected(executablePath, _selectedApplications))
             {
-                SetBrowserActive(false, 0, null);
+                SetApplicationActive(false, 0, null);
                 DisableTimer();
                 return;
             }
 
             var idleMilliseconds = GetIdleMilliseconds();
-            var isRecentlyUsed = idleMilliseconds <= IdleThresholdMilliseconds;
+            var isRecentlyUsed = idleMilliseconds <= UserIdleThresholdMilliseconds;
+
             EnableTimer(isRecentlyUsed
-                ? ActiveTimerIntervalMilliseconds
-                : IdleTimerIntervalMilliseconds);
-            SetBrowserActive(
+                ? ActiveCheckIntervalMilliseconds
+                : IdleCheckIntervalMilliseconds);
+
+            SetApplicationActive(
                 isRecentlyUsed,
                 isRecentlyUsed ? process.Id : 0,
-                isRecentlyUsed ? executablePath : null);
+                isRecentlyUsed ? Path.GetFullPath(executablePath) : null);
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or
-                                   System.ComponentModel.Win32Exception or
-                                   UnauthorizedAccessException or OverflowException)
+                                   System.ComponentModel.Win32Exception or UnauthorizedAccessException or
+                                   SecurityException or OverflowException or IOException)
         {
-            SetBrowserActive(false, 0, null);
+            SetApplicationActive(false, 0, null);
             DisableTimer();
+            Trace.WriteLine($"Aegis could not resolve the foreground application: {ex.Message}");
+        }
+    }
+
+    private static void SetApplicationActive(bool active, int processId, string? executablePath)
+    {
+        var changed =
+            _applicationActive != active ||
+            _activeProcessId != processId ||
+            !string.Equals(
+                _activeExecutablePath,
+                executablePath,
+                StringComparison.OrdinalIgnoreCase);
+
+        if (!changed)
+            return;
+
+        _applicationActive = active;
+        _activeProcessId = processId;
+        _activeExecutablePath = executablePath;
+
+        if (active)
+        {
+            Trace.WriteLine(
+                $"Aegis selected application became active: {executablePath} (PID {processId}).");
+            // The future capture/classification pipeline will start from this transition.
+        }
+        else
+        {
+            Trace.WriteLine("Aegis selected application is no longer active; capture work is suspended.");
         }
     }
 
@@ -145,75 +278,18 @@ internal static class Program
         return unchecked((uint)Environment.TickCount - input.Time);
     }
 
-    private static void SetBrowserActive(bool active, int browserProcessId, string? executablePath)
-    {
-        var stateChanged =
-            _browserActive != active ||
-            _activeBrowserProcessId != browserProcessId ||
-            !string.Equals(_activeBrowserPath, executablePath, StringComparison.OrdinalIgnoreCase);
-
-        var now = DateTimeOffset.UtcNow;
-        var heartbeatDue = active && now - _lastSentUtc >= HeartbeatInterval;
-
-        if (!stateChanged && !heartbeatDue)
-            return;
-
-        _browserActive = active;
-        _activeBrowserProcessId = browserProcessId;
-        _activeBrowserPath = executablePath;
-        _lastSentUtc = now;
-
-        SendBrowserActivity(new BrowserActivityMessage(active, browserProcessId, executablePath));
-    }
-
-    private static void SendBrowserActivity(BrowserActivityMessage message)
-    {
-        try
-        {
-            using var pipe = new NamedPipeClientStream(
-                ".",
-                ServiceProtocol.PipeName,
-                PipeDirection.InOut,
-                PipeOptions.None);
-
-            pipe.Connect(750);
-            pipe.ReadTimeout = 1000;
-            pipe.WriteTimeout = 1000;
-
-            using var writer = new StreamWriter(pipe) { AutoFlush = true };
-            using var reader = new StreamReader(pipe);
-
-            var command = ServiceProtocol.BrowserActivityCommand + " " +
-                          JsonSerializer.Serialize(message);
-            writer.WriteLine(command);
-
-            var response = reader.ReadLine();
-            if (string.IsNullOrWhiteSpace(response))
-                Trace.WriteLine("Aegis Service returned no response to browser activity state.");
-        }
-        catch (Exception ex) when (ex is IOException or TimeoutException or
-                                   UnauthorizedAccessException or InvalidOperationException)
-        {
-            Trace.WriteLine($"Aegis browser activity IPC is unavailable: {ex.Message}");
-        }
-    }
-
     private static void EnableTimer(uint intervalMilliseconds)
     {
         if (_timerId != UIntPtr.Zero && _currentTimerInterval == intervalMilliseconds)
             return;
 
-        if (_timerId != UIntPtr.Zero)
-        {
-            KillTimer(IntPtr.Zero, _timerId);
-            _timerId = UIntPtr.Zero;
-        }
+        DisableTimer();
 
         _timerId = SetTimer(IntPtr.Zero, UIntPtr.Zero, intervalMilliseconds, IntPtr.Zero);
         if (_timerId == UIntPtr.Zero)
         {
             _currentTimerInterval = 0;
-            Trace.WriteLine("Aegis Activity Agent could not create its idle timer.");
+            Trace.WriteLine("Aegis Activity Agent could not create its foreground activity timer.");
             return;
         }
 
@@ -228,6 +304,25 @@ internal static class Program
         KillTimer(IntPtr.Zero, _timerId);
         _timerId = UIntPtr.Zero;
         _currentTimerInterval = 0;
+    }
+
+    private static string GetProcessImagePath(int processId)
+    {
+        const uint ProcessQueryLimitedInformation = 0x1000;
+        using var processHandle = OpenProcess(
+            ProcessQueryLimitedInformation,
+            inheritHandle: false,
+            unchecked((uint)processId));
+
+        if (processHandle.IsInvalid)
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+
+        var path = new StringBuilder(32768);
+        uint pathLength = (uint)path.Capacity;
+        if (!QueryFullProcessImageName(processHandle, 0, path, ref pathLength))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+
+        return path.ToString();
     }
 
     private delegate void WinEventDelegate(
@@ -253,6 +348,27 @@ internal static class Program
         public int Y;
         public uint Private;
     }
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool PostThreadMessage(
+        uint threadId, uint message, UIntPtr wParam, IntPtr lParam);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeProcessHandle OpenProcess(
+        uint desiredAccess,
+        [MarshalAs(UnmanagedType.Bool)] bool inheritHandle,
+        uint processId);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryFullProcessImageName(
+        SafeProcessHandle process,
+        uint flags,
+        StringBuilder executablePath,
+        ref uint size);
 
     [DllImport("user32.dll")]
     private static extern IntPtr SetWinEventHook(
