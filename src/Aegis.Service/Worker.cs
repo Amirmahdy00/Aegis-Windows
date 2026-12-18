@@ -41,8 +41,11 @@ public sealed class Worker(
                     using var requestTimeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
                     requestTimeout.CancelAfter(TimeSpan.FromSeconds(5));
 
-                    using var reader = new StreamReader(pipe);
-                    await using var writer = new StreamWriter(pipe) { AutoFlush = true };
+                    using var reader = new StreamReader(
+                        pipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: true,
+                        bufferSize: 1024, leaveOpen: true);
+                    await using var writer = new StreamWriter(
+                        pipe, new UTF8Encoding(false), 1024, leaveOpen: true) { AutoFlush = true };
 
                     var command = await ReadBoundedLineAsync(
                         reader,
