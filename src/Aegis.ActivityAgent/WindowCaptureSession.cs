@@ -346,42 +346,47 @@ internal sealed class WindowCaptureSession : IDisposable
             Marshal.ThrowExceptionForHR(
                 map(_d3dContext, _stagingTexture, 0, D3D11MapRead, 0, out var mapped));
 
-            if (mapped.Data == IntPtr.Zero || mapped.RowPitch < (uint)stride)
-                throw new InvalidOperationException("Direct3D returned an invalid mapped frame layout.");
-
-            var byteCount = checked(stride * height);
-            var rentedBuffer = ArrayPool<byte>.Shared.Rent(byteCount);
-
             try
             {
-                for (var y = 0; y < height; y++)
+                if (mapped.Data == IntPtr.Zero || mapped.RowPitch < (uint)stride)
+                    throw new InvalidOperationException("Direct3D returned an invalid mapped frame layout.");
+
+                var byteCount = checked(stride * height);
+                var rentedBuffer = ArrayPool<byte>.Shared.Rent(byteCount);
+
+                try
                 {
-                    var sourceRow = IntPtr.Add(mapped.Data, checked((int)((long)y * mapped.RowPitch)));
-                    Marshal.Copy(sourceRow, rentedBuffer, y * stride, stride);
+                    for (var y = 0; y < height; y++)
+                    {
+                        var sourceRow = IntPtr.Add(mapped.Data, checked((int)((long)y * mapped.RowPitch)));
+                        Marshal.Copy(sourceRow, rentedBuffer, y * stride, stride);
+                    }
+
+                    var possiblyBlankOrProtected = IsLikelyBlankOrProtectedFrame(
+                        rentedBuffer, width, height, stride);
+
+                    return new CapturedWindowFrame(
+                        rentedBuffer,
+                        byteCount,
+                        width,
+                        height,
+                        stride,
+                        _windowHandle,
+                        _processId,
+                        Interlocked.Increment(ref _frameSequence),
+                        DateTimeOffset.UtcNow,
+                        possiblyBlankOrProtected);
                 }
-
-                var possiblyBlankOrProtected = IsLikelyBlankOrProtectedFrame(
-                    rentedBuffer, width, height, stride);
-
-                return new CapturedWindowFrame(
-                    rentedBuffer,
-                    byteCount,
-                    width,
-                    height,
-                    stride,
-                    _windowHandle,
-                    _processId,
-                    Interlocked.Increment(ref _frameSequence),
-                    DateTimeOffset.UtcNow,
-                    possiblyBlankOrProtected);
-            }
-            catch
-            {
-                ArrayPool<byte>.Shared.Return(rentedBuffer, clearArray: true);
-                throw;
+                catch
+                {
+                    ArrayPool<byte>.Shared.Return(rentedBuffer, clearArray: true);
+                    throw;
+                }
             }
             finally
             {
+                // A successful Map must always be paired with Unmap, including
+                // validation/allocation failures before the pixel copy begins.
                 unmap(_d3dContext, _stagingTexture, 0);
             }
         }
