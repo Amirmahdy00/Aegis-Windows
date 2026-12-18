@@ -73,7 +73,7 @@ Implementation added:
 - [x] Stop the session when the window loses foreground authorization, is minimized/closed, the user becomes idle, or the selected-app settings no longer include it.
 - [x] Keep frame data in a pooled in-memory buffer only; clear and return it immediately after synchronous frame consumers finish.
 - [x] Sample according to protection intensity: Light 2.5 s, Balanced 1 s, Strict 0.5 s. Cursor capture is disabled.
-- [x] Validate the actual Direct3D texture dimensions before allocating the CPU buffer, and verify mapped row pitch and data pointer before copying rows.
+- [x] Validate the actual Direct3D texture dimensions and mapped row pitch before copying only the valid `frame.ContentSize` rectangle; this avoids passing undefined texture padding to downstream processing.
 - [x] Pair every successful Direct3D `Map` with `Unmap` in a `finally` block, including layout-validation and allocation failures.
 - [x] Attach an advisory `possibly blank/protected` hint to sampled near-black frames. This is not a definitive protected-surface detector; downstream classification must treat the hint as non-actionable/Uncertain.
 - [x] Apply a 15-second cooldown before recreating the capture session after a runtime Windows Graphics Capture/Direct3D frame failure, avoiding rapid repeated device/session creation.
