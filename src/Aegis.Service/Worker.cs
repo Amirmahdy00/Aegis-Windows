@@ -11,8 +11,7 @@ namespace Aegis.Service;
 public sealed class Worker(
     ILogger<Worker> logger) : BackgroundService
 {
-    private readonly HashSet<string> _protectedApplications =
-        new(StringComparer.OrdinalIgnoreCase);
+    private readonly ProcessMonitor _processMonitor = new(logger);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -48,6 +47,7 @@ public sealed class Worker(
             }
         }
 
+        _processMonitor.Dispose();
         logger.LogInformation("Aegis Protection Service is stopping.");
     }
 
@@ -70,7 +70,9 @@ public sealed class Worker(
                 ok = true,
                 service = "Aegis Protection Service",
                 state = "Running",
-                protectedApplicationCount = _protectedApplications.Count,
+                protectedApplicationCount = _processMonitor.SelectedApplicationCount,
+                monitoringEnabled = _processMonitor.MonitoringEnabled,
+                activeSelectedProcessCount = _processMonitor.ActiveProcessCount,
                 timestampUtc = DateTimeOffset.UtcNow
             });
         }
@@ -123,17 +125,18 @@ public sealed class Worker(
                 validated.Add(fullPath);
             }
 
-            _protectedApplications.Clear();
-            _protectedApplications.UnionWith(validated);
+            _processMonitor.Update(validated);
 
             logger.LogInformation(
                 "Received {ApplicationCount} selected application paths from the UI.",
-                _protectedApplications.Count);
+                validated.Count);
 
             return JsonSerializer.Serialize(new
             {
                 ok = true,
-                accepted = _protectedApplications.Count
+                accepted = validated.Count,
+                monitoringEnabled = _processMonitor.MonitoringEnabled,
+                watchedExecutableCount = _processMonitor.WatchedExecutableCount
             });
         }
         catch (JsonException)
