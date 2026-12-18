@@ -16,6 +16,7 @@ internal static class Program
     private const uint WineventSkipOwnProcess = 0x0002;
     private const uint WmTimer = 0x0113;
     private const uint WmSettingsChanged = 0x8001;
+    private const uint WmCaptureStopRequested = 0x8002;
     private const uint ActiveCheckIntervalMilliseconds = 1_000;
     private const uint IdleCheckIntervalMilliseconds = 10_000;
     private const uint UserIdleThresholdMilliseconds = 60_000;
@@ -26,11 +27,16 @@ internal static class Program
     private static uint _currentTimerInterval;
     private static uint _mainThreadId;
     private static FileSystemWatcher? _settingsWatcher;
-    private static HashSet<string> _selectedApplications = new(StringComparer.OrdinalIgnoreCase);
-    private static bool _protectionEnabled;
+    private static string[] _selectedApplications = Array.Empty<string>();
+    private static volatile bool _protectionEnabled;
     private static bool _applicationActive;
     private static int _activeProcessId;
     private static string? _activeExecutablePath;
+    private static IntPtr _activeWindowHandle;
+    private static int _captureIntervalMilliseconds = 1_000;
+    private static DateTimeOffset _captureRetryAfterUtc;
+    private static WindowCaptureSession? _captureSession;
+    private static int _captureFrameReportedProcessId;
 
     [STAThread]
     private static int Main(string[] args)
@@ -99,6 +105,12 @@ internal static class Program
                     continue;
                 }
 
+                if (message.Message == WmCaptureStopRequested)
+                {
+                    StopWindowCapture();
+                    continue;
+                }
+
                 TranslateMessage(in message);
                 DispatchMessage(in message);
             }
@@ -106,6 +118,7 @@ internal static class Program
         finally
         {
             SetApplicationActive(false, 0, null);
+            StopWindowCapture();
             DisableTimer();
             UnhookWinEvent(_eventHook);
             _settingsWatcher.Dispose();
@@ -137,19 +150,26 @@ internal static class Program
         try
         {
             var settings = AegisSettingsStore.Load();
-            _selectedApplications = new HashSet<string>(
-                settings.ProtectedApplicationPaths,
-                StringComparer.OrdinalIgnoreCase);
+            Volatile.Write(
+                ref _selectedApplications,
+                settings.ProtectedApplicationPaths.ToArray());
             _protectionEnabled = settings.ProtectionEnabled;
+            _captureIntervalMilliseconds = settings.Intensity switch
+            {
+                ProtectionIntensity.Light => 2_500,
+                ProtectionIntensity.Balanced => 1_000,
+                ProtectionIntensity.Strict => 500,
+                _ => 1_000
+            };
 
             Trace.WriteLine(
-                $"Aegis Activity Agent loaded {_selectedApplications.Count} selected application(s).");
+                $"Aegis Activity Agent loaded {Volatile.Read(ref _selectedApplications).Length} selected application(s).");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
                                    JsonException or ArgumentException or SecurityException)
         {
             // Invalid or unreadable settings must never broaden protection to other apps.
-            _selectedApplications = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Volatile.Write(ref _selectedApplications, Array.Empty<string>());
             _protectionEnabled = false;
             Trace.WriteLine($"Aegis could not read local settings; protection is inactive: {ex.Message}");
         }
@@ -179,7 +199,8 @@ internal static class Program
 
     private static void EvaluateForegroundApplication()
     {
-        if (!_protectionEnabled || _selectedApplications.Count == 0)
+        var selectedApplications = Volatile.Read(ref _selectedApplications);
+        if (!_protectionEnabled || selectedApplications.Length == 0)
         {
             SetApplicationActive(false, 0, null);
             DisableTimer();
@@ -208,7 +229,7 @@ internal static class Program
             var executablePath = GetProcessImagePath(process.Id);
 
             if (string.IsNullOrWhiteSpace(executablePath) ||
-                !SelectedApplicationMatcher.IsSelected(executablePath, _selectedApplications))
+                !SelectedApplicationMatcher.IsSelected(executablePath, selectedApplications))
             {
                 SetApplicationActive(false, 0, null);
                 DisableTimer();
@@ -225,7 +246,8 @@ internal static class Program
             SetApplicationActive(
                 isRecentlyUsed,
                 isRecentlyUsed ? process.Id : 0,
-                isRecentlyUsed ? Path.GetFullPath(executablePath) : null);
+                isRecentlyUsed ? Path.GetFullPath(executablePath) : null,
+                isRecentlyUsed ? foregroundWindow : IntPtr.Zero);
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or
                                    System.ComponentModel.Win32Exception or UnauthorizedAccessException or
@@ -237,32 +259,155 @@ internal static class Program
         }
     }
 
-    private static void SetApplicationActive(bool active, int processId, string? executablePath)
+    private static void SetApplicationActive(
+        bool active,
+        int processId,
+        string? executablePath,
+        IntPtr windowHandle = default)
     {
         var changed =
             _applicationActive != active ||
             _activeProcessId != processId ||
+            _activeWindowHandle != windowHandle ||
             !string.Equals(
                 _activeExecutablePath,
                 executablePath,
                 StringComparison.OrdinalIgnoreCase);
 
-        if (!changed)
+        if (changed)
+        {
+            _applicationActive = active;
+            _activeProcessId = processId;
+            _activeWindowHandle = windowHandle;
+            _activeExecutablePath = executablePath;
+
+            if (active)
+            {
+                Trace.WriteLine(
+                    $"Aegis selected application became active: {executablePath} (PID {processId}, HWND {windowHandle}).");
+            }
+            else
+            {
+                Trace.WriteLine("Aegis selected application is no longer active; window capture is suspended.");
+            }
+        }
+
+        if (!active || string.IsNullOrWhiteSpace(executablePath) || windowHandle == IntPtr.Zero)
+        {
+            StopWindowCapture();
+            return;
+        }
+
+        EnsureWindowCapture(windowHandle, processId, executablePath);
+    }
+
+    private static void EnsureWindowCapture(IntPtr windowHandle, int processId, string executablePath)
+    {
+        if (_captureSession is not null &&
+            _captureSession.IsFor(
+                windowHandle,
+                processId,
+                executablePath,
+                _captureIntervalMilliseconds))
+        {
+            return;
+        }
+
+        StopWindowCapture();
+
+        if (DateTimeOffset.UtcNow < _captureRetryAfterUtc)
             return;
 
-        _applicationActive = active;
-        _activeProcessId = processId;
-        _activeExecutablePath = executablePath;
+        try
+        {
+            var capture = new WindowCaptureSession(
+                windowHandle,
+                processId,
+                executablePath,
+                TimeSpan.FromMilliseconds(_captureIntervalMilliseconds),
+                IsCaptureStillAuthorized,
+                () => PostThreadMessage(
+                    _mainThreadId,
+                    WmCaptureStopRequested,
+                    UIntPtr.Zero,
+                    IntPtr.Zero));
 
-        if (active)
+            capture.FrameCaptured += OnCapturedWindowFrame;
+            capture.Start();
+            _captureSession = capture;
+            _captureRetryAfterUtc = DateTimeOffset.MinValue;
+        }
+        catch (Exception ex) when (
+            ex is COMException or PlatformNotSupportedException or NotSupportedException or
+            InvalidOperationException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            _captureRetryAfterUtc = DateTimeOffset.UtcNow.AddSeconds(15);
+            Trace.WriteLine($"Aegis could not start foreground window capture: {ex.Message}");
+        }
+    }
+
+    private static void StopWindowCapture()
+    {
+        var capture = _captureSession;
+        _captureSession = null;
+        _captureFrameReportedProcessId = 0;
+
+        if (capture is null)
+            return;
+
+        capture.FrameCaptured -= OnCapturedWindowFrame;
+        capture.Dispose();
+    }
+
+    private static void OnCapturedWindowFrame(CapturedWindowFrame frame)
+    {
+        if (Interlocked.CompareExchange(
+                ref _captureFrameReportedProcessId,
+                frame.ProcessId,
+                0) == 0)
         {
             Trace.WriteLine(
-                $"Aegis selected application became active: {executablePath} (PID {processId}).");
-            // The future capture/classification pipeline will start from this transition.
+                $"Aegis captured the selected foreground window into transient memory: " +
+                $"{frame.Width}x{frame.Height}, BGRA8, PID {frame.ProcessId}.");
         }
-        else
+
+        // Stage 3 will pass this transient frame directly to the local image classifier.
+        // The frame buffer is cleared and returned to the pool immediately after this callback.
+    }
+
+    private static bool IsCaptureStillAuthorized(IntPtr windowHandle, int processId, string executablePath)
+    {
+        if (!_protectionEnabled ||
+            GetForegroundWindow() != windowHandle ||
+            !IsWindow(windowHandle) ||
+            IsIconic(windowHandle) ||
+            GetIdleMilliseconds() > UserIdleThresholdMilliseconds)
         {
-            Trace.WriteLine("Aegis selected application is no longer active; capture work is suspended.");
+            return false;
+        }
+
+        var selectedApplications = Volatile.Read(ref _selectedApplications);
+        if (!SelectedApplicationMatcher.IsSelected(executablePath, selectedApplications))
+            return false;
+
+        _ = GetWindowThreadProcessId(windowHandle, out var currentProcessId);
+        if (currentProcessId != (uint)processId)
+            return false;
+
+        try
+        {
+            var currentPath = GetProcessImagePath(processId);
+            return string.Equals(
+                Path.GetFullPath(currentPath),
+                Path.GetFullPath(executablePath),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (
+            ex is ArgumentException or InvalidOperationException or
+            System.ComponentModel.Win32Exception or UnauthorizedAccessException or
+            SecurityException or IOException)
+        {
+            return false;
         }
     }
 
@@ -381,6 +526,14 @@ internal static class Program
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindow(IntPtr windowHandle);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsIconic(IntPtr windowHandle);
 
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
