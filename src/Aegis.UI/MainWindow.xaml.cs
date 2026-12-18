@@ -1,7 +1,5 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
-using System.IO;
-using System.Text.Json;
 using System.Windows;
 using System.Windows.Data;
 using Aegis.Core;
@@ -17,20 +15,29 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
 
-        var profile = ProtectionProfile.Default;
-        ProfileSummaryText.Text = $"{profile.Scope} • {profile.Intensity} • {profile.BrowserMode} browser mode";
-
         _applicationView = CollectionViewSource.GetDefaultView(_applications);
         _applicationView.Filter = MatchesApplicationSearch;
         ApplicationsGrid.ItemsSource = _applicationView;
 
+        LoadProfileSummary();
         RefreshApplicationCatalog();
-        Loaded += MainWindow_Loaded;
     }
 
-    private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
+    private void LoadProfileSummary()
     {
-        await SyncSelectionWithServiceAsync(showErrors: false);
+        try
+        {
+            var settings = AegisSettingsStore.Load();
+            ProfileSummaryText.Text = $"{settings.Intensity} • Local processing • Selected applications only";
+            AgentStatusText.Text = settings.ProtectionEnabled
+                ? "Background monitor starts with Windows and refreshes saved selections automatically."
+                : "Protection is currently disabled in local settings.";
+        }
+        catch (Exception ex)
+        {
+            ProfileSummaryText.Text = "Settings could not be loaded.";
+            AgentStatusText.Text = ex.Message;
+        }
     }
 
     private bool MatchesApplicationSearch(object item)
@@ -45,7 +52,8 @@ public partial class MainWindow : Window
     {
         try
         {
-            var selectedPaths = ApplicationSelectionStore.Load();
+            var selectedPaths = AegisSettingsStore.Load().ProtectedApplicationPaths
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (var current in _applications.Where(item => item.IsSelected))
                 selectedPaths.Add(current.ExecutablePath);
 
@@ -61,9 +69,10 @@ public partial class MainWindow : Window
             _applicationView.Refresh();
             UpdateCatalogStatus();
         }
-        catch (Exception)
+        catch (Exception ex)
         {
             CatalogStatusText.Text = "Could not read the application catalog.";
+            AgentStatusText.Text = $"Settings/catalog error: {ex.Message}";
         }
     }
 
@@ -85,7 +94,7 @@ public partial class MainWindow : Window
         RefreshApplicationCatalog();
     }
 
-    private async void SaveSelectionButton_Click(object sender, RoutedEventArgs e)
+    private void SaveSelectionButton_Click(object sender, RoutedEventArgs e)
     {
         try
         {
@@ -94,136 +103,29 @@ public partial class MainWindow : Window
                 .Select(item => item.ExecutablePath)
                 .ToArray();
 
-            ApplicationSelectionStore.Save(selectedPaths);
-            UpdateCatalogStatus();
-
-            var synced = await SyncSelectionWithServiceAsync(showErrors: true);
-            if (synced)
+            var currentSettings = AegisSettingsStore.Load();
+            AegisSettingsStore.Save(currentSettings with
             {
-                MessageBox.Show(
-                    $"Selection saved and {selectedPaths.Length} application(s) delivered to the Aegis service.",
-                    "Aegis",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Information);
-            }
+                ProtectedApplicationPaths = selectedPaths
+            });
+
+            UpdateCatalogStatus();
+            AgentStatusText.Text =
+                $"Saved {selectedPaths.Length} selected application(s). The background monitor will refresh automatically.";
+
+            MessageBox.Show(
+                $"Saved {selectedPaths.Length} selected application(s) locally.",
+                "Aegis",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
         }
         catch (Exception ex)
         {
             MessageBox.Show(
-                $"Could not save the selection: {ex.Message}",
+                $"Could not save the selected applications: {ex.Message}",
                 "Aegis",
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
-        }
-    }
-
-    private async Task<bool> SyncSelectionWithServiceAsync(bool showErrors)
-    {
-        var selectedPaths = ApplicationSelectionStore.Load().ToArray();
-
-        try
-        {
-            var payload = JsonSerializer.Serialize(selectedPaths);
-            var command = $"{ServiceProtocol.SetApplicationsCommand} {payload}";
-            if (command.Length > ServiceProtocol.MaximumMessageLength)
-                throw new InvalidOperationException("The selected application list is too large.");
-
-            var response = await ServicePipeClient.SendCommandAsync(command);
-
-            using var document = JsonDocument.Parse(response);
-            var root = document.RootElement;
-            var ok = root.TryGetProperty("ok", out var okValue) &&
-                     okValue.ValueKind == JsonValueKind.True;
-
-            if (!ok)
-            {
-                var error = root.TryGetProperty("error", out var errorValue)
-                    ? errorValue.GetString()
-                    : "The service rejected the application list.";
-                throw new InvalidOperationException(error);
-            }
-
-            var accepted = root.TryGetProperty("accepted", out var acceptedValue)
-                ? acceptedValue.GetInt32()
-                : selectedPaths.Length;
-            var monitoringEnabled = root.TryGetProperty("monitoringEnabled", out var monitoringValue) &&
-                                    monitoringValue.ValueKind == JsonValueKind.True;
-
-            ServiceStatusText.Text = monitoringEnabled
-                ? $"Service: Running • monitoring {accepted} selected app(s)"
-                : $"Service: Running • {accepted} saved • monitoring unavailable";
-            return true;
-        }
-        catch (Exception ex) when (
-            ex is IOException or TimeoutException or JsonException or InvalidOperationException or OperationCanceledException)
-        {
-            ServiceStatusText.Text = "Service: selection saved locally; sync unavailable";
-
-            if (showErrors)
-            {
-                MessageBox.Show(
-                    $"The selection was saved locally, but could not be delivered to the service.\n\n{ex.Message}",
-                    "Aegis service unavailable",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Warning);
-            }
-
-            return false;
-        }
-    }
-
-    private async void CheckServiceButton_Click(object sender, RoutedEventArgs e)
-    {
-        CheckServiceButton.IsEnabled = false;
-        ServiceStatusText.Text = "Service status: connecting...";
-
-        try
-        {
-            var response = await ServicePipeClient.SendCommandAsync(ServiceProtocol.StatusCommand);
-
-            if (string.IsNullOrWhiteSpace(response))
-            {
-                ServiceStatusText.Text = "Service status: no response";
-                return;
-            }
-
-            using var document = JsonDocument.Parse(response);
-            var root = document.RootElement;
-            var ok = root.TryGetProperty("ok", out var okValue) &&
-                     okValue.ValueKind == JsonValueKind.True;
-            var state = root.TryGetProperty("state", out var stateValue)
-                ? stateValue.GetString()
-                : null;
-            var count = root.TryGetProperty("protectedApplicationCount", out var countValue)
-                ? countValue.GetInt32()
-                : 0;
-            var monitoringEnabled = root.TryGetProperty("monitoringEnabled", out var monitoringValue) &&
-                                    monitoringValue.ValueKind == JsonValueKind.True;
-            var activeCount = root.TryGetProperty("activeSelectedProcessCount", out var activeValue)
-                ? activeValue.GetInt32()
-                : 0;
-
-            ServiceStatusText.Text = ok
-                ? monitoringEnabled
-                    ? $"Service: {state ?? "Running"} • {count} selected • {activeCount} running"
-                    : $"Service: {state ?? "Running"} • monitoring unavailable"
-                : "Service status: rejected";
-        }
-        catch (TimeoutException)
-        {
-            ServiceStatusText.Text = "Service status: unavailable";
-        }
-        catch (IOException)
-        {
-            ServiceStatusText.Text = "Service status: unavailable";
-        }
-        catch (JsonException)
-        {
-            ServiceStatusText.Text = "Service status: invalid response";
-        }
-        finally
-        {
-            CheckServiceButton.IsEnabled = true;
         }
     }
 }
