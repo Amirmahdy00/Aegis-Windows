@@ -21,12 +21,14 @@ public sealed class Worker(
 
     private readonly ProcessMonitor _processMonitor = new(logger);
     private readonly ConcurrentDictionary<int, BrowserAgentState> _browserAgents = new();
+    private DomainPolicyEvaluator _domainPolicy = new();
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         logger.LogInformation("Aegis Protection Service started.");
 
         RestoreSavedApplications();
+        RestoreSavedDomainPolicy();
         var cleanupTask = CleanupStaleBrowserAgentsAsync(stoppingToken);
 
         try
@@ -158,6 +160,24 @@ public sealed class Worker(
         }
     }
 
+
+    private void RestoreSavedDomainPolicy()
+    {
+        try
+        {
+            _domainPolicy = new DomainPolicyEvaluator(ServiceDomainPolicyStore.Load());
+            logger.LogInformation(
+                "Loaded {DomainRuleCount} local domain policy rule(s). Evaluation is available; network enforcement remains disabled.",
+                _domainPolicy.Rules.Count);
+        }
+        catch (Exception ex) when (
+            ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+        {
+            _domainPolicy = new DomainPolicyEvaluator();
+            logger.LogError(ex, "Could not restore the saved domain policy. Domain evaluation starts empty.");
+        }
+    }
+
     private string HandleCommand(string? command, NamedPipeServerStream pipe)
     {
         if (string.IsNullOrWhiteSpace(command) ||
@@ -181,6 +201,9 @@ public sealed class Worker(
                 monitoringEnabled = _processMonitor.MonitoringEnabled,
                 activeSelectedProcessCount = _processMonitor.ActiveProcessCount,
                 activeBrowserSessionCount = _browserAgents.Count,
+                domainPolicyRuleCount = _domainPolicy.Rules.Count,
+                domainPolicyState = "EvaluationOnly",
+                domainEnforcementEnabled = false,
                 timestampUtc = DateTimeOffset.UtcNow
             });
         }
