@@ -154,7 +154,8 @@ internal sealed class WindowCaptureSession : IDisposable
     {
         var interop = GraphicsCaptureItem.As<IGraphicsCaptureItemInterop>();
         var iid = GraphicsCaptureItemIid;
-        var itemPointer = interop.CreateForWindow(windowHandle, ref iid);
+        Marshal.ThrowExceptionForHR(
+            interop.CreateForWindow(windowHandle, ref iid, out var itemPointer));
 
         if (itemPointer == IntPtr.Zero)
             throw new InvalidOperationException("Windows Graphics Capture returned an empty capture item.");
@@ -557,8 +558,11 @@ internal sealed class WindowCaptureSession : IDisposable
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IGraphicsCaptureItemInterop
     {
-        IntPtr CreateForWindow(IntPtr window, [In] ref Guid iid);
-        IntPtr CreateForMonitor(IntPtr monitor, [In] ref Guid iid);
+        [PreserveSig]
+        int CreateForWindow(IntPtr window, [In] ref Guid iid, out IntPtr result);
+
+        [PreserveSig]
+        int CreateForMonitor(IntPtr monitor, [In] ref Guid iid, out IntPtr result);
     }
 
     [DllImport("d3d11.dll")]
