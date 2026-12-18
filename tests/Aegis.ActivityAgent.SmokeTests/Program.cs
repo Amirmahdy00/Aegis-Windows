@@ -35,7 +35,10 @@ var metadataCases = new (string Name, string? Product, string? Description, stri
     ("Firefox product metadata", "Firefox", "Firefox", "Mozilla", true),
     ("Microsoft Edge product metadata", "Microsoft Edge", "Microsoft Edge", "Microsoft Corporation", true),
     ("ordinary desktop application", "Visual Studio Code", "Code", "Microsoft Corporation", false),
-    ("non-browser app containing ChromeCast", "ChromeCast Companion", "Media Controller", "Example Vendor", false)
+    ("non-browser app containing ChromeCast", "ChromeCast Companion", "Media Controller", "Example Vendor", false),
+    ("Chrome Remote Desktop host", "Chrome Remote Desktop", "Remote Desktop Host", "Google LLC", false),
+    ("Microsoft Edge WebView runtime", "Microsoft Edge WebView2", "WebView2 Runtime", "Microsoft Corporation", false),
+    ("Zen Browser", "Zen Browser", "Zen Browser", "Zen Browser Ltd.", true)
 };
 
 var failures = 0;
