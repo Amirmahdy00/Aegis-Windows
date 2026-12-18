@@ -87,7 +87,7 @@ No enforcement technology is selected as production-ready by this design note. A
 
 1. [x] Add the user-session activity agent and initial browser identity catalog.
 2. [x] Add service IPC for browser activity transitions, sender/process validation, and stale-state expiry.
-3. [ ] Add automated tests for registry command parsing, foreground changes, idle timeout, multiple sessions, and agent crash recovery.
+3. [x] Add dependency-free smoke tests for quoted/unquoted registry command parsing and malformed/relative commands. [ ] Add integration tests for foreground changes, idle timeout, multiple sessions, and agent crash recovery.
 4. [ ] Verify runtime IPC behavior on a Windows machine, including multiple sessions and service restarts.
 5. [ ] Prototype domain policy enforcement and prove unrelated applications remain unaffected.
 6. [ ] Evaluate WFP layers, DNS visibility, IPv4/IPv6 behavior, and packaging/signing requirements before production enforcement.
