@@ -36,13 +36,20 @@
                 <StackPanel>
                     <TextBlock Text="Application protection" FontSize="21"
                                FontWeight="SemiBold"/>
-                    <TextBlock Text="The catalog combines Start Menu shortcuts and Windows installed-app entries. Only selected executable names are watched for process events; the full executable path is checked before logging."
+                    <TextBlock Text="The catalog combines Start Menu shortcuts, installed-app entries, and known browser install locations. Search by application name or executable path. Only selected applications are watched for process events."
                                TextWrapping="Wrap" Margin="0,7,0,0"
                                Foreground="#AAA6BC" FontSize="13"/>
                 </StackPanel>
 
-                <DockPanel Grid.Row="1" Margin="0,16,0,12">
-                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Left">
+                <Grid Grid.Row="1" Margin="0,16,0,12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0" Orientation="Horizontal"
+                                VerticalAlignment="Center">
                         <Button Content="Refresh list"
                                 Click="RefreshApplicationsButton_Click"
                                 Padding="14,8" Margin="0,0,8,0"
@@ -55,12 +62,30 @@
                                 BorderThickness="0" FontWeight="SemiBold"
                                 Cursor="Hand"/>
                     </StackPanel>
+
+                    <StackPanel Grid.Column="1" Orientation="Horizontal"
+                                VerticalAlignment="Center" Margin="16,0">
+                        <TextBlock Text="Search"
+                                   Foreground="#AAA6BC"
+                                   VerticalAlignment="Center"/>
+                        <TextBox x:Name="ApplicationSearchTextBox"
+                                 Width="230" Height="34"
+                                 Margin="9,0,0,0" Padding="9,5"
+                                 VerticalContentAlignment="Center"
+                                 Background="#25243A" Foreground="#F4F1FF"
+                                 BorderBrush="#514D6B" CaretBrush="#F4F1FF"
+                                 ToolTip="Search by application name or executable path"
+                                 TextChanged="ApplicationSearchTextBox_TextChanged"/>
+                    </StackPanel>
+
                     <TextBlock x:Name="CatalogStatusText"
+                               Grid.Column="2"
                                Text="Scanning applications..."
                                Foreground="#AAA6BC"
                                VerticalAlignment="Center"
-                               HorizontalAlignment="Right"/>
-                </DockPanel>
+                               HorizontalAlignment="Right"
+                               TextAlignment="Right"/>
+                </Grid>
 
                 <DataGrid x:Name="ApplicationsGrid" Grid.Row="2"
                           AutoGenerateColumns="False"
