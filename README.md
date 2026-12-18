@@ -26,7 +26,8 @@ A standalone Windows implementation of Aegis. This repository is independent fro
 - [x] Windows Service host and IPC foundation
 - [x] WPF application shell
 - [x] Installed application catalog and selection
-- [x] UI-to-service selection synchronization
+- [x] UI-to-service selection synchronization using a shared Named Pipe client that keeps the pipe open until both stream wrappers are disposed
+- [x] Application list search by display name or executable path
 - [x] Event-driven selected-process monitoring
 - [x] Detect selected applications already running when monitoring starts
 - [x] Persist selected applications in service storage and restore them at service startup
@@ -34,7 +35,7 @@ A standalone Windows implementation of Aegis. This repository is independent fro
 - [x] Activity Agent reports foreground browser state to the service over named-pipe IPC
 - [x] Service verifies the installed agent path and browser process/session identity
 - [x] Service expires stale browser activity state when an agent stops heartbeating
-- [x] Browser catalog reads registered Windows StartMenuInternet entries (per-user and machine-wide, 32-bit and 64-bit views)
+- [x] Browser catalog reads registered Windows StartMenuInternet entries and common browser App Paths / install locations, including per-user Google Chrome installations
 - [x] Smoke tests cover quoted/unquoted registry commands, invalid commands, and browser executable metadata
 - [ ] Runtime verification of persistence across a service restart and Windows reboot
 - [ ] Runtime verification of browser activity IPC and multi-session behavior
@@ -69,7 +70,7 @@ Run the Windows runtime IPC checks from an elevated PowerShell session after ins
 .\\scripts\\Test-AegisRuntime.ps1
 ```
 
-The check verifies service startup, the read-only status command, rejection of application-selection changes from an untrusted process, and recovery after an idle IPC client. GitHub Actions also runs this check on its Windows runner and removes the temporary service afterward.
+The check verifies service startup, the read-only status command, rejection of application-selection changes from an untrusted process, successful SET_APPS delivery from the installed Aegis UI executable, and recovery after an idle IPC client. GitHub Actions also runs this check on its Windows runner and removes the temporary service afterward.
 
 Control and inspect the service:
 
