@@ -66,11 +66,21 @@ There is deliberately no Windows Service in the core design. The Activity Agent 
 - [ ] Add robust agent status, restart, and crash recovery.
 
 ### Phase 2 — Capture only the selected foreground window
-- [ ] Evaluate Windows Graphics Capture for HWND-targeted capture and supported Windows versions.
-- [ ] Capture only the active selected application's window, including appropriate multi-monitor/DPI handling.
-- [ ] Stop capture immediately when focus leaves the selected app or the user becomes idle/locks the session.
-- [ ] Keep frame buffers in memory only; never persist frames by default.
-- [ ] Test capture failures, protected surfaces, minimized windows, overlays, and high-DPI displays.
+
+Implementation added:
+- [x] Use Windows Graphics Capture with HWND-targeted `CreateForWindow` rather than whole-desktop screenshots.
+- [x] Capture the selected foreground window only, with BGRA8 frames and a 4K-class upper bound.
+- [x] Stop the session when the window loses foreground authorization, is minimized/closed, the user becomes idle, or the selected-app settings no longer include it.
+- [x] Keep frame data in a pooled in-memory buffer only; clear and return it immediately after synchronous frame consumers finish.
+- [x] Sample according to protection intensity: Light 2.5 s, Balanced 1 s, Strict 0.5 s. Cursor capture is disabled.
+
+Remaining implementation/validation:
+- [ ] Refine handling for windows spanning monitors with mixed DPI and display changes.
+- [ ] Handle protected/black frames and capture access failures with user-facing state.
+- [ ] Add robust lifecycle handling for agent sleep/resume and device/display changes.
+- [ ] Runtime validation of minimized windows, overlays, protected surfaces, and high-DPI displays (not run in this development step, per product-owner instruction).
+
+Platform requirement: HWND-targeted `CreateForWindow` requires Windows 10 version 1903 (build 18362) or later.
 
 ### Phase 3 — Local adult-content image classifier
 - [ ] Benchmark suitable local image-classification models for adult/explicit content.
@@ -114,12 +124,12 @@ There is deliberately no Windows Service in the core design. The Activity Agent 
 Implemented now:
 - WPF application catalog, search, and selected-app UI.
 - Local settings model/storage for selected executable paths.
-- A user-session Activity Agent that detects whether the foreground executable is in the selected list and pauses active checks when the app loses focus or the user is idle.
-- Per-user install/uninstall scripts and CI smoke tests are being aligned with this architecture.
+- A user-session Activity Agent that detects the selected foreground window and starts a Windows Graphics Capture session for that HWND only.
+- Intensity-based frame sampling, cursor exclusion, transient pooled BGRA8 buffers, and capture suspension when foreground authorization is lost or the user becomes idle.
+- Per-user install/uninstall scripts and CI packaging for the UI and Activity Agent.
 
 Not implemented yet:
-- Window screenshot capture.
-- Adult-content model/inference.
+- Local adult-content model/inference.
 - Confirmation/decision engine.
 - Automatic application closing.
 
