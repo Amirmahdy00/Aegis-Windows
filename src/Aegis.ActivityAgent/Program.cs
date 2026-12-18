@@ -1,5 +1,8 @@
 using System.Diagnostics;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Text.Json;
+using Aegis.Core;
 
 namespace Aegis.ActivityAgent;
 
@@ -11,6 +14,7 @@ internal static class Program
     private const uint WmTimer = 0x0113;
     private const uint TimerIntervalMilliseconds = 1000;
     private const uint IdleThresholdMilliseconds = 60_000;
+    private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(10);
 
     private static readonly HashSet<string> BrowserProcessNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -23,7 +27,9 @@ internal static class Program
     private static IntPtr _eventHook;
     private static UIntPtr _timerId = UIntPtr.Zero;
     private static bool _browserActive;
+    private static int _activeBrowserProcessId;
     private static string? _activeBrowserPath;
+    private static DateTimeOffset _lastSentUtc = DateTimeOffset.MinValue;
 
     [STAThread]
     private static void Main()
@@ -42,7 +48,10 @@ internal static class Program
             WineventOutOfContext | WineventSkipOwnProcess);
 
         if (_eventHook == IntPtr.Zero)
+        {
+            Trace.WriteLine("Aegis Activity Agent could not register the foreground-window event hook.");
             return;
+        }
 
         try
         {
@@ -61,7 +70,7 @@ internal static class Program
         }
         finally
         {
-            SetBrowserActive(false, null);
+            SetBrowserActive(false, 0, null);
             DisableTimer();
             UnhookWinEvent(_eventHook);
         }
@@ -84,7 +93,7 @@ internal static class Program
         var foregroundWindow = GetForegroundWindow();
         if (foregroundWindow == IntPtr.Zero)
         {
-            SetBrowserActive(false, null);
+            SetBrowserActive(false, 0, null);
             DisableTimer();
             return;
         }
@@ -92,7 +101,7 @@ internal static class Program
         _ = GetWindowThreadProcessId(foregroundWindow, out var processId);
         if (processId == 0)
         {
-            SetBrowserActive(false, null);
+            SetBrowserActive(false, 0, null);
             DisableTimer();
             return;
         }
@@ -102,7 +111,7 @@ internal static class Program
             using var process = Process.GetProcessById(checked((int)processId));
             if (!BrowserProcessNames.Contains(process.ProcessName))
             {
-                SetBrowserActive(false, null);
+                SetBrowserActive(false, 0, null);
                 DisableTimer();
                 return;
             }
@@ -110,7 +119,7 @@ internal static class Program
             var executablePath = process.MainModule?.FileName;
             if (string.IsNullOrWhiteSpace(executablePath))
             {
-                SetBrowserActive(false, null);
+                SetBrowserActive(false, 0, null);
                 DisableTimer();
                 return;
             }
@@ -118,13 +127,16 @@ internal static class Program
             EnableTimer();
             var idleMilliseconds = GetIdleMilliseconds();
             var isRecentlyUsed = idleMilliseconds <= IdleThresholdMilliseconds;
-            SetBrowserActive(isRecentlyUsed, isRecentlyUsed ? executablePath : null);
+            SetBrowserActive(
+                isRecentlyUsed,
+                isRecentlyUsed ? process.Id : 0,
+                isRecentlyUsed ? executablePath : null);
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or
                                    System.ComponentModel.Win32Exception or
-                                   UnauthorizedAccessException)
+                                   UnauthorizedAccessException or OverflowException)
         {
-            SetBrowserActive(false, null);
+            SetBrowserActive(false, 0, null);
             DisableTimer();
         }
     }
@@ -142,20 +154,57 @@ internal static class Program
         return unchecked((uint)Environment.TickCount - input.Time);
     }
 
-    private static void SetBrowserActive(bool active, string? executablePath)
+    private static void SetBrowserActive(bool active, int browserProcessId, string? executablePath)
     {
-        if (_browserActive == active &&
-            string.Equals(_activeBrowserPath, executablePath, StringComparison.OrdinalIgnoreCase))
+        var stateChanged =
+            _browserActive != active ||
+            _activeBrowserProcessId != browserProcessId ||
+            !string.Equals(_activeBrowserPath, executablePath, StringComparison.OrdinalIgnoreCase);
+
+        var now = DateTimeOffset.UtcNow;
+        var heartbeatDue = active && now - _lastSentUtc >= HeartbeatInterval;
+
+        if (!stateChanged && !heartbeatDue)
             return;
 
         _browserActive = active;
+        _activeBrowserProcessId = browserProcessId;
         _activeBrowserPath = executablePath;
+        _lastSentUtc = now;
 
-        // This prototype intentionally reports state locally only. Authenticated
-        // service IPC is added in the next milestone; no browsing history is collected.
-        Trace.WriteLine(active
-            ? $"Browser activity active: {executablePath}"
-            : "Browser activity inactive.");
+        SendBrowserActivity(new BrowserActivityMessage(active, browserProcessId, executablePath));
+    }
+
+    private static void SendBrowserActivity(BrowserActivityMessage message)
+    {
+        try
+        {
+            using var pipe = new NamedPipeClientStream(
+                ".",
+                ServiceProtocol.PipeName,
+                PipeDirection.InOut,
+                PipeOptions.None);
+
+            pipe.Connect(750);
+            pipe.ReadTimeout = 1000;
+            pipe.WriteTimeout = 1000;
+
+            using var writer = new StreamWriter(pipe) { AutoFlush = true };
+            using var reader = new StreamReader(pipe);
+
+            var command = ServiceProtocol.BrowserActivityCommand + " " +
+                          JsonSerializer.Serialize(message);
+            writer.WriteLine(command);
+
+            var response = reader.ReadLine();
+            if (string.IsNullOrWhiteSpace(response))
+                Trace.WriteLine("Aegis Service returned no response to browser activity state.");
+        }
+        catch (Exception ex) when (ex is IOException or TimeoutException or
+                                   UnauthorizedAccessException or InvalidOperationException)
+        {
+            Trace.WriteLine($"Aegis browser activity IPC is unavailable: {ex.Message}");
+        }
     }
 
     private static void EnableTimer()
@@ -164,6 +213,8 @@ internal static class Program
             return;
 
         _timerId = SetTimer(IntPtr.Zero, UIntPtr.Zero, TimerIntervalMilliseconds, IntPtr.Zero);
+        if (_timerId == UIntPtr.Zero)
+            Trace.WriteLine("Aegis Activity Agent could not create its idle timer.");
     }
 
     private static void DisableTimer()
