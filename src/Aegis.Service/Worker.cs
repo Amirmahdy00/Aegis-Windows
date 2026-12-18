@@ -74,11 +74,11 @@ public sealed class Worker(
         return NamedPipeServerStreamAcl.Create(
             ServiceProtocol.PipeName,
             PipeDirection.InOut,
-            maxNumberOfServerInstances: 1,
+            1,
             PipeTransmissionMode.Byte,
             PipeOptions.Asynchronous,
-            inBufferSize: 0,
-            outBufferSize: 0,
+            0,
+            0,
             security);
     }
 }
