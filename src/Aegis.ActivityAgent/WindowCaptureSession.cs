@@ -68,6 +68,23 @@ internal sealed class WindowCaptureSession : IDisposable
     public string ExecutablePath => _executablePath;
     public int MinimumFrameIntervalMilliseconds => (int)_minimumFrameInterval.TotalMilliseconds;
 
+    public bool IsFor(
+        IntPtr windowHandle,
+        int processId,
+        string executablePath,
+        int minimumFrameIntervalMilliseconds)
+    {
+        return !_disposed &&
+               !_stopRequested &&
+               _windowHandle == windowHandle &&
+               _processId == processId &&
+               MinimumFrameIntervalMilliseconds == minimumFrameIntervalMilliseconds &&
+               string.Equals(
+                   _executablePath,
+                   Path.GetFullPath(executablePath),
+                   StringComparison.OrdinalIgnoreCase);
+    }
+
     public WindowCaptureSession(
         IntPtr windowHandle,
         int processId,
@@ -217,16 +234,16 @@ internal sealed class WindowCaptureSession : IDisposable
             if (_disposed || _stopRequested)
                 return;
 
+            var now = Stopwatch.GetTimestamp();
+            var minimumTicks = (long)(_minimumFrameInterval.TotalSeconds * Stopwatch.Frequency);
+            if (_lastFrameTimestamp != 0 && now - _lastFrameTimestamp < minimumTicks)
+                return;
+
             if (!_isStillAuthorized(_windowHandle, _processId, _executablePath))
             {
                 RequestStopOnce("The selected application is no longer foreground or active.");
                 return;
             }
-
-            var now = Stopwatch.GetTimestamp();
-            var minimumTicks = (long)(_minimumFrameInterval.TotalSeconds * Stopwatch.Frequency);
-            if (_lastFrameTimestamp != 0 && now - _lastFrameTimestamp < minimumTicks)
-                return;
 
             Direct3D11CaptureFrame? frame = null;
             try
@@ -272,7 +289,7 @@ internal sealed class WindowCaptureSession : IDisposable
             }
             catch (Exception ex) when (
                 ex is COMException or InvalidOperationException or
-                ArgumentException or ObjectDisposedException or OverflowException)
+                ArgumentException or OverflowException)
             {
                 Trace.WriteLine($"Aegis window capture stopped after a frame error: {ex.Message}");
                 RequestStopOnce("Window capture became unavailable.");
