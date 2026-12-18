@@ -23,9 +23,10 @@ function Invoke-AegisPipeCommand {
 
     try {
         $pipe.Connect($ConnectTimeoutSeconds * 1000)
-        $writer = [System.IO.StreamWriter]::new($pipe)
+        $encoding = [System.Text.UTF8Encoding]::new($false)
+        $writer = [System.IO.StreamWriter]::new($pipe, $encoding, 1024, $true)
         $writer.AutoFlush = $true
-        $reader = [System.IO.StreamReader]::new($pipe)
+        $reader = [System.IO.StreamReader]::new($pipe, $encoding, $true, 1024, $true)
 
         try {
             $writer.WriteLine($Command)
