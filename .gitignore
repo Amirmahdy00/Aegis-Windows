@@ -1,0 +1,22 @@
+# Build output
+**/bin/
+**/obj/
+.vs/
+.vscode/
+
+# User-specific files
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# Test and coverage output
+TestResults/
+coverage/
+
+# Local secrets and signing material
+*.pfx
+*.p12
+*.key
+.env
+.env.*
