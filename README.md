@@ -44,7 +44,8 @@ A standalone Windows implementation of Aegis. This repository is independent fro
 - [x] Best-effort detection of unregistered portable browsers using executable metadata (not guaranteed when metadata is missing or generic)
 - [x] Exclude known WebView and remote-desktop helper binaries from metadata-based browser recognition
 - [x] Reduce idle browser activity checks to a 10-second interval after the user idle threshold
-- [x] Local domain policy evaluation foundation with domain/subdomain matching, allow exceptions, and application-scoped rules (evaluation only; no traffic enforcement)
+- [x] Local domain policy evaluation foundation with domain/subdomain matching, allow exceptions, and application-scoped rules
+- [x] Authenticated UI-to-service IPC for reading, saving, and evaluating local domain rules (evaluation only; no traffic enforcement)
 - [ ] Browser/system protection engine
 - [ ] Local content blocking and exception handling
 - [ ] Performance and resource-use validation
