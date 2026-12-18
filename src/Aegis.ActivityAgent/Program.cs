@@ -104,7 +104,7 @@ internal static class Program
             using var process = Process.GetProcessById(checked((int)processId));
             var executablePath = process.MainModule?.FileName;
             if (string.IsNullOrWhiteSpace(executablePath) ||
-                !BrowserCatalog.IsBrowserProcess(process, executablePath))
+                !BrowserCatalog.IsBrowserProcess(executablePath))
             {
                 SetBrowserActive(false, 0, null);
                 DisableTimer();
