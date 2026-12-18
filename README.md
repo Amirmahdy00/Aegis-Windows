@@ -14,20 +14,55 @@ A standalone Windows implementation of Aegis. This repository is independent fro
 
 - `Aegis.UI`: WPF desktop interface
 - `Aegis.Core`: shared domain models and protection policy
-- Planned: `Aegis.Service`, `Aegis.AppProtection`, `Aegis.WebProtection`, `Aegis.LocalAI`, `Aegis.Storage`
+- `Aegis.Service`: Windows background service and named-pipe endpoint
+- `ApplicationCatalog`: discovers installed applications
+- `ProcessMonitor`: event-driven monitoring for selected executable paths
+- `ServiceApplicationStore`: persists the service's selected executable paths under ProgramData
 
 ## Development status
 
-**Milestone 1 — project skeleton and CI build**
+- [x] Project skeleton and GitHub Actions build
+- [x] Windows Service host and IPC foundation
+- [x] WPF application shell
+- [x] Installed application catalog and selection
+- [x] UI-to-service selection synchronization
+- [x] Event-driven selected-process monitoring
+- [x] Detect selected applications already running when monitoring starts
+- [x] Persist selected applications in service storage and restore them at service startup
+- [x] Windows Service install, startup, recovery, control, and removal scripts
+- [ ] Runtime verification of persistence across a service restart and Windows reboot
+- [ ] Browser/system protection engine
+- [ ] Local content blocking and exception handling
+- [ ] Performance and resource-use validation
+- [ ] Installer and release packaging
 
-The initial milestone establishes a buildable desktop shell and a separate core library. Protection features will be implemented in later milestones.
+## Windows Service lifecycle
 
-## Build locally (optional)
+Build or publish the service on a Windows machine/runner. The service executable is expected at the published output path as `Aegis.Service.exe`.
 
-Requires the .NET 10 SDK and Windows.
+Run PowerShell as Administrator:
 
 ```powershell
-dotnet build src/Aegis.UI/Aegis.UI.csproj -c Release
+.\scripts\Install-AegisService.ps1 -ExecutablePath "C:\path\to\publish\Aegis.Service.exe"
 ```
 
-The project is also built automatically by GitHub Actions. The workflow publishes a downloadable build artifact.
+The installer creates or updates the `AegisProtection` service, configures delayed automatic startup and recovery restarts, then starts it.
+
+Control and inspect the service:
+
+```powershell
+.\scripts\Manage-AegisService.ps1 -Action Status
+.\scripts\Manage-AegisService.ps1 -Action Start
+.\scripts\Manage-AegisService.ps1 -Action Stop
+.\scripts\Manage-AegisService.ps1 -Action Restart
+```
+
+Remove the service registration (does not delete the executable or saved application settings):
+
+```powershell
+.\scripts\Uninstall-AegisService.ps1
+```
+
+## Build
+
+GitHub Actions builds the service and WPF application on Windows runners and uploads the build artifact. Local compilation is optional.
