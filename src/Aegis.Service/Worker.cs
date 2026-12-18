@@ -208,6 +208,155 @@ public sealed class Worker(
             });
         }
 
+        if (command == ServiceProtocol.GetDomainPolicyCommand)
+        {
+            if (!TryGetTrustedUiClient(pipe, out var policyReader))
+            {
+                return JsonSerializer.Serialize(new
+                {
+                    ok = false,
+                    error = "Domain policy can only be read by the installed Aegis UI"
+                });
+            }
+
+            using (policyReader)
+            {
+                return JsonSerializer.Serialize(new
+                {
+                    ok = true,
+                    rules = _domainPolicy.Rules,
+                    domainPolicyState = "EvaluationOnly",
+                    domainEnforcementEnabled = false
+                });
+            }
+        }
+
+        var setDomainPolicyPrefix = ServiceProtocol.SetDomainPolicyCommand + " ";
+        if (command.StartsWith(setDomainPolicyPrefix, StringComparison.Ordinal))
+        {
+            if (!TryGetTrustedUiClient(pipe, out var policyWriter))
+            {
+                return JsonSerializer.Serialize(new
+                {
+                    ok = false,
+                    error = "Domain policy can only be changed by the installed Aegis UI"
+                });
+            }
+
+            using (policyWriter)
+            {
+                try
+                {
+                    var rules = JsonSerializer.Deserialize<DomainPolicyRule[]>(
+                        command[setDomainPolicyPrefix.Length..]);
+                    if (rules is null)
+                    {
+                        return JsonSerializer.Serialize(new
+                        {
+                            ok = false,
+                            error = "Domain policy payload must be a JSON array"
+                        });
+                    }
+
+                    var evaluator = new DomainPolicyEvaluator(rules);
+                    ServiceDomainPolicyStore.Save(evaluator.Rules);
+                    _domainPolicy = evaluator;
+
+                    logger.LogInformation(
+                        "Saved {DomainRuleCount} local domain policy rule(s). Network enforcement remains disabled.",
+                        evaluator.Rules.Count);
+
+                    return JsonSerializer.Serialize(new
+                    {
+                        ok = true,
+                        accepted = evaluator.Rules.Count,
+                        domainPolicyState = "EvaluationOnly",
+                        domainEnforcementEnabled = false
+                    });
+                }
+                catch (JsonException)
+                {
+                    return JsonSerializer.Serialize(new
+                    {
+                        ok = false,
+                        error = "Domain policy payload is not valid JSON"
+                    });
+                }
+                catch (ArgumentException ex)
+                {
+                    return JsonSerializer.Serialize(new
+                    {
+                        ok = false,
+                        error = ex.Message
+                    });
+                }
+                catch (IOException ex)
+                {
+                    logger.LogError(ex, "Could not persist the local domain policy.");
+                    return JsonSerializer.Serialize(new
+                    {
+                        ok = false,
+                        error = "Could not save the domain policy to persistent storage"
+                    });
+                }
+                catch (UnauthorizedAccessException ex)
+                {
+                    logger.LogError(ex, "Access denied while saving the local domain policy.");
+                    return JsonSerializer.Serialize(new
+                    {
+                        ok = false,
+                        error = "The service cannot write its domain policy settings"
+                    });
+                }
+            }
+        }
+
+        var evaluateDomainPrefix = ServiceProtocol.EvaluateDomainCommand + " ";
+        if (command.StartsWith(evaluateDomainPrefix, StringComparison.Ordinal))
+        {
+            if (!TryGetTrustedUiClient(pipe, out var policyEvaluatorClient))
+            {
+                return JsonSerializer.Serialize(new
+                {
+                    ok = false,
+                    error = "Domain policy can only be evaluated by the installed Aegis UI"
+                });
+            }
+
+            using (policyEvaluatorClient)
+            {
+                try
+                {
+                    var request = JsonSerializer.Deserialize<DomainPolicyEvaluationRequest>(
+                        command[evaluateDomainPrefix.Length..]);
+                    if (request is null || string.IsNullOrWhiteSpace(request.Host))
+                    {
+                        return JsonSerializer.Serialize(new
+                        {
+                            ok = false,
+                            error = "A hostname is required for domain policy evaluation"
+                        });
+                    }
+
+                    return JsonSerializer.Serialize(new
+                    {
+                        ok = true,
+                        decision = _domainPolicy.Evaluate(request.Host, request.ApplicationPath),
+                        domainPolicyState = "EvaluationOnly",
+                        domainEnforcementEnabled = false
+                    });
+                }
+                catch (JsonException)
+                {
+                    return JsonSerializer.Serialize(new
+                    {
+                        ok = false,
+                        error = "Domain evaluation payload is not valid JSON"
+                    });
+                }
+            }
+        }
+
         var browserPrefix = ServiceProtocol.BrowserActivityCommand + " ";
         if (command.StartsWith(browserPrefix, StringComparison.Ordinal))
         {
