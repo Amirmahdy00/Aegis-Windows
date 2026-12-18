@@ -16,13 +16,6 @@ internal static class Program
     private const uint IdleThresholdMilliseconds = 60_000;
     private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(10);
 
-    private static readonly HashSet<string> BrowserProcessNames = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "chrome", "msedge", "firefox", "brave", "opera", "opera_gx",
-        "vivaldi", "browser", "waterfox", "librewolf", "chromium",
-        "thorium", "arc", "zen", "floorp"
-    };
-
     private static WinEventDelegate? _eventCallback;
     private static IntPtr _eventHook;
     private static UIntPtr _timerId = UIntPtr.Zero;
@@ -109,15 +102,9 @@ internal static class Program
         try
         {
             using var process = Process.GetProcessById(checked((int)processId));
-            if (!BrowserProcessNames.Contains(process.ProcessName))
-            {
-                SetBrowserActive(false, 0, null);
-                DisableTimer();
-                return;
-            }
-
             var executablePath = process.MainModule?.FileName;
-            if (string.IsNullOrWhiteSpace(executablePath))
+            if (string.IsNullOrWhiteSpace(executablePath) ||
+                !BrowserCatalog.IsBrowserProcess(process, executablePath))
             {
                 SetBrowserActive(false, 0, null);
                 DisableTimer();
