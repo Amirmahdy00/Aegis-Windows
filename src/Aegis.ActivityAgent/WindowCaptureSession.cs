@@ -264,6 +264,9 @@ internal sealed class WindowCaptureSession : IDisposable
                 if (contentSize.Width != _captureWidth || contentSize.Height != _captureHeight)
                 {
                     EnsureSupportedSize(contentSize.Width, contentSize.Height);
+                    // Release the frame before Recreate discards the frame-pool buffers.
+                    frame.Dispose();
+                    frame = null;
                     sender.Recreate(
                         _winRtDevice!,
                         DirectXPixelFormat.B8G8R8A8UIntNormalized,
@@ -331,9 +334,19 @@ internal sealed class WindowCaptureSession : IDisposable
             if (sourceDescription.Format != (uint)DxgiFormat.B8G8R8A8Unorm)
                 throw new NotSupportedException($"Unsupported capture pixel format: {sourceDescription.Format}.");
 
-            var width = checked((int)sourceDescription.Width);
-            var height = checked((int)sourceDescription.Height);
-            EnsureSupportedSize(width, height);
+            var textureWidth = checked((int)sourceDescription.Width);
+            var textureHeight = checked((int)sourceDescription.Height);
+            EnsureSupportedSize(textureWidth, textureHeight);
+
+            // The texture may contain pixels outside ContentSize. Those pixels are
+            // undefined, so only copy the valid top-left content rectangle.
+            var contentSize = frame.ContentSize;
+            var width = checked(contentSize.Width);
+            var height = checked(contentSize.Height);
+            if (width <= 0 || height <= 0 || width > textureWidth || height > textureHeight)
+                throw new InvalidOperationException("The captured content size exceeds its Direct3D texture bounds.");
+
+            var minimumTextureRowBytes = checked(textureWidth * 4);
             var stride = checked(width * 4);
 
             EnsureStagingTexture(sourceDescription);
@@ -348,7 +361,7 @@ internal sealed class WindowCaptureSession : IDisposable
 
             try
             {
-                if (mapped.Data == IntPtr.Zero || mapped.RowPitch < (uint)stride)
+                if (mapped.Data == IntPtr.Zero || mapped.RowPitch < (uint)minimumTextureRowBytes)
                     throw new InvalidOperationException("Direct3D returned an invalid mapped frame layout.");
 
                 var byteCount = checked(stride * height);
