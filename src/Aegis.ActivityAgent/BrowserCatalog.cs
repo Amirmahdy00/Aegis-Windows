@@ -71,7 +71,7 @@ internal static class BrowserCatalog
         return BrowserMetadataTokens.Any(token =>
             Regex.IsMatch(
                 metadata,
-                $@"(?<![\\p{L}\\p{N}]){Regex.Escape(token)}(?![\\p{L}\\p{N}])",
+                $@"(?<![\p{L}\p{N}]){Regex.Escape(token)}(?![\p{L}\p{N}])",
                 RegexOptions.IgnoreCase | RegexOptions.CultureInvariant));
     }
 
