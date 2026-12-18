@@ -70,10 +70,11 @@ internal static class BrowserCatalog
 
         return BrowserMetadataTokens.Any(token =>
             Regex.IsMatch(
-                metadata,
-                $@"(?<![\p{L}\p{N}]){Regex.Escape(token)}(?![\p{L}\p{N}])",
-                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant));
-    }
+        return BrowserMetadataTokens.Any(token =>
+        {
+            var pattern = "(?<![\\p{L}\\p{N}])" + Regex.Escape(token) + "(?![\\p{L}\\p{N}])";
+            return Regex.IsMatch(metadata, pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        });
 
     private static bool IsBrowserByFileMetadata(string executablePath)
     {
