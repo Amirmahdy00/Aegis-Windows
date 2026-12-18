@@ -80,4 +80,4 @@ Remove the installed service, Activity Agent startup entry, and application bina
 
 ## Build
 
-GitHub Actions builds and publishes the Windows service, WPF UI, and Activity Agent on Windows runners, verifies their executable outputs, and uploads the deployable artifact. Local compilation is optional.
+GitHub Actions builds and publishes the Windows service, WPF UI, and Activity Agent for `win-x64` as self-contained applications, verifies their executable outputs, and uploads the deployable artifact. The publish output includes the .NET runtime required by these applications, so a separate .NET Desktop/ASP.NET runtime installation is not required on the target PC. Local compilation is optional.
