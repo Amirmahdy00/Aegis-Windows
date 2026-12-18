@@ -35,11 +35,12 @@ A standalone Windows implementation of Aegis. This repository is independent fro
 - [x] Service verifies the installed agent path and browser process/session identity
 - [x] Service expires stale browser activity state when an agent stops heartbeating
 - [x] Browser catalog reads registered Windows StartMenuInternet entries (per-user and machine-wide, 32-bit and 64-bit views)
-- [x] Smoke tests cover quoted/unquoted browser command paths and invalid registry command formats
+- [x] Smoke tests cover quoted/unquoted registry commands, invalid commands, and browser executable metadata
 - [ ] Runtime verification of persistence across a service restart and Windows reboot
 - [ ] Runtime verification of browser activity IPC and multi-session behavior
 - [ ] Runtime verification of browser detection across installed browsers and interactive sessions
-- [ ] Detection of unregistered portable browsers beyond the known fallback list
+- [x] Best-effort detection of unregistered portable browsers using executable metadata (not guaranteed when metadata is missing or generic)
+- [ ] Runtime verification of browser detection across installed browsers and interactive sessions
 - [ ] Browser/system protection engine
 - [ ] Local content blocking and exception handling
 - [ ] Performance and resource-use validation
@@ -47,7 +48,7 @@ A standalone Windows implementation of Aegis. This repository is independent fro
 
 ## Web protection architecture
 
-The active-browser and domain-protection design is documented in [docs/WEB_PROTECTION_ARCHITECTURE.md](docs/WEB_PROTECTION_ARCHITECTURE.md). The foreground-browser activity prototype, service IPC, sender/process validation, stale-state expiry, and discovery of Windows-registered browsers are implemented. Unregistered portable browsers and runtime verification remain open. Network/domain enforcement is not implemented yet.
+The active-browser and domain-protection design is documented in [docs/WEB_PROTECTION_ARCHITECTURE.md](docs/WEB_PROTECTION_ARCHITECTURE.md). The foreground-browser activity prototype, service IPC, sender/process validation, stale-state expiry, and discovery of Windows-registered browsers and best-effort executable-metadata recognition for unregistered browsers are implemented. Runtime verification remains open. Network/domain enforcement is not implemented yet.
 
 ## Windows Service lifecycle
 
