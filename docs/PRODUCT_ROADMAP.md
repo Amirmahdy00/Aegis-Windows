@@ -73,11 +73,14 @@ Implementation added:
 - [x] Stop the session when the window loses foreground authorization, is minimized/closed, the user becomes idle, or the selected-app settings no longer include it.
 - [x] Keep frame data in a pooled in-memory buffer only; clear and return it immediately after synchronous frame consumers finish.
 - [x] Sample according to protection intensity: Light 2.5 s, Balanced 1 s, Strict 0.5 s. Cursor capture is disabled.
+- [x] Validate the actual Direct3D texture dimensions before allocating the CPU buffer, and verify mapped row pitch and data pointer before copying rows.
+- [x] Attach an advisory `possibly blank/protected` hint to sampled near-black frames. This is not a definitive protected-surface detector; downstream classification must treat the hint as non-actionable/Uncertain.
+- [x] Apply a 15-second cooldown before recreating the capture session after a runtime Windows Graphics Capture/Direct3D frame failure, avoiding rapid repeated device/session creation.
 
 Remaining implementation/validation:
 - [ ] Refine handling for windows spanning monitors with mixed DPI and display changes.
-- [ ] Handle protected/black frames and capture access failures with user-facing state.
-- [ ] Add robust lifecycle handling for agent sleep/resume and device/display changes.
+- [ ] Surface suspected blank/protected frames and capture failures as clear agent/UI status; the current near-black hint is advisory only.
+- [ ] Validate device removal, display transitions, sleep/resume, and recovery after a fresh D3D device/session is created.
 - [ ] Runtime validation of minimized windows, overlays, protected surfaces, and high-DPI displays (not run in this development step, per product-owner instruction).
 
 Platform requirement: HWND-targeted `CreateForWindow` requires Windows 10 version 1903 (build 18362) or later.
@@ -125,7 +128,7 @@ Implemented now:
 - WPF application catalog, search, and selected-app UI.
 - Local settings model/storage for selected executable paths.
 - A user-session Activity Agent that detects the selected foreground window and starts a Windows Graphics Capture session for that HWND only.
-- Intensity-based frame sampling, cursor exclusion, transient pooled BGRA8 buffers, and capture suspension when foreground authorization is lost or the user becomes idle.
+- Intensity-based frame sampling, cursor exclusion, transient pooled BGRA8 buffers, capture-size/row-pitch guards, an advisory near-black frame-quality hint, and a bounded retry delay after runtime capture failures. Capture is suspended when foreground authorization is lost or the user becomes idle.
 - Per-user install/uninstall scripts and CI packaging for the UI and Activity Agent.
 
 Not implemented yet:
