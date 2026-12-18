@@ -464,9 +464,6 @@ internal sealed class WindowCaptureSession : IDisposable
 
     private void RequestStopOnce(string reason, bool retryableFailure = false)
     {
-        if (_stopRequested)
-            return;
-
         if (Interlocked.Exchange(ref _stopRequested, 1) != 0)
             return;
 
