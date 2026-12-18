@@ -12,7 +12,7 @@ The same protection path is intended for browsers and ordinary desktop applicati
 
 - Aegis.UI: WPF application catalog, search, and protection settings.
 - Aegis.Core: local settings model, validation, and selected-application matching.
-- Aegis.ActivityAgent: lightweight per-user foreground-window monitor. This is the future owner of screenshot capture, local classification, decisions, and application closure.
+- Aegis.ActivityAgent: lightweight per-user foreground-window monitor and selected-window capture owner. It captures only the authorized foreground HWND into transient memory; local classification, decisions, and application closure are still to come.
 - Settings: %LOCALAPPDATA%\Aegis\settings.json.
 
 There is no Windows Service in the core design. The Activity Agent runs unelevated in the same Windows session as the selected applications.
@@ -23,14 +23,14 @@ There is no Windows Service in the core design. The Activity Agent runs unelevat
 - [x] Local settings storage shared by the UI and Activity Agent.
 - [x] Generic foreground selected-application detection (not browser-specific).
 - [x] Pause active checks when another app is foreground or the user is idle.
-- [ ] Capture only the selected foreground window.
+- [x] Capture the selected foreground window through Windows Graphics Capture (HWND-targeted, transient in-memory frames only).
 - [ ] Local adult-content image classifier.
 - [ ] Confidence/temporal confirmation and decision engine.
 - [ ] Graceful close and narrowly scoped force-close fallback.
 - [ ] Resource optimization, resilience, and end-to-end target-PC tests.
 - [ ] Final per-user installer and release packaging.
 
-The current build does not capture screenshots, classify adult content, or close applications. It is an intermediate development build and is not ready for user testing.
+The current build can capture the selected foreground window into transient memory, but it does not yet classify adult content or close applications. It is an intermediate development build and is not ready for user testing.
 
 ## Development roadmap
 
