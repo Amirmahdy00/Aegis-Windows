@@ -41,7 +41,7 @@ internal sealed class WindowCaptureSession : IDisposable
     private readonly int _processId;
     private readonly string _executablePath;
     private readonly Func<IntPtr, int, string, bool> _isStillAuthorized;
-    private readonly Action _requestStop;
+    private readonly Action<bool> _requestStop;
     private readonly TimeSpan _minimumFrameInterval;
 
     private GraphicsCaptureItem? _item;
@@ -59,7 +59,7 @@ internal sealed class WindowCaptureSession : IDisposable
     private long _lastFrameTimestamp;
     private long _frameSequence;
     private bool _disposed;
-    private bool _stopRequested;
+    private int _stopRequested;
 
     public event Action<CapturedWindowFrame>? FrameCaptured;
 
@@ -75,7 +75,7 @@ internal sealed class WindowCaptureSession : IDisposable
         int minimumFrameIntervalMilliseconds)
     {
         return !_disposed &&
-               !_stopRequested &&
+               Volatile.Read(ref _stopRequested) == 0 &&
                _windowHandle == windowHandle &&
                _processId == processId &&
                MinimumFrameIntervalMilliseconds == minimumFrameIntervalMilliseconds &&
@@ -91,7 +91,7 @@ internal sealed class WindowCaptureSession : IDisposable
         string executablePath,
         TimeSpan minimumFrameInterval,
         Func<IntPtr, int, string, bool> isStillAuthorized,
-        Action requestStop)
+        Action<bool> requestStop)
     {
         if (windowHandle == IntPtr.Zero)
             throw new ArgumentException("A valid window handle is required.", nameof(windowHandle));
@@ -113,6 +113,8 @@ internal sealed class WindowCaptureSession : IDisposable
     public void Start()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        if (Volatile.Read(ref _stopRequested) != 0)
+            throw new InvalidOperationException("The capture session has already been stopped.");
 
         if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 18362))
             throw new PlatformNotSupportedException(
@@ -232,7 +234,7 @@ internal sealed class WindowCaptureSession : IDisposable
     {
         lock (_frameLock)
         {
-            if (_disposed || _stopRequested)
+            if (_disposed || Volatile.Read(ref _stopRequested) != 0)
                 return;
 
             Direct3D11CaptureFrame? frame = null;
@@ -262,13 +264,13 @@ internal sealed class WindowCaptureSession : IDisposable
                 if (contentSize.Width != _captureWidth || contentSize.Height != _captureHeight)
                 {
                     EnsureSupportedSize(contentSize.Width, contentSize.Height);
-                    _captureWidth = contentSize.Width;
-                    _captureHeight = contentSize.Height;
                     sender.Recreate(
                         _winRtDevice!,
                         DirectXPixelFormat.B8G8R8A8UIntNormalized,
                         2,
                         contentSize);
+                    _captureWidth = contentSize.Width;
+                    _captureHeight = contentSize.Height;
                     ReleaseComObject(ref _stagingTexture);
                     _lastFrameTimestamp = now;
                     Trace.WriteLine($"Aegis capture window resized to {_captureWidth}x{_captureHeight}.");
@@ -295,7 +297,7 @@ internal sealed class WindowCaptureSession : IDisposable
                 ArgumentException or UnauthorizedAccessException or OverflowException)
             {
                 Trace.WriteLine($"Aegis window capture stopped after a frame error: {ex.Message}");
-                RequestStopOnce("Window capture became unavailable.");
+                RequestStopOnce("Window capture became unavailable.", retryableFailure: true);
             }
             finally
             {
@@ -329,6 +331,11 @@ internal sealed class WindowCaptureSession : IDisposable
             if (sourceDescription.Format != (uint)DxgiFormat.B8G8R8A8Unorm)
                 throw new NotSupportedException($"Unsupported capture pixel format: {sourceDescription.Format}.");
 
+            var width = checked((int)sourceDescription.Width);
+            var height = checked((int)sourceDescription.Height);
+            EnsureSupportedSize(width, height);
+            var stride = checked(width * 4);
+
             EnsureStagingTexture(sourceDescription);
 
             var copyResource = GetVtableMethod<CopyResourceDelegate>(_d3dContext, 47);
@@ -339,9 +346,9 @@ internal sealed class WindowCaptureSession : IDisposable
             Marshal.ThrowExceptionForHR(
                 map(_d3dContext, _stagingTexture, 0, D3D11MapRead, 0, out var mapped));
 
-            var width = checked((int)sourceDescription.Width);
-            var height = checked((int)sourceDescription.Height);
-            var stride = checked(width * 4);
+            if (mapped.Data == IntPtr.Zero || mapped.RowPitch < (uint)stride)
+                throw new InvalidOperationException("Direct3D returned an invalid mapped frame layout.");
+
             var byteCount = checked(stride * height);
             var rentedBuffer = ArrayPool<byte>.Shared.Rent(byteCount);
 
@@ -349,9 +356,12 @@ internal sealed class WindowCaptureSession : IDisposable
             {
                 for (var y = 0; y < height; y++)
                 {
-                    var sourceRow = IntPtr.Add(mapped.Data, checked((int)(y * mapped.RowPitch)));
+                    var sourceRow = IntPtr.Add(mapped.Data, checked((int)((long)y * mapped.RowPitch)));
                     Marshal.Copy(sourceRow, rentedBuffer, y * stride, stride);
                 }
+
+                var possiblyBlankOrProtected = IsLikelyBlankOrProtectedFrame(
+                    rentedBuffer, width, height, stride);
 
                 return new CapturedWindowFrame(
                     rentedBuffer,
@@ -362,7 +372,8 @@ internal sealed class WindowCaptureSession : IDisposable
                     _windowHandle,
                     _processId,
                     Interlocked.Increment(ref _frameSequence),
-                    DateTimeOffset.UtcNow);
+                    DateTimeOffset.UtcNow,
+                    possiblyBlankOrProtected);
             }
             catch
             {
@@ -412,6 +423,32 @@ internal sealed class WindowCaptureSession : IDisposable
         _stagingFormat = source.Format;
     }
 
+    private static bool IsLikelyBlankOrProtectedFrame(byte[] pixels, int width, int height, int stride)
+    {
+        // Sample a small grid only. A near-black result is a warning, not proof that
+        // capture failed; legitimate dark content must remain available to the classifier.
+        const byte NearBlackThreshold = 8;
+        const int SamplesPerAxis = 8;
+
+        for (var sampleY = 0; sampleY < SamplesPerAxis; sampleY++)
+        {
+            var y = (int)((long)sampleY * (height - 1) / (SamplesPerAxis - 1));
+            for (var sampleX = 0; sampleX < SamplesPerAxis; sampleX++)
+            {
+                var x = (int)((long)sampleX * (width - 1) / (SamplesPerAxis - 1));
+                var offset = checked(y * stride + x * 4);
+                if (pixels[offset] > NearBlackThreshold ||
+                    pixels[offset + 1] > NearBlackThreshold ||
+                    pixels[offset + 2] > NearBlackThreshold)
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
     private static void EnsureSupportedSize(int width, int height)
     {
         if (width <= 0 || height <= 0)
@@ -425,14 +462,16 @@ internal sealed class WindowCaptureSession : IDisposable
         }
     }
 
-    private void RequestStopOnce(string reason)
+    private void RequestStopOnce(string reason, bool retryableFailure = false)
     {
         if (_stopRequested)
             return;
 
-        _stopRequested = true;
+        if (Interlocked.Exchange(ref _stopRequested, 1) != 0)
+            return;
+
         Trace.WriteLine($"Aegis capture stop requested: {reason}");
-        _requestStop();
+        _requestStop(retryableFailure);
     }
 
     public void Dispose()
@@ -586,7 +625,8 @@ internal sealed class WindowCaptureSession : IDisposable
 
 /// <summary>
 /// A transient BGRA8 window frame. Its pooled pixel buffer is cleared and returned
-/// immediately after synchronous subscribers finish handling FrameCaptured.
+/// immediately after synchronous subscribers finish handling FrameCaptured. A sampled
+/// near-black hint lets downstream inference abstain on likely protected/blank frames.
 /// </summary>
 internal sealed class CapturedWindowFrame : IDisposable
 {
@@ -601,7 +641,8 @@ internal sealed class CapturedWindowFrame : IDisposable
         IntPtr windowHandle,
         int processId,
         long sequence,
-        DateTimeOffset capturedAtUtc)
+        DateTimeOffset capturedAtUtc,
+        bool isLikelyBlankOrProtected)
     {
         _buffer = buffer;
         ByteCount = byteCount;
@@ -612,6 +653,7 @@ internal sealed class CapturedWindowFrame : IDisposable
         ProcessId = processId;
         Sequence = sequence;
         CapturedAtUtc = capturedAtUtc;
+        IsLikelyBlankOrProtected = isLikelyBlankOrProtected;
     }
 
     public ReadOnlyMemory<byte> Pixels =>
@@ -627,6 +669,7 @@ internal sealed class CapturedWindowFrame : IDisposable
     public int ProcessId { get; }
     public long Sequence { get; }
     public DateTimeOffset CapturedAtUtc { get; }
+    public bool IsLikelyBlankOrProtected { get; }
 
     public void Dispose()
     {
