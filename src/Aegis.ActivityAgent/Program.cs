@@ -367,9 +367,7 @@ internal static class Program
             _captureRetryAfterUtc = DateTimeOffset.MinValue;
         }
         catch (Exception ex) when (
-            ex is COMException or NotSupportedException or InvalidOperationException or
-            UnauthorizedAccessException or System.ComponentModel.Win32Exception or
-            ArgumentException or OverflowException or SecurityException)
+            ex is not OutOfMemoryException and not AccessViolationException)
         {
             if (capture is not null)
             {

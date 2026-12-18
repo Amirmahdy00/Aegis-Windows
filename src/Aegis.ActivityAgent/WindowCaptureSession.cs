@@ -361,8 +361,7 @@ internal sealed class WindowCaptureSession : IDisposable
                 }
             }
             catch (Exception ex) when (
-                ex is COMException or InvalidOperationException or NotSupportedException or
-                ArgumentException or UnauthorizedAccessException or OverflowException)
+                ex is not OutOfMemoryException and not AccessViolationException)
             {
                 Trace.WriteLine(
                     $"Aegis window capture stopped after a frame error: {DescribeCaptureFailure(ex)}");
