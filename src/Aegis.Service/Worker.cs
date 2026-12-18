@@ -4,6 +4,7 @@ using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Win32.SafeHandles;
 using Aegis.Core;
@@ -37,17 +38,31 @@ public sealed class Worker(
                     await using var pipe = CreateServerPipe();
                     await pipe.WaitForConnectionAsync(stoppingToken);
 
+                    using var requestTimeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                    requestTimeout.CancelAfter(TimeSpan.FromSeconds(5));
+
                     using var reader = new StreamReader(pipe);
                     await using var writer = new StreamWriter(pipe) { AutoFlush = true };
 
-                    var command = await reader.ReadLineAsync(stoppingToken);
+                    var command = await ReadBoundedLineAsync(
+                        reader,
+                        ServiceProtocol.MaximumMessageLength,
+                        requestTimeout.Token);
                     var response = HandleCommand(command, pipe);
 
-                    await writer.WriteLineAsync(response);
+                    await writer.WriteLineAsync(response.AsMemory(), requestTimeout.Token);
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
                     break;
+                }
+                catch (OperationCanceledException)
+                {
+                    logger.LogWarning("Aegis IPC request exceeded the 5-second processing timeout.");
+                }
+                catch (InvalidDataException ex)
+                {
+                    logger.LogWarning(ex, "Rejected an oversized Aegis IPC request.");
                 }
                 catch (IOException ex)
                 {
@@ -69,6 +84,33 @@ public sealed class Worker(
         await cleanupTask;
     }
 
+    private async Task<string?> ReadBoundedLineAsync(
+        StreamReader reader,
+        int maximumLength,
+        CancellationToken cancellationToken)
+    {
+        var builder = new StringBuilder(Math.Min(maximumLength, 1024));
+        var buffer = new char[1024];
+
+        while (true)
+        {
+            var count = await reader.ReadAsync(buffer.AsMemory(), cancellationToken);
+            if (count == 0)
+                return builder.Length == 0 ? null : builder.ToString();
+
+            for (var index = 0; index < count; index++)
+            {
+                var character = buffer[index];
+                if (character == '\n')
+                    return builder.ToString().TrimEnd('\r');
+
+                if (builder.Length >= maximumLength)
+                    throw new InvalidDataException("IPC request exceeded the maximum message length.");
+
+                builder.Append(character);
+            }
+        }
+    }
     private async Task CleanupStaleBrowserAgentsAsync(CancellationToken stoppingToken)
     {
         while (!stoppingToken.IsCancellationRequested)
