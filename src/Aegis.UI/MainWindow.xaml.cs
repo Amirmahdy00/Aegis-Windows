@@ -37,12 +37,7 @@ public partial class MainWindow : Window
         if (item is not ApplicationEntry application)
             return false;
 
-        var query = ApplicationSearchTextBox.Text.Trim();
-        if (string.IsNullOrWhiteSpace(query))
-            return true;
-
-        return application.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-               application.ExecutablePath.Contains(query, StringComparison.OrdinalIgnoreCase);
+        return ApplicationSearch.Matches(application, ApplicationSearchTextBox.Text);
     }
 
     private void RefreshApplicationCatalog()
