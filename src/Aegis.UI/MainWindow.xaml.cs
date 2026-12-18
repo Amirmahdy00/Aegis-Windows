@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.IO;
 using System.IO.Pipes;
 using System.Text.Json;
@@ -8,14 +9,79 @@ namespace Aegis.UI;
 
 public partial class MainWindow : Window
 {
+    private readonly ObservableCollection<ApplicationEntry> _applications = new();
+
     public MainWindow()
     {
         InitializeComponent();
 
         var profile = ProtectionProfile.Default;
-        ScopeValue.Text = profile.Scope.ToString();
-        IntensityValue.Text = profile.Intensity.ToString();
-        BrowserModeValue.Text = profile.BrowserMode.ToString();
+        ProfileSummaryText.Text = $"{profile.Scope} • {profile.Intensity} • {profile.BrowserMode} browser mode";
+
+        ApplicationsGrid.ItemsSource = _applications;
+        RefreshApplicationCatalog();
+    }
+
+    private void RefreshApplicationCatalog()
+    {
+        try
+        {
+            var selectedPaths = ApplicationSelectionStore.Load();
+            foreach (var current in _applications.Where(item => item.IsSelected))
+                selectedPaths.Add(current.ExecutablePath);
+
+            var discovered = ApplicationCatalog.Discover();
+            _applications.Clear();
+
+            foreach (var application in discovered)
+            {
+                application.IsSelected = selectedPaths.Contains(application.ExecutablePath);
+                _applications.Add(application);
+            }
+
+            UpdateCatalogStatus();
+        }
+        catch (Exception)
+        {
+            CatalogStatusText.Text = "Could not read the application catalog.";
+        }
+    }
+
+    private void UpdateCatalogStatus()
+    {
+        var selectedCount = _applications.Count(item => item.IsSelected);
+        CatalogStatusText.Text = $"{_applications.Count} found • {selectedCount} selected";
+    }
+
+    private void RefreshApplicationsButton_Click(object sender, RoutedEventArgs e)
+    {
+        RefreshApplicationCatalog();
+    }
+
+    private void SaveSelectionButton_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var selectedPaths = _applications
+                .Where(item => item.IsSelected)
+                .Select(item => item.ExecutablePath);
+
+            ApplicationSelectionStore.Save(selectedPaths);
+            UpdateCatalogStatus();
+            MessageBox.Show(
+                "Your protected-application selection has been saved on this Windows account.",
+                "Aegis",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(
+                $"Could not save the selection: {ex.Message}",
+                "Aegis",
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
+        }
     }
 
     private async void CheckServiceButton_Click(object sender, RoutedEventArgs e)
