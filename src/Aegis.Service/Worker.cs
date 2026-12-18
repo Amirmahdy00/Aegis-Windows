@@ -1,3 +1,8 @@
+using System.IO.Pipes;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text.Json;
+using Aegis.Core;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -6,28 +11,74 @@ namespace Aegis.Service;
 public sealed class Worker(
     ILogger<Worker> logger) : BackgroundService
 {
-    private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(30);
-
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         logger.LogInformation("Aegis Protection Service started.");
 
-        using var timer = new PeriodicTimer(HeartbeatInterval);
-
-        try
+        while (!stoppingToken.IsCancellationRequested)
         {
-            while (await timer.WaitForNextTickAsync(stoppingToken))
+            try
             {
-                logger.LogDebug("Aegis service heartbeat.");
+                await using var pipe = CreateServerPipe();
+                await pipe.WaitForConnectionAsync(stoppingToken);
+
+                using var reader = new StreamReader(pipe);
+                await using var writer = new StreamWriter(pipe) { AutoFlush = true };
+
+                var command = await reader.ReadLineAsync(stoppingToken);
+                var response = command == ServiceProtocol.StatusCommand
+                    ? JsonSerializer.Serialize(new
+                    {
+                        ok = true,
+                        service = "Aegis Protection Service",
+                        state = "Running",
+                        timestampUtc = DateTimeOffset.UtcNow
+                    })
+                    : JsonSerializer.Serialize(new
+                    {
+                        ok = false,
+                        error = "Unsupported command"
+                    });
+
+                await writer.WriteLineAsync(response);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (IOException ex)
+            {
+                logger.LogWarning(ex, "Aegis IPC connection ended unexpectedly.");
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Unexpected error in Aegis IPC server.");
+                await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
             }
         }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-        {
-            // Expected during a normal Windows service stop.
-        }
-        finally
-        {
-            logger.LogInformation("Aegis Protection Service is stopping.");
-        }
+
+        logger.LogInformation("Aegis Protection Service is stopping.");
+    }
+
+    private static NamedPipeServerStream CreateServerPipe()
+    {
+        var security = new PipeSecurity();
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+
+        var interactiveUsers = new SecurityIdentifier(WellKnownSidType.InteractiveSid, null);
+        security.AddAccessRule(new PipeAccessRule(
+            interactiveUsers,
+            PipeAccessRights.ReadWrite | PipeAccessRights.CreateNewInstance,
+            AccessControlType.Allow));
+
+        return NamedPipeServerStreamAcl.Create(
+            ServiceProtocol.PipeName,
+            PipeDirection.InOut,
+            maxNumberOfServerInstances: 1,
+            PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous,
+            inBufferSize: 0,
+            outBufferSize: 0,
+            security);
     }
 }
