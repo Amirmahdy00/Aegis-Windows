@@ -11,6 +11,9 @@ namespace Aegis.Service;
 public sealed class Worker(
     ILogger<Worker> logger) : BackgroundService
 {
+    private readonly HashSet<string> _protectedApplications =
+        new(StringComparer.OrdinalIgnoreCase);
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         logger.LogInformation("Aegis Protection Service started.");
@@ -26,19 +29,7 @@ public sealed class Worker(
                 await using var writer = new StreamWriter(pipe) { AutoFlush = true };
 
                 var command = await reader.ReadLineAsync(stoppingToken);
-                var response = command == ServiceProtocol.StatusCommand
-                    ? JsonSerializer.Serialize(new
-                    {
-                        ok = true,
-                        service = "Aegis Protection Service",
-                        state = "Running",
-                        timestampUtc = DateTimeOffset.UtcNow
-                    })
-                    : JsonSerializer.Serialize(new
-                    {
-                        ok = false,
-                        error = "Unsupported command"
-                    });
+                var response = HandleCommand(command);
 
                 await writer.WriteLineAsync(response);
             }
@@ -58,6 +49,117 @@ public sealed class Worker(
         }
 
         logger.LogInformation("Aegis Protection Service is stopping.");
+    }
+
+    private string HandleCommand(string? command)
+    {
+        if (string.IsNullOrWhiteSpace(command) ||
+            command.Length > ServiceProtocol.MaximumMessageLength)
+        {
+            return JsonSerializer.Serialize(new
+            {
+                ok = false,
+                error = "Invalid or oversized request"
+            });
+        }
+
+        if (command == ServiceProtocol.StatusCommand)
+        {
+            return JsonSerializer.Serialize(new
+            {
+                ok = true,
+                service = "Aegis Protection Service",
+                state = "Running",
+                protectedApplicationCount = _protectedApplications.Count,
+                timestampUtc = DateTimeOffset.UtcNow
+            });
+        }
+
+        var prefix = ServiceProtocol.SetApplicationsCommand + " ";
+        if (!command.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            return JsonSerializer.Serialize(new
+            {
+                ok = false,
+                error = "Unsupported command"
+            });
+        }
+
+        try
+        {
+            var paths = JsonSerializer.Deserialize<string[]>(command[prefix.Length..]);
+            if (paths is null || paths.Length > ServiceProtocol.MaximumApplications)
+            {
+                return JsonSerializer.Serialize(new
+                {
+                    ok = false,
+                    error = "Application list is missing or exceeds the limit"
+                });
+            }
+
+            var validated = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var path in paths)
+            {
+                if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path))
+                {
+                    return JsonSerializer.Serialize(new
+                    {
+                        ok = false,
+                        error = "Every application path must be absolute"
+                    });
+                }
+
+                var fullPath = Path.GetFullPath(path);
+                if (!fullPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+                    !File.Exists(fullPath))
+                {
+                    return JsonSerializer.Serialize(new
+                    {
+                        ok = false,
+                        error = "An application path is invalid or no longer exists"
+                    });
+                }
+
+                validated.Add(fullPath);
+            }
+
+            _protectedApplications.Clear();
+            _protectedApplications.UnionWith(validated);
+
+            logger.LogInformation(
+                "Received {ApplicationCount} selected application paths from the UI.",
+                _protectedApplications.Count);
+
+            return JsonSerializer.Serialize(new
+            {
+                ok = true,
+                accepted = _protectedApplications.Count
+            });
+        }
+        catch (JsonException)
+        {
+            return JsonSerializer.Serialize(new
+            {
+                ok = false,
+                error = "Application list payload is not valid JSON"
+            });
+        }
+        catch (ArgumentException)
+        {
+            return JsonSerializer.Serialize(new
+            {
+                ok = false,
+                error = "Application list contains an invalid path"
+            });
+        }
+        catch (NotSupportedException)
+        {
+            return JsonSerializer.Serialize(new
+            {
+                ok = false,
+                error = "Application list format is not supported"
+            });
+        }
     }
 
     private static NamedPipeServerStream CreateServerPipe()
