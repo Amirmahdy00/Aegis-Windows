@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build:
-    name: Build WPF application
+    name: Build Aegis Windows projects
     runs-on: windows-latest
 
     steps:
@@ -27,13 +27,18 @@ jobs:
       - name: Display .NET information
         run: dotnet --info
 
-      - name: Build application
+      - name: Build Windows service
+        run: dotnet build src/Aegis.Service/Aegis.Service.csproj --configuration Release
+
+      - name: Build WPF application
         run: dotnet build src/Aegis.UI/Aegis.UI.csproj --configuration Release
 
       - name: Upload build output
         uses: actions/upload-artifact@v4
         with:
           name: Aegis-Windows-build
-          path: src/Aegis.UI/bin/Release/net10.0-windows/
+          path: |
+            src/Aegis.Service/bin/Release/net10.0-windows/
+            src/Aegis.UI/bin/Release/net10.0-windows/
           if-no-files-found: error
           retention-days: 14
