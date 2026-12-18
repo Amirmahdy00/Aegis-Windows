@@ -36,6 +36,10 @@ A standalone Windows implementation of Aegis. This repository is independent fro
 - [ ] Performance and resource-use validation
 - [ ] Installer and release packaging
 
+## Web protection architecture
+
+The active-browser and domain-protection design is documented in [docs/WEB_PROTECTION_ARCHITECTURE.md](docs/WEB_PROTECTION_ARCHITECTURE.md). This is an architecture milestone only; browser activity detection and network enforcement are not implemented yet.
+
 ## Windows Service lifecycle
 
 Build or publish the service on a Windows machine/runner. The service executable is expected at the published output path as `Aegis.Service.exe`.
