@@ -1,7 +1,5 @@
 using System.Collections.ObjectModel;
 using System.IO;
-using System.IO.Pipes;
-using System.Text;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Data;
@@ -129,29 +127,12 @@ public partial class MainWindow : Window
 
         try
         {
-            await using var pipe = new NamedPipeClientStream(
-                ".",
-                ServiceProtocol.PipeName,
-                PipeDirection.InOut,
-                PipeOptions.Asynchronous);
-
-            await pipe.ConnectAsync(5000);
-
-            using var writer = new StreamWriter(
-                pipe, new UTF8Encoding(false), 1024, leaveOpen: true) { AutoFlush = true };
-            using var reader = new StreamReader(
-                pipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: true,
-                bufferSize: 1024, leaveOpen: true);
-
             var payload = JsonSerializer.Serialize(selectedPaths);
             var command = $"{ServiceProtocol.SetApplicationsCommand} {payload}";
             if (command.Length > ServiceProtocol.MaximumMessageLength)
                 throw new InvalidOperationException("The selected application list is too large.");
 
-            await writer.WriteLineAsync(command);
-            var response = await reader.ReadLineAsync();
-            if (string.IsNullOrWhiteSpace(response))
-                throw new IOException("The service returned an empty response.");
+            var response = await ServicePipeClient.SendCommandAsync(command);
 
             using var document = JsonDocument.Parse(response);
             var root = document.RootElement;
@@ -178,7 +159,7 @@ public partial class MainWindow : Window
             return true;
         }
         catch (Exception ex) when (
-            ex is IOException or TimeoutException or JsonException or InvalidOperationException)
+            ex is IOException or TimeoutException or JsonException or InvalidOperationException or OperationCanceledException)
         {
             ServiceStatusText.Text = "Service: selection saved locally; sync unavailable";
 
@@ -202,22 +183,7 @@ public partial class MainWindow : Window
 
         try
         {
-            await using var pipe = new NamedPipeClientStream(
-                ".",
-                ServiceProtocol.PipeName,
-                PipeDirection.InOut,
-                PipeOptions.Asynchronous);
-
-            await pipe.ConnectAsync(5000);
-
-            using var writer = new StreamWriter(
-                pipe, new UTF8Encoding(false), 1024, leaveOpen: true) { AutoFlush = true };
-            using var reader = new StreamReader(
-                pipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: true,
-                bufferSize: 1024, leaveOpen: true);
-
-            await writer.WriteLineAsync(ServiceProtocol.StatusCommand);
-            var response = await reader.ReadLineAsync();
+            var response = await ServicePipeClient.SendCommandAsync(ServiceProtocol.StatusCommand);
 
             if (string.IsNullOrWhiteSpace(response))
             {
