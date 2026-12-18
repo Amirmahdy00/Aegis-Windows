@@ -41,7 +41,7 @@ public sealed class Worker(
                     await pipe.WaitForConnectionAsync(stoppingToken);
 
                     using var requestTimeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-                    requestTimeout.CancelAfter(TimeSpan.FromSeconds(5));
+                    requestTimeout.CancelAfter(TimeSpan.FromSeconds(15));
 
                     using var reader = new StreamReader(
                         pipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: true,
@@ -63,7 +63,7 @@ public sealed class Worker(
                 }
                 catch (OperationCanceledException)
                 {
-                    logger.LogWarning("Aegis IPC request exceeded the 5-second processing timeout.");
+                    logger.LogWarning("Aegis IPC request exceeded the 15-second processing timeout.");
                 }
                 catch (InvalidDataException ex)
                 {
@@ -602,7 +602,7 @@ public sealed class Worker(
                 "..",
                 "ActivityAgent",
                 "Aegis.ActivityAgent.exe"));
-            var actualPath = candidate.MainModule?.FileName;
+            var actualPath = GetProcessImagePath(candidate.Id);
 
             if (candidate.SessionId <= 0 ||
                 string.IsNullOrWhiteSpace(actualPath) ||
@@ -645,7 +645,7 @@ public sealed class Worker(
                 "..",
                 "UI",
                 "Aegis.UI.exe"));
-            var actualPath = candidate.MainModule?.FileName;
+            var actualPath = GetProcessImagePath(candidate.Id);
 
             if (candidate.SessionId <= 0 ||
                 string.IsNullOrWhiteSpace(actualPath) ||
@@ -691,6 +691,39 @@ public sealed class Worker(
             0,
             security);
     }
+
+    private static string? GetProcessImagePath(int processId)
+    {
+        const uint ProcessQueryLimitedInformation = 0x1000;
+        using var processHandle = OpenProcess(
+            ProcessQueryLimitedInformation,
+            inheritHandle: false,
+            unchecked((uint)processId));
+
+        if (processHandle.IsInvalid)
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+
+        var path = new StringBuilder(32768);
+        uint pathLength = (uint)path.Capacity;
+        if (!QueryFullProcessImageName(processHandle, 0, path, ref pathLength))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+
+        return path.ToString();
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeProcessHandle OpenProcess(
+        uint desiredAccess,
+        [MarshalAs(UnmanagedType.Bool)] bool inheritHandle,
+        uint processId);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryFullProcessImageName(
+        SafeProcessHandle process,
+        uint flags,
+        StringBuilder executablePath,
+        ref uint size);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
