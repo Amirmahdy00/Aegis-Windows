@@ -73,6 +73,10 @@ public sealed class ProcessMonitor : IDisposable
             }
 
             _monitoringAvailable = true;
+            // Register event watchers before taking the snapshot so launches during
+            // the one-time scan are not silently missed.
+            ScanAlreadyRunningProcesses(names);
+
             _logger.LogInformation(
                 "Event-driven process monitoring enabled for {ExecutableCount} selected executable name(s).",
                 names.Length);
@@ -112,24 +116,72 @@ public sealed class ProcessMonitor : IDisposable
             if (string.IsNullOrWhiteSpace(executablePath))
                 return;
 
-            var fullPath = Path.GetFullPath(executablePath);
-            lock (_sync)
-            {
-                if (!_selectedPaths.Contains(fullPath))
-                    return;
-
-                _activeProcesses[processId] = fullPath;
-            }
-
-            _logger.LogInformation(
-                "Selected application started: {ExecutablePath} (PID {ProcessId}).",
-                fullPath,
-                processId);
+            TrackProcess(processId, executablePath, "started");
         }
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "A process-start event could not be resolved to an executable path.");
         }
+    }
+
+    private void ScanAlreadyRunningProcesses(IEnumerable<string> executableNames)
+    {
+        foreach (var executableName in executableNames)
+        {
+            var processName = Path.GetFileNameWithoutExtension(executableName);
+            if (string.IsNullOrWhiteSpace(processName))
+                continue;
+
+            Process[] processes;
+            try
+            {
+                processes = Process.GetProcessesByName(processName);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Could not enumerate existing processes named {ProcessName}.", processName);
+                continue;
+            }
+
+            foreach (var process in processes)
+            {
+                using (process)
+                {
+                    try
+                    {
+                        var executablePath = process.MainModule?.FileName;
+                        if (!string.IsNullOrWhiteSpace(executablePath))
+                            TrackProcess(checked((uint)process.Id), executablePath, "already running");
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogDebug(ex, "Could not inspect an existing process named {ProcessName}.", processName);
+                    }
+                }
+            }
+        }
+    }
+
+    private void TrackProcess(uint processId, string executablePath, string eventName)
+    {
+        var fullPath = Path.GetFullPath(executablePath);
+        lock (_sync)
+        {
+            if (!_selectedPaths.Contains(fullPath))
+                return;
+
+            // Ignore duplicate start notifications and snapshot/event overlap.
+            if (_activeProcesses.ContainsKey(processId))
+                return;
+
+            _activeProcesses[processId] = fullPath;
+        }
+
+        _logger.LogInformation(
+            "Selected application {EventName}: {ExecutablePath} (PID {ProcessId}).",
+            eventName,
+            fullPath,
+            processId);
     }
 
     private void OnProcessStopped(object sender, EventArrivedEventArgs e)
