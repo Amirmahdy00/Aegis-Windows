@@ -18,7 +18,7 @@ internal static class BrowserCatalog
     private static readonly HashSet<string> KnownBrowserProcessNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "chrome", "msedge", "firefox", "brave", "opera", "opera_gx",
-        "vivaldi", "browser", "waterfox", "librewolf", "chromium",
+        "vivaldi", "waterfox", "librewolf", "chromium",
         "thorium", "arc", "zen", "floorp", "duckduckgo", "yandex",
         "safari", "maxthon", "seamonkey", "palemoon", "iridium", "midori"
     };
