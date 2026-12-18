@@ -1,0 +1,130 @@
+# Aegis Windows — Product Scope and Development Roadmap
+
+## 1. Product goal
+
+Aegis Windows is a local-first adult-content protection tool for Windows applications.
+
+The user chooses which applications are protected. While a selected application is the active foreground window, Aegis captures that window's visible content, classifies the images locally, and closes the selected application when adult content is confirmed with sufficient confidence.
+
+The same protection path applies to browsers, media players, chat clients, image viewers, games, and other selected desktop applications. Aegis is not a browser-only blocker.
+
+## 2. Non-negotiable behavior
+
+1. **User-selected applications only.** Aegis must not inspect or close applications that the user has not selected.
+2. **Foreground-only capture.** Capture only the visible window belonging to the selected foreground application. Do not continuously capture the whole desktop.
+3. **Local inference.** Images are classified on the user's PC. No cloud service is required for core protection.
+4. **No screenshot history.** Frames are transient inference inputs and are not saved by default. Logs must not contain screenshots, page contents, or browsing history.
+5. **Evidence before action.** One uncertain frame must not close an application. Use confidence thresholds and consecutive-frame confirmation, with a safe response to uncertain results.
+6. **Close the selected application.** When adult content is confirmed, close the owning selected application window/process. Never terminate unrelated applications or a broad process tree.
+7. **Sleep when not needed.** No screenshot capture or model inference when no selected application is foreground, the window is unavailable, the user is locked/idle, or protection is disabled. Load the model lazily and release resources when the active protection session ends.
+8. **Fail safely.** Capture/model errors must not cause unrelated apps to close. Report that protection is unavailable rather than guessing.
+
+## 3. Explicit non-goals — do not add these to the product
+
+These features are outside the agreed product and must not be added unless the product owner changes the scope:
+
+- Domain or website blocklists, DNS interception, DoH/QUIC filtering, proxies, VPN detection, WFP filters, or firewall rules.
+- URL-path, page-text, or network-traffic inspection.
+- Browser extensions or browser-specific enforcement.
+- Cloud classification, remote screenshot upload, browsing analytics, or content-history collection.
+- A Windows Service, WMI process-event service, or service-to-UI Named Pipe architecture for the core protection loop.
+- Always-on desktop recording, global keyboard hooks, keystroke collection, or broad process monitoring.
+
+These items were removed from the current implementation because they do not deliver the selected-app screenshot-classification-and-close behavior.
+
+## 4. Minimal architecture
+
+### Aegis.UI
+WPF settings application. It discovers installed desktop applications, supports search, lets the user choose protected executable paths, and writes settings to the current user's local profile.
+
+### Aegis.Core
+Shared settings model, input validation, selected-application matching, and later the classification/result/decision contracts. It must remain independent of UI and Windows Service code.
+
+### Aegis.ActivityAgent
+Unelevated per-user background process started at sign-in. It watches foreground-window changes, checks whether the foreground executable is selected, observes user-idle state, and becomes the owner of the future capture → inference → decision → close pipeline.
+
+### Local settings
+%LOCALAPPDATA%\Aegis\settings.json
+
+Only selected executable paths and protection preferences belong here. No screenshot or browsing-content data belongs in this file.
+
+There is deliberately no Windows Service in the core design. The Activity Agent runs in the same interactive user session as the apps it must capture and close.
+
+## 5. Required implementation phases
+
+### Phase 0 — Scope and safety contract
+- [x] Define selected-app-only protection.
+- [x] Define foreground-only, local-only, transient image handling.
+- [x] Exclude domain/network blocking and Windows Service architecture.
+
+### Phase 1 — Settings and active selected-app detection
+- [x] Discover installed desktop applications and let the user search/select them.
+- [x] Persist selected executable paths in the current user's local settings.
+- [x] Start a lightweight Activity Agent in the user session.
+- [x] Detect foreground-window changes and match the owning executable against the selected list.
+- [ ] Validate start/stop/focus changes, minimized windows, user idle/lock, and settings changes in real Windows sessions.
+- [ ] Add robust agent status, restart, and crash recovery.
+
+### Phase 2 — Capture only the selected foreground window
+- [ ] Evaluate Windows Graphics Capture for HWND-targeted capture and supported Windows versions.
+- [ ] Capture only the active selected application's window, including appropriate multi-monitor/DPI handling.
+- [ ] Stop capture immediately when focus leaves the selected app or the user becomes idle/locks the session.
+- [ ] Keep frame buffers in memory only; never persist frames by default.
+- [ ] Test capture failures, protected surfaces, minimized windows, overlays, and high-DPI displays.
+
+### Phase 3 — Local adult-content image classifier
+- [ ] Benchmark suitable local image-classification models for adult/explicit content.
+- [ ] Review model license, redistribution rights, CPU/RAM footprint, inference latency, and accuracy before choosing one.
+- [ ] Run inference locally, with optional hardware acceleration only when available.
+- [ ] Return Adult, NonAdult, or Uncertain with a confidence score.
+- [ ] Build a representative, legally usable validation dataset and measure false-positive/false-negative behavior.
+- [ ] Do not load the model until a selected app is active; release it after the active protection session ends.
+
+### Phase 4 — Decision and confirmation engine
+- [ ] Add a configurable confidence threshold for Light/Balanced/Strict intensity.
+- [ ] Require consecutive positive observations or a short temporal confirmation window before acting.
+- [ ] Treat uncertain results and inference failures as non-actionable.
+- [ ] Add per-window cooldown/de-duplication so a single episode does not trigger repeated close actions.
+- [ ] Unit-test threshold boundaries, repeated frames, uncertain results, and app switching.
+
+### Phase 5 — Safe application closure
+- [ ] Resolve the exact foreground top-level window and owning process.
+- [ ] Send a graceful close request to that selected application's window first.
+- [ ] Wait a bounded interval and verify the window/process closed.
+- [ ] Use a narrowly scoped force-close fallback only for the verified selected executable and only when configured.
+- [ ] Never close a different process, system component, or unselected application.
+- [ ] Notify the user which selected application was closed and why, without storing the captured image.
+
+### Phase 6 — Resource optimization and resilience
+- [ ] Measure idle CPU/RAM, active capture CPU/RAM, inference latency, and wakeups.
+- [ ] Keep polling/event handling dormant when no selected app is foreground.
+- [ ] Load/unload the model on demand and cap capture/inference frequency.
+- [ ] Handle multiple windows and multiple user sessions independently.
+- [ ] Recover safely from agent/model crashes without leaving stale active state.
+
+### Phase 7 — UI, installation, and release
+- [ ] Show protection state, current selected-app activity, last decision, and clear error messages.
+- [ ] Provide intensity, confirmation, and close-action preferences without exposing unnecessary technical complexity.
+- [ ] Package a per-user installer and uninstaller; do not require a Windows Service or permanent administrator privileges.
+- [ ] Add signed release artifacts, upgrade/rollback, and privacy documentation.
+- [ ] Complete end-to-end testing on target Windows versions before asking the user to install.
+
+## 6. Current implementation boundary
+
+Implemented now:
+- WPF application catalog, search, and selected-app UI.
+- Local settings model/storage for selected executable paths.
+- A user-session Activity Agent that detects whether the foreground executable is in the selected list and pauses active checks when the app loses focus or the user is idle.
+- Per-user install/uninstall scripts and CI smoke tests are being aligned with this architecture.
+
+Not implemented yet:
+- Window screenshot capture.
+- Adult-content model/inference.
+- Confirmation/decision engine.
+- Automatic application closing.
+
+**Do not describe the current build as an adult-content blocker. Do not ask the user to install or test it until the capture → classifier → decision → close chain is implemented and passes end-to-end tests.**
+
+## 7. Change-control rule
+
+Before adding any feature, check it against Sections 1–3. If it does not help select an app, capture its foreground window, classify content locally, make a safe decision, or close the selected app, it is out of scope and should not be implemented.
