@@ -35,6 +35,7 @@ A standalone Windows implementation of Aegis. This repository is independent fro
 - [x] Service verifies the installed agent path and browser process/session identity
 - [x] Service expires stale browser activity state when an agent stops heartbeating
 - [x] Browser catalog reads registered Windows StartMenuInternet entries (per-user and machine-wide, 32-bit and 64-bit views)
+- [x] Smoke tests cover quoted/unquoted browser command paths and invalid registry command formats
 - [ ] Runtime verification of persistence across a service restart and Windows reboot
 - [ ] Runtime verification of browser activity IPC and multi-session behavior
 - [ ] Runtime verification of browser detection across installed browsers and interactive sessions
