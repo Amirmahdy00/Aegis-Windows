@@ -618,7 +618,7 @@ public sealed class Worker(
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or
                                    System.ComponentModel.Win32Exception or
-                                   UnauthorizedAccessException or OverflowException)
+                                   UnauthorizedAccessException or System.Security.SecurityException or OverflowException)
         {
             logger.LogWarning(ex, "Could not authenticate the named-pipe client as the installed Activity Agent.");
             return false;
@@ -663,7 +663,7 @@ public sealed class Worker(
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or
                                    System.ComponentModel.Win32Exception or
-                                   UnauthorizedAccessException or OverflowException)
+                                   UnauthorizedAccessException or System.Security.SecurityException or OverflowException)
         {
             logger.LogWarning(ex, "Could not authenticate the named-pipe client as the installed Aegis UI.");
             return false;
