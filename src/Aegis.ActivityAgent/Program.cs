@@ -16,12 +16,12 @@ internal static class Program
     {
         "chrome", "msedge", "firefox", "brave", "opera", "opera_gx",
         "vivaldi", "browser", "waterfox", "librewolf", "chromium",
-        "thorium", "arc", "zen", " Floorp".Trim()
+        "thorium", "arc", "zen", "floorp"
     };
 
     private static WinEventDelegate? _eventCallback;
     private static IntPtr _eventHook;
-    private static bool _timerEnabled;
+    private static UIntPtr _timerId = UIntPtr.Zero;
     private static bool _browserActive;
     private static string? _activeBrowserPath;
 
@@ -160,19 +160,19 @@ internal static class Program
 
     private static void EnableTimer()
     {
-        if (_timerEnabled)
+        if (_timerId != UIntPtr.Zero)
             return;
 
-        _timerEnabled = SetTimer(IntPtr.Zero, UIntPtr.Zero, TimerIntervalMilliseconds, IntPtr.Zero) != UIntPtr.Zero;
+        _timerId = SetTimer(IntPtr.Zero, UIntPtr.Zero, TimerIntervalMilliseconds, IntPtr.Zero);
     }
 
     private static void DisableTimer()
     {
-        if (!_timerEnabled)
+        if (_timerId == UIntPtr.Zero)
             return;
 
-        KillTimer(IntPtr.Zero, UIntPtr.Zero);
-        _timerEnabled = false;
+        KillTimer(IntPtr.Zero, _timerId);
+        _timerId = UIntPtr.Zero;
     }
 
     private delegate void WinEventDelegate(
