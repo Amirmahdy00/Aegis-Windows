@@ -5,6 +5,15 @@ namespace Aegis.UI;
 
 public static class ApplicationCatalog
 {
+    private static readonly (string Name, string Executable)[] KnownBrowsers =
+    [
+        ("Google Chrome", "chrome.exe"),
+        ("Microsoft Edge", "msedge.exe"),
+        ("Mozilla Firefox", "firefox.exe"),
+        ("Brave", "brave.exe"),
+        ("Opera", "opera.exe")
+    ];
+
     public static IReadOnlyList<ApplicationEntry> Discover()
     {
         var entries = new Dictionary<string, ApplicationEntry>(StringComparer.OrdinalIgnoreCase);
@@ -13,6 +22,11 @@ public static class ApplicationCatalog
         AddUninstallRegistryEntries(entries, RegistryHive.CurrentUser, RegistryView.Default);
         AddUninstallRegistryEntries(entries, RegistryHive.LocalMachine, RegistryView.Registry64);
         AddUninstallRegistryEntries(entries, RegistryHive.LocalMachine, RegistryView.Registry32);
+
+        AddBrowserAppPathEntries(entries, RegistryHive.CurrentUser, RegistryView.Default);
+        AddBrowserAppPathEntries(entries, RegistryHive.LocalMachine, RegistryView.Registry64);
+        AddBrowserAppPathEntries(entries, RegistryHive.LocalMachine, RegistryView.Registry32);
+        AddKnownBrowserLocations(entries);
 
         return entries.Values
             .OrderBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase)
@@ -113,6 +127,72 @@ public static class ApplicationCatalog
         }
     }
 
+    private static void AddBrowserAppPathEntries(
+        IDictionary<string, ApplicationEntry> entries,
+        RegistryHive hive,
+        RegistryView view)
+    {
+        try
+        {
+            using var baseKey = RegistryKey.OpenBaseKey(hive, view);
+            foreach (var browser in KnownBrowsers)
+            {
+                try
+                {
+                    using var appPathKey = baseKey.OpenSubKey(
+                        $@"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{browser.Executable}");
+                    var registeredPath = appPathKey?.GetValue(null) as string;
+                    if (!string.IsNullOrWhiteSpace(registeredPath))
+                    {
+                        AddIfExecutable(entries, browser.Name, ExtractExecutablePath(registeredPath));
+                    }
+                }
+                catch
+                {
+                    // Continue with other registered browsers and registry views.
+                }
+            }
+        }
+        catch
+        {
+            // The registry view may not exist on this Windows installation.
+        }
+    }
+
+    private static void AddKnownBrowserLocations(IDictionary<string, ApplicationEntry> entries)
+    {
+        var roots = new[]
+        {
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
+        }.Where(path => !string.IsNullOrWhiteSpace(path))
+         .Distinct(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var root in roots)
+        {
+            AddIfExecutable(
+                entries,
+                "Google Chrome",
+                Path.Combine(root, "Google", "Chrome", "Application", "chrome.exe"));
+
+            AddIfExecutable(
+                entries,
+                "Microsoft Edge",
+                Path.Combine(root, "Microsoft", "Edge", "Application", "msedge.exe"));
+
+            AddIfExecutable(
+                entries,
+                "Brave",
+                Path.Combine(root, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"));
+
+            AddIfExecutable(
+                entries,
+                "Mozilla Firefox",
+                Path.Combine(root, "Mozilla Firefox", "firefox.exe"));
+        }
+    }
+
     private static string ExtractExecutablePath(string value)
     {
         var candidate = value.Trim();
@@ -141,7 +221,7 @@ public static class ApplicationCatalog
 
         try
         {
-            var fullPath = Path.GetFullPath(Environment.ExpandEnvironmentVariables(path.Trim()));
+            var fullPath = Path.GetFullPath(Environment.ExpandEnvironmentVariables(path.Trim().Trim('"')));
             if (!fullPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
                 !File.Exists(fullPath) ||
                 entries.ContainsKey(fullPath))
