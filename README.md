@@ -15,6 +15,7 @@ A standalone Windows implementation of Aegis. This repository is independent fro
 - `Aegis.UI`: WPF desktop interface
 - `Aegis.Core`: shared domain models and protection policy
 - `Aegis.Service`: Windows background service and named-pipe endpoint
+- `Aegis.ActivityAgent`: per-user foreground-browser activity detection prototype
 - `ApplicationCatalog`: discovers installed applications
 - `ProcessMonitor`: event-driven monitoring for selected executable paths
 - `ServiceApplicationStore`: persists the service's selected executable paths under ProgramData
