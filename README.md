@@ -44,7 +44,7 @@ A standalone Windows implementation of Aegis. This repository is independent fro
 
 ## Web protection architecture
 
-The active-browser and domain-protection design is documented in [docs/WEB_PROTECTION_ARCHITECTURE.md](docs/WEB_PROTECTION_ARCHITECTURE.md). This is an architecture milestone only; browser activity detection and network enforcement are not implemented yet.
+The active-browser and domain-protection design is documented in [docs/WEB_PROTECTION_ARCHITECTURE.md](docs/WEB_PROTECTION_ARCHITECTURE.md). The foreground-browser activity prototype and service IPC are implemented. The current agent recognizes a maintained list of common browser process names; discovery of all installed and portable browsers and runtime verification remain open. Network/domain enforcement is not implemented yet.
 
 ## Windows Service lifecycle
 
@@ -75,4 +75,4 @@ Remove the installed service, Activity Agent startup entry, and application bina
 
 ## Build
 
-GitHub Actions builds the service and WPF application on Windows runners and uploads the build artifact. Local compilation is optional.
+GitHub Actions builds and publishes the Windows service, WPF UI, and Activity Agent on Windows runners, verifies their executable outputs, and uploads the deployable artifact. Local compilation is optional.
