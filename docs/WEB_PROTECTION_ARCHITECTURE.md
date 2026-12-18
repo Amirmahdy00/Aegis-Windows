@@ -33,7 +33,7 @@ Do not install a global keyboard hook or record keystrokes. Use foreground-windo
 A lightweight per-user component is responsible for:
 
 - Detecting the foreground window and resolving its owning process.
-- Identifying browser executables using installed-app registrations and a maintained executable identity catalog.
+- Identifying browser executables using the Windows StartMenuInternet registration catalog (HKCU/HKLM, 32-bit/64-bit registry views) plus a maintained fallback list of common browser process names.
 - Checking the last-input idle duration.
 - Sending only state transitions (BrowserActive, BrowserInactive) to the Windows service over an authenticated, ACL-restricted IPC channel.
 - Sleeping or using a low-frequency check when no browser process is present; avoiding continuous polling when no browser is open.
@@ -85,13 +85,13 @@ No enforcement technology is selected as production-ready by this design note. A
 
 ## Implementation sequence
 
-1. Add the user-session activity agent and browser identity catalog.
-2. Add service IPC for authenticated browser activity transitions and stale-state expiry.
-3. Add unit/integration tests for foreground changes, idle timeout, multiple sessions, and agent crash recovery.
-4. Prototype domain policy enforcement and verify that unrelated applications are unaffected.
-5. Evaluate WFP and packaging/signing requirements before selecting a production enforcement design.
-6. Add exception handling, UI controls, diagnostics, and performance validation.
+1. [x] Add the user-session activity agent and initial browser identity catalog.
+2. [x] Add service IPC for browser activity transitions, sender/process validation, and stale-state expiry.
+3. [ ] Add automated tests for registry command parsing, foreground changes, idle timeout, multiple sessions, and agent crash recovery.
+4. [ ] Verify runtime IPC behavior on a Windows machine, including multiple sessions and service restarts.
+5. [ ] Prototype domain policy enforcement and prove unrelated applications remain unaffected.
+6. [ ] Evaluate WFP layers, DNS visibility, IPv4/IPv6 behavior, and packaging/signing requirements before production enforcement.
 
 ## Current status
 
-Architecture only. No browser activity agent, browser-domain enforcement, WFP filter, DNS interception, or URL/content blocking is implemented by this document.
+The browser activity agent and its named-pipe service integration are implemented as a prototype. Browser identity uses registered StartMenuInternet entries plus a fallback list of common browsers; portable browsers that are not registered and are not in the fallback list may not be detected. Runtime testing is still required. No browser-domain enforcement, WFP filter, DNS interception, or URL/content blocking is implemented yet.
