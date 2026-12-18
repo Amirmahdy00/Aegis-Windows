@@ -63,6 +63,9 @@ jobs:
       - name: Run browser catalog smoke tests
         run: dotnet run --project tests/Aegis.ActivityAgent.SmokeTests/Aegis.ActivityAgent.SmokeTests.csproj --configuration Release
 
+      - name: Run domain policy smoke tests
+        run: dotnet run --project tests/Aegis.DomainPolicy.SmokeTests/Aegis.DomainPolicy.SmokeTests.csproj --configuration Release
+
       - name: Publish Windows service
         run: dotnet publish src/Aegis.Service/Aegis.Service.csproj --configuration Release --runtime win-x64 --self-contained true --output artifacts/publish/Aegis.Service
 
