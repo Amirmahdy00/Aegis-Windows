@@ -86,6 +86,11 @@ Write-Host "PASS: installed Aegis UI delivered SET_APPS successfully and exited 
 # block and allow cases. This validates policy IPC without enforcing network traffic.
 $domainPolicyTestProcess = Start-Process -FilePath $uiExecutable -ArgumentList '--domain-policy-self-test' -Wait -PassThru
 if ($domainPolicyTestProcess.ExitCode -ne 0) {
+    $diagnosticPath = Join-Path $env:TEMP "Aegis.DomainPolicySelfTest.log"
+    if (Test-Path -LiteralPath $diagnosticPath) {
+        Write-Host "Domain policy self-test diagnostic:"
+        Get-Content -LiteralPath $diagnosticPath | ForEach-Object { Write-Host $_ }
+    }
     throw "The installed Aegis UI failed its domain policy IPC self-test (exit code $($domainPolicyTestProcess.ExitCode))."
 }
 Write-Host "PASS: installed Aegis UI saved and evaluated domain policy rules through the service."
