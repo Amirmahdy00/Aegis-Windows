@@ -44,6 +44,7 @@ A standalone Windows implementation of Aegis. This repository is independent fro
 - [x] Best-effort detection of unregistered portable browsers using executable metadata (not guaranteed when metadata is missing or generic)
 - [x] Exclude known WebView and remote-desktop helper binaries from metadata-based browser recognition
 - [x] Reduce idle browser activity checks to a 10-second interval after the user idle threshold
+- [x] Local domain policy evaluation foundation with domain/subdomain matching, allow exceptions, and application-scoped rules (evaluation only; no traffic enforcement)
 - [ ] Browser/system protection engine
 - [ ] Local content blocking and exception handling
 - [ ] Performance and resource-use validation
@@ -51,7 +52,7 @@ A standalone Windows implementation of Aegis. This repository is independent fro
 
 ## Web protection architecture
 
-The active-browser and domain-protection design is documented in [docs/WEB_PROTECTION_ARCHITECTURE.md](docs/WEB_PROTECTION_ARCHITECTURE.md). The foreground-browser activity prototype, service IPC, sender/process validation, stale-state expiry, and discovery of Windows-registered browsers and best-effort executable-metadata recognition for unregistered browsers are implemented. Runtime verification remains open. Network/domain enforcement is not implemented yet.
+The active-browser and domain-protection design is documented in [docs/WEB_PROTECTION_ARCHITECTURE.md](docs/WEB_PROTECTION_ARCHITECTURE.md). The foreground-browser activity prototype, service IPC, sender/process validation, stale-state expiry, and discovery of Windows-registered browsers and best-effort executable-metadata recognition for unregistered browsers are implemented. Runtime verification remains open. Local domain policy rules are persisted under ProgramData and loaded by the service in EvaluationOnly mode. Network/domain enforcement is not implemented yet.
 
 ## Windows Service lifecycle
 
