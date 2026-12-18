@@ -1,0 +1,89 @@
+[CmdletBinding()]
+param(
+    [ValidateRange(1, 30)]
+    [int]$ConnectTimeoutSeconds = 5
+)
+
+$ErrorActionPreference = "Stop"
+$serviceName = "AegisProtection"
+$pipeName = "Aegis.Control"
+
+function Invoke-AegisPipeCommand {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Command
+    )
+
+    $pipe = [System.IO.Pipes.NamedPipeClientStream]::new(
+        ".",
+        $pipeName,
+        [System.IO.Pipes.PipeDirection]::InOut,
+        [System.IO.Pipes.PipeOptions]::Asynchronous
+    )
+
+    try {
+        $pipe.Connect($ConnectTimeoutSeconds * 1000)
+        $writer = [System.IO.StreamWriter]::new($pipe)
+        $writer.AutoFlush = $true
+        $reader = [System.IO.StreamReader]::new($pipe)
+
+        try {
+            $writer.WriteLine($Command)
+            $line = $reader.ReadLine()
+            if ([string]::IsNullOrWhiteSpace($line)) {
+                throw "Aegis returned an empty IPC response."
+            }
+
+            return ($line | ConvertFrom-Json)
+        }
+        finally {
+            $reader.Dispose()
+            $writer.Dispose()
+        }
+    }
+    finally {
+        $pipe.Dispose()
+    }
+}
+
+$service = Get-Service -Name $serviceName -ErrorAction Stop
+if ($service.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Running) {
+    throw "Aegis service is not running. Current status: $($service.Status)"
+}
+Write-Host "PASS: Windows service is running."
+
+$status = Invoke-AegisPipeCommand -Command "STATUS"
+if (-not $status.ok -or $status.state -ne "Running") {
+    throw "Aegis STATUS request failed or returned an unexpected state."
+}
+Write-Host "PASS: read-only STATUS IPC request succeeded."
+
+$unauthorized = Invoke-AegisPipeCommand -Command "SET_APPS []"
+if ($unauthorized.ok -or
+    $unauthorized.error -ne "Application selection can only be changed by the installed Aegis UI") {
+    throw "Aegis did not reject SET_APPS from this non-UI PowerShell process."
+}
+Write-Host "PASS: untrusted SET_APPS request was rejected."
+
+# Hold one connection without sending a request. The service should abandon it
+# after the configured five-second request timeout and accept a new connection.
+$idlePipe = [System.IO.Pipes.NamedPipeClientStream]::new(
+    ".",
+    $pipeName,
+    [System.IO.Pipes.PipeDirection]::InOut,
+    [System.IO.Pipes.PipeOptions]::Asynchronous
+)
+try {
+    $idlePipe.Connect($ConnectTimeoutSeconds * 1000)
+    Start-Sleep -Seconds 7
+}
+finally {
+    $idlePipe.Dispose()
+}
+
+$statusAfterIdle = Invoke-AegisPipeCommand -Command "STATUS"
+if (-not $statusAfterIdle.ok -or $statusAfterIdle.state -ne "Running") {
+    throw "Aegis did not recover after an idle IPC client."
+}
+Write-Host "PASS: service recovered after an idle IPC client."
+Write-Host "All Aegis runtime IPC checks passed."
