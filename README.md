@@ -26,7 +26,8 @@ A standalone Windows implementation of Aegis. This repository is independent fro
 - [x] Windows Service host and IPC foundation
 - [x] WPF application shell
 - [x] Installed application catalog and selection
-- [x] UI-to-service selection synchronization using a shared Named Pipe client that keeps the pipe open until both stream wrappers are disposed
+- [x] UI-to-service selection synchronization through a shared Named Pipe client with bounded request timeouts
+- [x] Application list search by display name or executable path using a shared Named Pipe client that keeps the pipe open until both stream wrappers are disposed
 - [x] Application list search by display name or executable path
 - [x] Event-driven selected-process monitoring
 - [x] Detect selected applications already running when monitoring starts
