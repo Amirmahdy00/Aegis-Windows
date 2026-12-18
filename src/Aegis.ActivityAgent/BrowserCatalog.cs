@@ -83,7 +83,7 @@ internal static class BrowserCatalog
         return BrowserMetadataTokens.Any(token =>
             Regex.IsMatch(
                 metadata,
-                @"\\b" + Regex.Escape(token) + @"\\b",
+                @"\b" + Regex.Escape(token) + @"\b",
                 RegexOptions.IgnoreCase | RegexOptions.CultureInvariant));
     }
 
