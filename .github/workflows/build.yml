@@ -43,6 +43,7 @@ jobs:
               throw "PowerShell syntax validation failed for $($script.Name)."
             }
             Write-Host "Validated $($script.Name)"
+          }
 
       - name: Display .NET information
         run: dotnet --info
