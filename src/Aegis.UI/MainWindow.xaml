@@ -36,7 +36,7 @@
                 <StackPanel>
                     <TextBlock Text="Application protection" FontSize="21"
                                FontWeight="SemiBold"/>
-                    <TextBlock Text="The catalog combines Start Menu shortcuts and Windows installed-app entries. Only applications you select are saved."
+                    <TextBlock Text="The catalog combines Start Menu shortcuts and Windows installed-app entries. Only selected executable names are watched for process events; the full executable path is checked before logging."
                                TextWrapping="Wrap" Margin="0,7,0,0"
                                Foreground="#AAA6BC" FontSize="13"/>
                 </StackPanel>
@@ -112,7 +112,7 @@
                                Text="Both • Balanced • System browser mode"
                                FontSize="13" Margin="0,4,0,0"
                                Foreground="#D8D2EA"/>
-                    <TextBlock Text="Selection is stored locally for this Windows user. No application is blocked or monitored in this milestone."
+                    <TextBlock Text="Selection is stored locally for this Windows user. Aegis detects selected-app start/stop events only; it does not block, terminate, or inspect application content."
                                TextWrapping="Wrap" FontSize="12"
                                Foreground="#8F8BA3" Margin="0,8,0,0"/>
                     <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
@@ -135,7 +135,7 @@
         </Border>
 
         <DockPanel Grid.Row="2">
-            <TextBlock Text="MILESTONE 4  •  APPLICATION SELECTION"
+            <TextBlock Text="MILESTONE 6  •  SELECTED APP EVENT MONITORING"
                        Foreground="#8F8BA3" FontSize="11"
                        VerticalAlignment="Center"/>
             <TextBlock Text=".NET 10  |  WPF"
