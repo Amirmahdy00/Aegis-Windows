@@ -6,4 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\\Aegis.Core\\Aegis.Core.csproj" />
+  </ItemGroup>
 </Project>
