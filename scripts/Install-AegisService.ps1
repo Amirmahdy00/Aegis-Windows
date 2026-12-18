@@ -76,7 +76,7 @@ if ($LASTEXITCODE -ne 0) { throw "Could not configure service recovery actions."
 # Start the per-user agent at each user's interactive logon. It runs unelevated.
 $runKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
 New-Item -Path $runKey -Force | Out-Null
-Set-ItemProperty -Path $runKey -Name "AegisActivityAgent" -Type String -Value "`"$agentExecutable`""
+New-ItemProperty -Path $runKey -Name "AegisActivityAgent" -PropertyType String -Value "`"$agentExecutable`"" -Force | Out-Null
 
 Start-Service -Name $serviceName
 (Get-Service -Name $serviceName).WaitForStatus("Running", [TimeSpan]::FromSeconds(30))
