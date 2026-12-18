@@ -318,9 +318,10 @@ internal static class Program
         if (DateTimeOffset.UtcNow < _captureRetryAfterUtc)
             return;
 
+        WindowCaptureSession? capture = null;
         try
         {
-            var capture = new WindowCaptureSession(
+            capture = new WindowCaptureSession(
                 windowHandle,
                 processId,
                 executablePath,
@@ -335,12 +336,19 @@ internal static class Program
             capture.FrameCaptured += OnCapturedWindowFrame;
             capture.Start();
             _captureSession = capture;
+            capture = null;
             _captureRetryAfterUtc = DateTimeOffset.MinValue;
         }
         catch (Exception ex) when (
             ex is COMException or NotSupportedException or
             InvalidOperationException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
         {
+            if (capture is not null)
+            {
+                capture.FrameCaptured -= OnCapturedWindowFrame;
+                capture.Dispose();
+            }
+
             _captureRetryAfterUtc = DateTimeOffset.UtcNow.AddSeconds(15);
             Trace.WriteLine($"Aegis could not start foreground window capture: {ex.Message}");
         }
