@@ -17,7 +17,7 @@ public partial class MainWindow : Window
         InitializeComponent();
 
         var profile = ProtectionProfile.Default;
-        ProfileSummaryText.Text = $" {profile.Scope} • {profile.Intensity} • {profile.BrowserMode} browser mode";
+        ProfileSummaryText.Text = $"{profile.Scope} • {profile.Intensity} • {profile.BrowserMode} browser mode";
 
         _applicationView = CollectionViewSource.GetDefaultView(_applications);
         _applicationView.Filter = MatchesApplicationSearch;
