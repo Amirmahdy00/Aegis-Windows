@@ -59,6 +59,11 @@ if (-not $status.ok -or $status.state -ne "Running") {
 }
 Write-Host "PASS: read-only STATUS IPC request succeeded."
 
+if ($status.domainPolicyState -ne "EvaluationOnly" -or $status.domainEnforcementEnabled -ne $false) {
+    throw "Aegis did not report the expected evaluation-only domain policy state."
+}
+Write-Host "PASS: domain policy is loaded in evaluation-only mode; network enforcement is explicitly disabled."
+
 $unauthorized = Invoke-AegisPipeCommand -Command "SET_APPS []"
 if ($unauthorized.ok -or
     $unauthorized.error -ne "Application selection can only be changed by the installed Aegis UI") {
