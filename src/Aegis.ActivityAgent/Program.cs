@@ -49,7 +49,7 @@ internal static class Program
             EvaluateForegroundBrowser();
             while (GetMessage(out var message, IntPtr.Zero, 0, 0) > 0)
             {
-                if (message.message == WmTimer)
+                if (message.Message == WmTimer)
                 {
                     EvaluateForegroundBrowser();
                     continue;
