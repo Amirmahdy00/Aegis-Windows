@@ -36,7 +36,7 @@
                 <StackPanel>
                     <TextBlock Text="Protected applications" FontSize="21"
                                FontWeight="SemiBold"/>
-                    <TextBlock Text="Aegis will monitor only the foreground window of applications you select. Browsers and ordinary desktop applications use the same protection path. Screen capture and adult-content classification are the next implementation milestones; they are not active yet."
+                    <TextBlock Text="Aegis will monitor only the foreground window of applications you select. Browsers and ordinary desktop applications use the same protection path. When a selected application is in the foreground, Aegis captures only that window into temporary memory. Local adult-content classification and automatic closing are not implemented yet."
                                TextWrapping="Wrap" Margin="0,7,0,0"
                                Foreground="#AAA6BC" FontSize="13"/>
                 </StackPanel>
@@ -137,7 +137,7 @@
                                Text="Balanced • Local processing • Selected applications only"
                                FontSize="13" Margin="0,4,0,0"
                                Foreground="#D8D2EA"/>
-                    <TextBlock Text="Settings are stored locally for this Windows user. The background Activity Agent refreshes the selected-app list automatically. No screenshots are captured or analyzed in this build."
+                    <TextBlock Text="Settings are stored locally for this Windows user. The background Activity Agent refreshes the selected-app list automatically. Captured frames remain in temporary memory and are not saved to disk. Adult-content classification is not implemented yet."
                                TextWrapping="Wrap" FontSize="12"
                                Foreground="#8F8BA3" Margin="0,8,0,0"/>
                     <TextBlock x:Name="AgentStatusText"
