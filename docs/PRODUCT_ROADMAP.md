@@ -78,6 +78,7 @@ Implementation added:
 - [x] Pair every successful Direct3D `Map` with `Unmap` in a `finally` block, including layout-validation and allocation failures.
 - [x] Attach an advisory `possibly blank/protected` hint to sampled near-black frames. This is not a definitive protected-surface detector; downstream classification must treat the hint as non-actionable/Uncertain.
 - [x] Apply a 15-second cooldown before recreating the capture session after a runtime Windows Graphics Capture/Direct3D frame failure, avoiding rapid repeated device/session creation.
+- [x] Tag stop requests with their originating capture-session generation so delayed callbacks from an old window cannot stop a newer session.
 
 Remaining implementation/validation:
 - [ ] Refine handling for windows spanning monitors with mixed DPI and display changes.
