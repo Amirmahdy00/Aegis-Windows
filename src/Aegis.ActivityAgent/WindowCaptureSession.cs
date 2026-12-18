@@ -58,6 +58,8 @@ internal sealed class WindowCaptureSession : IDisposable
     private int _captureHeight;
     private long _lastFrameTimestamp;
     private long _frameSequence;
+    private long _captureStartedTimestamp;
+    private long _lastFrameArrivalTimestamp;
     private bool _disposed;
     private int _stopRequested;
 
@@ -67,6 +69,25 @@ internal sealed class WindowCaptureSession : IDisposable
     public int ProcessId => _processId;
     public string ExecutablePath => _executablePath;
     public int MinimumFrameIntervalMilliseconds => (int)_minimumFrameInterval.TotalMilliseconds;
+
+    public bool IsFrameStreamStalled(TimeSpan timeout)
+    {
+        if (timeout <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(timeout));
+
+        if (_disposed || Volatile.Read(ref _stopRequested) != 0)
+            return false;
+
+        var referenceTimestamp = Interlocked.Read(ref _lastFrameArrivalTimestamp);
+        if (referenceTimestamp == 0)
+            referenceTimestamp = Interlocked.Read(ref _captureStartedTimestamp);
+
+        if (referenceTimestamp == 0)
+            return false;
+
+        var timeoutTicks = (long)(timeout.TotalSeconds * Stopwatch.Frequency);
+        return Stopwatch.GetTimestamp() - referenceTimestamp >= timeoutTicks;
+    }
 
     public bool IsFor(
         IntPtr windowHandle,
@@ -149,9 +170,12 @@ internal sealed class WindowCaptureSession : IDisposable
         _captureSession.IsCursorCaptureEnabled = false;
 
         _item.Closed += OnCaptureItemClosed;
+        _item.SizeChanged += OnCaptureItemSizeChanged;
         _framePool.FrameArrived += OnFrameArrived;
 
         _lastFrameTimestamp = 0;
+        _captureStartedTimestamp = Stopwatch.GetTimestamp();
+        Interlocked.Exchange(ref _lastFrameArrivalTimestamp, 0);
         _captureSession.StartCapture();
 
         Trace.WriteLine(
@@ -236,12 +260,70 @@ internal sealed class WindowCaptureSession : IDisposable
         RequestStopOnce("The selected application window was closed.");
     }
 
+    private void OnCaptureItemSizeChanged(GraphicsCaptureItem sender, object args)
+    {
+        lock (_frameLock)
+        {
+            if (_disposed ||
+                Volatile.Read(ref _stopRequested) != 0 ||
+                _framePool is null ||
+                _winRtDevice is null)
+            {
+                return;
+            }
+
+            try
+            {
+                if (!_isStillAuthorized(_windowHandle, _processId, _executablePath))
+                {
+                    RequestStopOnce("The selected application lost foreground authorization during a size change.");
+                    return;
+                }
+
+                var newSize = sender.Size;
+                if (newSize.Width <= 0 || newSize.Height <= 0)
+                    return;
+
+                if (newSize.Width == _captureWidth && newSize.Height == _captureHeight)
+                    return;
+
+                EnsureSupportedSize(newSize.Width, newSize.Height);
+
+                // GraphicsCaptureItem reports the current pixel dimensions. Recreate
+                // the frame pool when the window moves between DPI contexts or its
+                // captured surface changes size.
+                _framePool.Recreate(
+                    _winRtDevice,
+                    DirectXPixelFormat.B8G8R8A8UIntNormalized,
+                    2,
+                    newSize);
+
+                _captureWidth = newSize.Width;
+                _captureHeight = newSize.Height;
+                _lastFrameTimestamp = 0;
+                ReleaseComObject(ref _stagingTexture);
+
+                Trace.WriteLine(
+                    $"Aegis capture surface dimensions changed to {_captureWidth}x{_captureHeight}; frame pool recreated.");
+            }
+            catch (Exception ex) when (
+                ex is COMException or InvalidOperationException or NotSupportedException or
+                ArgumentException or UnauthorizedAccessException or OverflowException)
+            {
+                Trace.WriteLine($"Aegis could not recreate the capture frame pool after a size/display change: {ex.Message}");
+                RequestStopOnce("The capture surface changed and could not be recreated.", retryableFailure: true);
+            }
+        }
+    }
+
     private void OnFrameArrived(Direct3D11CaptureFramePool sender, object args)
     {
         lock (_frameLock)
         {
             if (_disposed || Volatile.Read(ref _stopRequested) != 0)
                 return;
+
+            Interlocked.Exchange(ref _lastFrameArrivalTimestamp, Stopwatch.GetTimestamp());
 
             Direct3D11CaptureFrame? frame = null;
             try
@@ -299,6 +381,14 @@ internal sealed class WindowCaptureSession : IDisposable
                 _lastFrameTimestamp = now;
                 try
                 {
+                    // Re-check authorization after the GPU readback as focus can
+                    // change while the frame is being copied into transient memory.
+                    if (!_isStillAuthorized(_windowHandle, _processId, _executablePath))
+                    {
+                        RequestStopOnce("The selected application lost foreground authorization before frame delivery.");
+                        return;
+                    }
+
                     FrameCaptured?.Invoke(captured);
                 }
                 catch (Exception ex)
@@ -516,7 +606,10 @@ internal sealed class WindowCaptureSession : IDisposable
             if (_framePool is not null)
                 _framePool.FrameArrived -= OnFrameArrived;
             if (_item is not null)
+            {
                 _item.Closed -= OnCaptureItemClosed;
+                _item.SizeChanged -= OnCaptureItemSizeChanged;
+            }
 
             _captureSession?.Dispose();
             _captureSession = null;

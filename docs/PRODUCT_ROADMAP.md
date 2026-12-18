@@ -79,11 +79,14 @@ Implementation added:
 - [x] Attach an advisory `possibly blank/protected` hint to sampled near-black frames. This is not a definitive protected-surface detector; downstream classification must treat the hint as non-actionable/Uncertain.
 - [x] Apply a 15-second cooldown before recreating the capture session after a runtime Windows Graphics Capture/Direct3D frame failure, avoiding rapid repeated device/session creation.
 - [x] Tag stop requests with their originating capture-session generation so delayed callbacks from an old window cannot stop a newer session.
+- [x] Recreate the frame pool when GraphicsCaptureItem reports a new pixel size, including size changes caused by window resizing or movement between DPI contexts.
+- [x] Re-check foreground authorization after GPU readback and immediately before delivering a frame to a consumer.
+- [x] Detect a stalled frame-arrival stream and schedule bounded capture-session recovery, covering silent failures after display/device/sleep transitions.
+- [x] Emit a privacy-safe Activity Agent diagnostic when a sampled frame is likely blank/protected; the hint remains advisory and non-actionable.
 
 Remaining implementation/validation:
-- [ ] Refine handling for windows spanning monitors with mixed DPI and display changes.
-- [ ] Surface suspected blank/protected frames and capture failures as clear agent/UI status; the current near-black hint is advisory only.
-- [ ] Validate device removal, display transitions, sleep/resume, and recovery after a fresh D3D device/session is created.
+- [ ] Expose capture-quality and recovery status in the UI when the Phase 7 status surface is implemented.
+- [ ] Validate mixed-DPI multi-monitor transitions, device removal, display changes, sleep/resume, and fresh D3D device/session recovery in Windows runtime sessions.
 - [ ] Runtime validation of minimized windows, overlays, protected surfaces, and high-DPI displays (not run in this development step, per product-owner instruction).
 
 Platform requirements: HWND-targeted `CreateForWindow` requires Windows 10 version 1903 (build 18362) or later. However, the supported `IsCursorCaptureEnabled` API for excluding the pointer was introduced in Windows 10 version 2004 (build 19041). To preserve the no-cursor-capture requirement, Aegis starts a capture session only on build 19041 or later; older systems fail safely without starting capture.

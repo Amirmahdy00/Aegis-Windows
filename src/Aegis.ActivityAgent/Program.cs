@@ -20,6 +20,8 @@ internal static class Program
     private const uint ActiveCheckIntervalMilliseconds = 1_000;
     private const uint IdleCheckIntervalMilliseconds = 10_000;
     private const uint UserIdleThresholdMilliseconds = 60_000;
+    private const int CaptureFrameStallTimeoutSeconds = 20;
+    private const int CaptureRecoveryCooldownSeconds = 15;
 
     private static WinEventDelegate? _eventCallback;
     private static IntPtr _eventHook;
@@ -37,6 +39,7 @@ internal static class Program
     private static DateTimeOffset _captureRetryAfterUtc;
     private static WindowCaptureSession? _captureSession;
     private static int _captureFrameReportedProcessId;
+    private static int _captureFrameQualityReportedProcessId;
     private static int _captureGenerationCounter;
     private static int _activeCaptureGeneration;
 
@@ -117,7 +120,7 @@ internal static class Program
                     StopWindowCapture();
                     if (retryAfterCaptureFailure)
                     {
-                        _captureRetryAfterUtc = DateTimeOffset.UtcNow.AddSeconds(15);
+                        _captureRetryAfterUtc = DateTimeOffset.UtcNow.AddSeconds(CaptureRecoveryCooldownSeconds);
                         Trace.WriteLine("Aegis paused window-capture recovery for 15 seconds after a runtime capture failure.");
                     }
                     continue;
@@ -322,6 +325,16 @@ internal static class Program
                 executablePath,
                 _captureIntervalMilliseconds))
         {
+            if (!_captureSession.IsFrameStreamStalled(
+                    TimeSpan.FromSeconds(CaptureFrameStallTimeoutSeconds)))
+            {
+                return;
+            }
+
+            Trace.WriteLine(
+                $"Aegis detected a stalled capture frame stream for PID {processId}; the capture session will be recreated after a cooldown.");
+            StopWindowCapture();
+            _captureRetryAfterUtc = DateTimeOffset.UtcNow.AddSeconds(CaptureRecoveryCooldownSeconds);
             return;
         }
 
@@ -354,8 +367,9 @@ internal static class Program
             _captureRetryAfterUtc = DateTimeOffset.MinValue;
         }
         catch (Exception ex) when (
-            ex is COMException or NotSupportedException or
-            InvalidOperationException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+            ex is COMException or NotSupportedException or InvalidOperationException or
+            UnauthorizedAccessException or System.ComponentModel.Win32Exception or
+            ArgumentException or OverflowException or SecurityException)
         {
             if (capture is not null)
             {
@@ -366,7 +380,7 @@ internal static class Program
             if (_activeCaptureGeneration == generation)
                 _activeCaptureGeneration = 0;
 
-            _captureRetryAfterUtc = DateTimeOffset.UtcNow.AddSeconds(15);
+            _captureRetryAfterUtc = DateTimeOffset.UtcNow.AddSeconds(CaptureRecoveryCooldownSeconds);
             Trace.WriteLine($"Aegis could not start foreground window capture: {ex.Message}");
         }
     }
@@ -376,6 +390,7 @@ internal static class Program
         var capture = _captureSession;
         _captureSession = null;
         _captureFrameReportedProcessId = 0;
+        _captureFrameQualityReportedProcessId = 0;
         _activeCaptureGeneration = 0;
 
         if (capture is null)
@@ -395,6 +410,16 @@ internal static class Program
             Trace.WriteLine(
                 $"Aegis captured the selected foreground window into transient memory: " +
                 $"{frame.Width}x{frame.Height}, BGRA8, PID {frame.ProcessId}.");
+        }
+
+        if (frame.IsLikelyBlankOrProtected &&
+            Interlocked.CompareExchange(
+                ref _captureFrameQualityReportedProcessId,
+                frame.ProcessId,
+                0) == 0)
+        {
+            Trace.WriteLine(
+                $"Aegis capture quality warning for PID {frame.ProcessId}: sampled frame is near-black and may be blank/protected. This hint is advisory and must be treated as Uncertain, never as a blocking decision.");
         }
 
         // Stage 3 will pass this transient frame directly to the local image classifier.
