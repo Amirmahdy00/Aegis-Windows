@@ -86,7 +86,7 @@ Remaining implementation/validation:
 - [ ] Validate device removal, display transitions, sleep/resume, and recovery after a fresh D3D device/session is created.
 - [ ] Runtime validation of minimized windows, overlays, protected surfaces, and high-DPI displays (not run in this development step, per product-owner instruction).
 
-Platform requirement: HWND-targeted `CreateForWindow` requires Windows 10 version 1903 (build 18362) or later.
+Platform requirements: HWND-targeted `CreateForWindow` requires Windows 10 version 1903 (build 18362) or later. However, the supported `IsCursorCaptureEnabled` API for excluding the pointer was introduced in Windows 10 version 2004 (build 19041). To preserve the no-cursor-capture requirement, Aegis starts a capture session only on build 19041 or later; older systems fail safely without starting capture.
 
 ### Phase 3 — Local adult-content image classifier
 - [ ] Benchmark suitable local image-classification models for adult/explicit content.

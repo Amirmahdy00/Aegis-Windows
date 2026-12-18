@@ -123,6 +123,12 @@ internal sealed class WindowCaptureSession : IDisposable
         if (!GraphicsCaptureSession.IsSupported())
             throw new NotSupportedException("Windows Graphics Capture is not supported on this device.");
 
+        // Cursor exclusion was added in Windows 10 version 2004 (build 19041).
+        // Refuse capture on older systems rather than silently capturing the pointer.
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041))
+            throw new PlatformNotSupportedException(
+                "Aegis requires Windows 10 version 2004 (build 19041) or later to guarantee cursor exclusion.");
+
         if (!_isStillAuthorized(_windowHandle, _processId, _executablePath))
             throw new InvalidOperationException("The selected application is no longer the active foreground window.");
 
@@ -212,7 +218,7 @@ internal sealed class WindowCaptureSession : IDisposable
         try
         {
             var iid = DxgiDeviceIid;
-            Marshal.ThrowExceptionForHR(Marshal.QueryInterface(_d3dDevice, ref iid, out dxgiDevice));
+            Marshal.ThrowExceptionForHR(Marshal.QueryInterface(_d3dDevice, in iid, out dxgiDevice));
             Marshal.ThrowExceptionForHR(
                 CreateDirect3D11DeviceFromDXGIDevice(dxgiDevice, out inspectableDevice));
 
@@ -328,7 +334,7 @@ internal sealed class WindowCaptureSession : IDisposable
         {
             var accessIid = Direct3DDxgiInterfaceAccessIid;
             Marshal.ThrowExceptionForHR(
-                Marshal.QueryInterface(surfacePointer, ref accessIid, out accessPointer));
+                Marshal.QueryInterface(surfacePointer, in accessIid, out accessPointer));
 
             var getInterface = GetVtableMethod<GetDxgiInterfaceDelegate>(accessPointer, 3);
             var textureIid = D3D11Texture2DIid;
@@ -518,7 +524,8 @@ internal sealed class WindowCaptureSession : IDisposable
             _framePool?.Dispose();
             _framePool = null;
 
-            _item?.Dispose();
+            // GraphicsCaptureItem is not IDisposable in the .NET WinRT projection.
+            // Unsubscribe from Closed above and release the managed reference here.
             _item = null;
 
             _winRtDevice?.Dispose();
