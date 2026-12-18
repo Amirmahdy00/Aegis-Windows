@@ -46,7 +46,7 @@ internal sealed class WindowCaptureSession : IDisposable
     private readonly int _processId;
     private readonly string _executablePath;
     private readonly Func<IntPtr, int, string, bool> _isStillAuthorized;
-    private readonly Action<bool> _requestStop;
+    private readonly Action<CaptureStopDisposition> _requestStop;
     private readonly TimeSpan _minimumFrameInterval;
 
     private GraphicsCaptureItem? _item;
@@ -117,7 +117,7 @@ internal sealed class WindowCaptureSession : IDisposable
         string executablePath,
         TimeSpan minimumFrameInterval,
         Func<IntPtr, int, string, bool> isStillAuthorized,
-        Action<bool> requestStop)
+        Action<CaptureStopDisposition> requestStop)
     {
         if (windowHandle == IntPtr.Zero)
             throw new ArgumentException("A valid window handle is required.", nameof(windowHandle));
@@ -365,7 +365,11 @@ internal sealed class WindowCaptureSession : IDisposable
             {
                 Trace.WriteLine(
                     $"Aegis window capture stopped after a frame error: {DescribeCaptureFailure(ex)}");
-                RequestStopOnce("Window capture became unavailable.", retryableFailure: true);
+                RequestStopOnce(
+                    "Window capture became unavailable.",
+                    IsRetryableFailure(ex)
+                        ? CaptureStopDisposition.RetryableFailure
+                        : CaptureStopDisposition.PermanentFailure);
             }
             finally
             {
@@ -588,13 +592,19 @@ internal sealed class WindowCaptureSession : IDisposable
         }
     }
 
-    private void RequestStopOnce(string reason, bool retryableFailure = false)
+    internal static bool IsRetryableFailure(Exception exception) =>
+        exception is COMException or InvalidOperationException or
+        System.ComponentModel.Win32Exception;
+
+    private void RequestStopOnce(
+        string reason,
+        CaptureStopDisposition disposition = CaptureStopDisposition.StopOnly)
     {
         if (Interlocked.Exchange(ref _stopRequested, 1) != 0)
             return;
 
-        Trace.WriteLine($"Aegis capture stop requested: {reason}");
-        _requestStop(retryableFailure);
+        Trace.WriteLine($"Aegis capture stop requested: {reason} ({disposition}).");
+        _requestStop(disposition);
     }
 
     public void Dispose()
@@ -806,4 +816,12 @@ internal sealed class CapturedWindowFrame : IDisposable
         if (buffer is not null)
             ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
     }
+}
+
+
+internal enum CaptureStopDisposition
+{
+    StopOnly = 0,
+    RetryableFailure = 1,
+    PermanentFailure = 2
 }

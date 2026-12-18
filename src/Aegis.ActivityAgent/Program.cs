@@ -43,6 +43,7 @@ internal static class Program
     private static int _captureFrameReportedProcessId;
     private static int _captureFrameQualityReportedProcessId;
     private static int _captureRecoveryFailureCount;
+    private static readonly List<CaptureBlock> PermanentlyBlockedCaptureTargets = new();
     private static int _captureGenerationCounter;
     private static int _activeCaptureGeneration;
 
@@ -119,10 +120,28 @@ internal static class Program
                     if (requestedGeneration == 0 || requestedGeneration != _activeCaptureGeneration)
                         continue;
 
-                    var retryAfterCaptureFailure = message.LParam != IntPtr.Zero;
+                    var stopDisposition = (CaptureStopDisposition)message.LParam.ToInt32();
+                    var stoppedWindow = _activeWindowHandle;
+                    var stoppedProcessId = _activeProcessId;
+                    var stoppedExecutablePath = _activeExecutablePath;
+                    var stoppedInterval = _captureIntervalMilliseconds;
+
                     StopWindowCapture();
-                    if (retryAfterCaptureFailure)
+
+                    if (stopDisposition == CaptureStopDisposition.RetryableFailure)
+                    {
                         ScheduleCaptureRecovery("runtime capture failure");
+                    }
+                    else if (stopDisposition == CaptureStopDisposition.PermanentFailure &&
+                             !string.IsNullOrWhiteSpace(stoppedExecutablePath))
+                    {
+                        BlockCaptureTarget(
+                            stoppedWindow,
+                            stoppedProcessId,
+                            stoppedExecutablePath,
+                            stoppedInterval,
+                            "permanent capture failure");
+                    }
                     continue;
                 }
 
@@ -176,6 +195,7 @@ internal static class Program
                 ProtectionIntensity.Strict => 500,
                 _ => 1_000
             };
+            PermanentlyBlockedCaptureTargets.Clear();
 
             Trace.WriteLine(
                 $"Aegis Activity Agent loaded {Volatile.Read(ref _selectedApplications).Length} selected application(s).");
@@ -340,6 +360,12 @@ internal static class Program
 
         StopWindowCapture();
 
+        if (IsCaptureTargetPermanentlyBlocked(
+                windowHandle, processId, executablePath, _captureIntervalMilliseconds))
+        {
+            return;
+        }
+
         if (DateTimeOffset.UtcNow < _captureRetryAfterUtc)
             return;
 
@@ -354,11 +380,11 @@ internal static class Program
                 executablePath,
                 TimeSpan.FromMilliseconds(_captureIntervalMilliseconds),
                 IsCaptureStillAuthorized,
-                retryableFailure => PostThreadMessage(
+                stopDisposition => PostThreadMessage(
                     _mainThreadId,
                     WmCaptureStopRequested,
                     new UIntPtr(unchecked((uint)generation)),
-                    retryableFailure ? new IntPtr(1) : IntPtr.Zero));
+                    new IntPtr((int)stopDisposition)));
 
             capture.FrameCaptured += OnCapturedWindowFrame;
             capture.Start();
@@ -378,9 +404,71 @@ internal static class Program
             if (_activeCaptureGeneration == generation)
                 _activeCaptureGeneration = 0;
 
-            ScheduleCaptureRecovery($"capture session start failed: {ex.Message}");
+            if (WindowCaptureSession.IsRetryableFailure(ex))
+            {
+                ScheduleCaptureRecovery($"capture session start failed: {ex.Message}");
+            }
+            else
+            {
+                BlockCaptureTarget(
+                    windowHandle,
+                    processId,
+                    executablePath,
+                    _captureIntervalMilliseconds,
+                    $"non-retryable capture session failure: {ex.GetType().Name}");
+            }
         }
     }
+
+    private static bool IsCaptureTargetPermanentlyBlocked(
+        IntPtr windowHandle,
+        int processId,
+        string executablePath,
+        int intervalMilliseconds)
+    {
+        return PermanentlyBlockedCaptureTargets.Any(block =>
+            block.WindowHandle == windowHandle &&
+            block.ProcessId == processId &&
+            block.IntervalMilliseconds == intervalMilliseconds &&
+            string.Equals(
+                block.ExecutablePath,
+                executablePath,
+                StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static void BlockCaptureTarget(
+        IntPtr windowHandle,
+        int processId,
+        string executablePath,
+        int intervalMilliseconds,
+        string reason)
+    {
+        if (IsCaptureTargetPermanentlyBlocked(
+                windowHandle, processId, executablePath, intervalMilliseconds))
+        {
+            return;
+        }
+
+        const int MaximumBlockedTargets = 32;
+        if (PermanentlyBlockedCaptureTargets.Count >= MaximumBlockedTargets)
+            PermanentlyBlockedCaptureTargets.RemoveAt(0);
+
+        PermanentlyBlockedCaptureTargets.Add(new CaptureBlock(
+            windowHandle,
+            processId,
+            Path.GetFullPath(executablePath),
+            intervalMilliseconds));
+
+        _captureRetryAfterUtc = DateTimeOffset.MinValue;
+        Trace.WriteLine(
+            $"Aegis disabled capture retries for HWND {windowHandle}, PID {processId}, until the target or settings change ({reason}).");
+    }
+
+    private sealed record CaptureBlock(
+        IntPtr WindowHandle,
+        int ProcessId,
+        string ExecutablePath,
+        int IntervalMilliseconds);
 
     private static void ScheduleCaptureRecovery(string reason)
     {
