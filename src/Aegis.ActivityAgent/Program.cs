@@ -37,7 +37,8 @@ internal static class Program
     private static DateTimeOffset _captureRetryAfterUtc;
     private static WindowCaptureSession? _captureSession;
     private static int _captureFrameReportedProcessId;
-    private static int _captureRetryRequested;
+    private static int _captureGenerationCounter;
+    private static int _activeCaptureGeneration;
 
     [STAThread]
     private static int Main(string[] args)
@@ -108,8 +109,11 @@ internal static class Program
 
                 if (message.Message == WmCaptureStopRequested)
                 {
-                    var retryAfterCaptureFailure =
-                        Interlocked.Exchange(ref _captureRetryRequested, 0) != 0;
+                    var requestedGeneration = unchecked((int)message.WParam.ToUInt64());
+                    if (requestedGeneration == 0 || requestedGeneration != _activeCaptureGeneration)
+                        continue;
+
+                    var retryAfterCaptureFailure = message.LParam != IntPtr.Zero;
                     StopWindowCapture();
                     if (retryAfterCaptureFailure)
                     {
@@ -323,12 +327,11 @@ internal static class Program
 
         StopWindowCapture();
 
-        if (Volatile.Read(ref _captureRetryRequested) != 0 ||
-            DateTimeOffset.UtcNow < _captureRetryAfterUtc)
-        {
+        if (DateTimeOffset.UtcNow < _captureRetryAfterUtc)
             return;
-        }
 
+        var generation = Interlocked.Increment(ref _captureGenerationCounter);
+        _activeCaptureGeneration = generation;
         WindowCaptureSession? capture = null;
         try
         {
@@ -338,17 +341,11 @@ internal static class Program
                 executablePath,
                 TimeSpan.FromMilliseconds(_captureIntervalMilliseconds),
                 IsCaptureStillAuthorized,
-                retryableFailure =>
-                {
-                    if (retryableFailure)
-                        Interlocked.Exchange(ref _captureRetryRequested, 1);
-
-                    PostThreadMessage(
-                        _mainThreadId,
-                        WmCaptureStopRequested,
-                        UIntPtr.Zero,
-                        IntPtr.Zero);
-                });
+                retryableFailure => PostThreadMessage(
+                    _mainThreadId,
+                    WmCaptureStopRequested,
+                    new UIntPtr(unchecked((uint)generation)),
+                    retryableFailure ? new IntPtr(1) : IntPtr.Zero));
 
             capture.FrameCaptured += OnCapturedWindowFrame;
             capture.Start();
@@ -366,6 +363,9 @@ internal static class Program
                 capture.Dispose();
             }
 
+            if (_activeCaptureGeneration == generation)
+                _activeCaptureGeneration = 0;
+
             _captureRetryAfterUtc = DateTimeOffset.UtcNow.AddSeconds(15);
             Trace.WriteLine($"Aegis could not start foreground window capture: {ex.Message}");
         }
@@ -376,6 +376,7 @@ internal static class Program
         var capture = _captureSession;
         _captureSession = null;
         _captureFrameReportedProcessId = 0;
+        _activeCaptureGeneration = 0;
 
         if (capture is null)
             return;
