@@ -12,13 +12,15 @@ internal static class Program
     private const uint WineventOutOfContext = 0x0000;
     private const uint WineventSkipOwnProcess = 0x0002;
     private const uint WmTimer = 0x0113;
-    private const uint TimerIntervalMilliseconds = 1000;
+    private const uint ActiveTimerIntervalMilliseconds = 1000;
+    private const uint IdleTimerIntervalMilliseconds = 10_000;
     private const uint IdleThresholdMilliseconds = 60_000;
     private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(10);
 
     private static WinEventDelegate? _eventCallback;
     private static IntPtr _eventHook;
     private static UIntPtr _timerId = UIntPtr.Zero;
+    private static uint _currentTimerInterval;
     private static bool _browserActive;
     private static int _activeBrowserProcessId;
     private static string? _activeBrowserPath;
@@ -111,9 +113,11 @@ internal static class Program
                 return;
             }
 
-            EnableTimer();
             var idleMilliseconds = GetIdleMilliseconds();
             var isRecentlyUsed = idleMilliseconds <= IdleThresholdMilliseconds;
+            EnableTimer(isRecentlyUsed
+                ? ActiveTimerIntervalMilliseconds
+                : IdleTimerIntervalMilliseconds);
             SetBrowserActive(
                 isRecentlyUsed,
                 isRecentlyUsed ? process.Id : 0,
@@ -194,14 +198,26 @@ internal static class Program
         }
     }
 
-    private static void EnableTimer()
+    private static void EnableTimer(uint intervalMilliseconds)
     {
-        if (_timerId != UIntPtr.Zero)
+        if (_timerId != UIntPtr.Zero && _currentTimerInterval == intervalMilliseconds)
             return;
 
-        _timerId = SetTimer(IntPtr.Zero, UIntPtr.Zero, TimerIntervalMilliseconds, IntPtr.Zero);
+        if (_timerId != UIntPtr.Zero)
+        {
+            KillTimer(IntPtr.Zero, _timerId);
+            _timerId = UIntPtr.Zero;
+        }
+
+        _timerId = SetTimer(IntPtr.Zero, UIntPtr.Zero, intervalMilliseconds, IntPtr.Zero);
         if (_timerId == UIntPtr.Zero)
+        {
+            _currentTimerInterval = 0;
             Trace.WriteLine("Aegis Activity Agent could not create its idle timer.");
+            return;
+        }
+
+        _currentTimerInterval = intervalMilliseconds;
     }
 
     private static void DisableTimer()
@@ -211,6 +227,7 @@ internal static class Program
 
         KillTimer(IntPtr.Zero, _timerId);
         _timerId = UIntPtr.Zero;
+        _currentTimerInterval = 0;
     }
 
     private delegate void WinEventDelegate(
