@@ -81,9 +81,10 @@ jobs:
       - name: Verify Activity Agent settings startup
         shell: pwsh
         run: |
-          & ".\artifacts\publish\Aegis.ActivityAgent\Aegis.ActivityAgent.exe" --self-test
-          if ($LASTEXITCODE -ne 0) {
-            throw "Activity Agent settings self-test failed with exit code $LASTEXITCODE."
+          $agent = Join-Path (Get-Location) "artifacts/publish/Aegis.ActivityAgent/Aegis.ActivityAgent.exe"
+          $testProcess = Start-Process -FilePath $agent -ArgumentList "--self-test" -Wait -PassThru
+          if ($testProcess.ExitCode -ne 0) {
+            throw "Activity Agent settings self-test failed with exit code $($testProcess.ExitCode)."
           }
           Write-Host "PASS: Activity Agent loaded local settings and exited cleanly."
 
