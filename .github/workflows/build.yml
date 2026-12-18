@@ -45,34 +45,22 @@ jobs:
             Write-Host "Validated $($script.Name)"
           }
 
-      - name: Display .NET information
-        run: dotnet --info
+      - name: Build shared core
+        run: dotnet build src/Aegis.Core/Aegis.Core.csproj --configuration Release
 
-      - name: Build Windows service
-        run: dotnet build src/Aegis.Service/Aegis.Service.csproj --configuration Release
-
-      - name: Build WPF application
+      - name: Build WPF settings application
         run: dotnet build src/Aegis.UI/Aegis.UI.csproj --configuration Release
 
-      - name: Build browser activity agent
+      - name: Build user-session Activity Agent
         run: dotnet build src/Aegis.ActivityAgent/Aegis.ActivityAgent.csproj --configuration Release
 
-      - name: Audit NuGet dependencies
-        run: dotnet list src/Aegis.Service/Aegis.Service.csproj package --vulnerable --include-transitive
-
-      - name: Run browser catalog smoke tests
-        run: dotnet run --project tests/Aegis.ActivityAgent.SmokeTests/Aegis.ActivityAgent.SmokeTests.csproj --configuration Release
-
-      - name: Run domain policy smoke tests
-        run: dotnet run --project tests/Aegis.DomainPolicy.SmokeTests/Aegis.DomainPolicy.SmokeTests.csproj --configuration Release
-
-      - name: Publish Windows service
-        run: dotnet publish src/Aegis.Service/Aegis.Service.csproj --configuration Release --runtime win-x64 --self-contained true --output artifacts/publish/Aegis.Service
+      - name: Run selected-application smoke tests
+        run: dotnet run --project tests/Aegis.Windows.SmokeTests/Aegis.Windows.SmokeTests.csproj --configuration Release
 
       - name: Publish WPF application
         run: dotnet publish src/Aegis.UI/Aegis.UI.csproj --configuration Release --runtime win-x64 --self-contained true --output artifacts/publish/Aegis.UI
 
-      - name: Publish browser activity agent
+      - name: Publish Activity Agent
         run: dotnet publish src/Aegis.ActivityAgent/Aegis.ActivityAgent.csproj --configuration Release --runtime win-x64 --self-contained true --output artifacts/publish/Aegis.ActivityAgent
 
       - name: Verify published executables
@@ -80,7 +68,6 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $requiredFiles = @(
-            "artifacts/publish/Aegis.Service/Aegis.Service.exe",
             "artifacts/publish/Aegis.UI/Aegis.UI.exe",
             "artifacts/publish/Aegis.ActivityAgent/Aegis.ActivityAgent.exe"
           )
@@ -91,21 +78,14 @@ jobs:
             Write-Host "Verified $file"
           }
 
-      - name: Install service for Windows runtime tests
-        shell: pwsh
-        run: .\scripts\Install-AegisService.ps1 -PublishRoot ".\artifacts\publish"
-
-      - name: Verify Windows service IPC at runtime
-        shell: pwsh
-        run: .\scripts\Test-AegisRuntime.ps1
-
-      - name: Remove test service
-        if: always()
+      - name: Verify Activity Agent settings startup
         shell: pwsh
         run: |
-          if (Test-Path ".\scripts\Uninstall-AegisService.ps1") {
-            .\scripts\Uninstall-AegisService.ps1
+          & ".\artifacts\publish\Aegis.ActivityAgent\Aegis.ActivityAgent.exe" --self-test
+          if ($LASTEXITCODE -ne 0) {
+            throw "Activity Agent settings self-test failed with exit code $LASTEXITCODE."
           }
+          Write-Host "PASS: Activity Agent loaded local settings and exited cleanly."
 
       - name: Upload deployable publish output
         uses: actions/upload-artifact@v4
@@ -115,5 +95,6 @@ jobs:
             artifacts/publish/
             scripts/
             README.md
+            docs/
           if-no-files-found: error
           retention-days: 14
