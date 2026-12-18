@@ -17,6 +17,8 @@ public sealed class Worker(
     {
         logger.LogInformation("Aegis Protection Service started.");
 
+        RestoreSavedApplications();
+
         while (!stoppingToken.IsCancellationRequested)
         {
             try
@@ -49,6 +51,23 @@ public sealed class Worker(
 
         _processMonitor.Dispose();
         logger.LogInformation("Aegis Protection Service is stopping.");
+    }
+
+    private void RestoreSavedApplications()
+    {
+        try
+        {
+            var paths = ServiceApplicationStore.Load();
+            _processMonitor.Update(paths);
+            logger.LogInformation(
+                "Restored {ApplicationCount} protected application(s) from persistent service storage.",
+                paths.Length);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+        {
+            logger.LogError(ex, "Could not restore the saved application selection. Monitoring will start empty.");
+            _processMonitor.Update(Array.Empty<string>());
+        }
     }
 
     private string HandleCommand(string? command)
@@ -125,10 +144,11 @@ public sealed class Worker(
                 validated.Add(fullPath);
             }
 
+            ServiceApplicationStore.Save(validated);
             _processMonitor.Update(validated);
 
             logger.LogInformation(
-                "Received {ApplicationCount} selected application paths from the UI.",
+                "Received and persisted {ApplicationCount} selected application paths from the UI.",
                 validated.Count);
 
             return JsonSerializer.Serialize(new
@@ -161,6 +181,24 @@ public sealed class Worker(
             {
                 ok = false,
                 error = "Application list format is not supported"
+            });
+        }
+        catch (IOException ex)
+        {
+            logger.LogError(ex, "Could not persist the selected application list.");
+            return JsonSerializer.Serialize(new
+            {
+                ok = false,
+                error = "Could not save the application list to persistent storage"
+            });
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            logger.LogError(ex, "Access denied while persisting the selected application list.");
+            return JsonSerializer.Serialize(new
+            {
+                ok = false,
+                error = "The service cannot write its application settings"
             });
         }
     }
