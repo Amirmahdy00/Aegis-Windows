@@ -6,7 +6,7 @@ var builder = Host.CreateApplicationBuilder(args);
 
 builder.Services.AddWindowsService(options =>
 {
-    options.ServiceName = "Aegis Protection Service";
+    options.ServiceName = "AegisProtection";
 });
 
 builder.Services.AddHostedService<Worker>();
