@@ -90,18 +90,18 @@ jobs:
 
       - name: Install service for Windows runtime tests
         shell: pwsh
-        run: .\\scripts\\Install-AegisService.ps1 -PublishRoot ".\\artifacts\\publish"
+        run: .\scripts\Install-AegisService.ps1 -PublishRoot ".\artifacts\publish"
 
       - name: Verify Windows service IPC at runtime
         shell: pwsh
-        run: .\\scripts\\Test-AegisRuntime.ps1
+        run: .\scripts\Test-AegisRuntime.ps1
 
       - name: Remove test service
         if: always()
         shell: pwsh
         run: |
-          if (Test-Path ".\\scripts\\Uninstall-AegisService.ps1") {
-            .\\scripts\\Uninstall-AegisService.ps1
+          if (Test-Path ".\scripts\Uninstall-AegisService.ps1") {
+            .\scripts\Uninstall-AegisService.ps1
           }
 
       - name: Upload deployable publish output
