@@ -72,7 +72,7 @@ No enforcement technology is selected as production-ready by this design note. A
 - Browser process present but not foreground: low-frequency or event-assisted detection; no browser enforcement.
 - Browser foreground and recent user input: enable the policy state.
 - Browser loses foreground or the session becomes idle: suspend browser-specific enforcement.
-- Use transition-based IPC and avoid sending repeated identical state messages.
+- Use transition-based IPC and avoid sending repeated identical state messages. While a browser is foreground and the user is recently active, check idle state every second; after the idle threshold is exceeded, reduce the check interval to 10 seconds. With no browser foreground, stop the timer entirely.
 - Measure idle CPU, working set, wakeups, and transition latency before release.
 
 ## Security and reliability requirements
@@ -94,4 +94,4 @@ No enforcement technology is selected as production-ready by this design note. A
 
 ## Current status
 
-The browser activity agent and its named-pipe service integration are implemented as a prototype. Browser identity uses registered StartMenuInternet entries, common process names, and a 15-minute-cached executable metadata heuristic for unregistered portable apps. Apps with absent or generic version metadata may still be missed, so runtime coverage is not guaranteed. Runtime testing is still required. No browser-domain enforcement, WFP filter, DNS interception, or URL/content blocking is implemented yet.
+The browser activity agent and its named-pipe service integration are implemented as a prototype. Browser identity uses registered StartMenuInternet entries, common process names, and a 15-minute-cached executable metadata heuristic for unregistered portable apps. Apps with absent or generic version metadata may still be missed, so runtime coverage is not guaranteed. Metadata matching excludes known non-browser helpers such as WebView runtimes and remote-desktop hosts to reduce false positives. Runtime testing is still required. No browser-domain enforcement, WFP filter, DNS interception, or URL/content blocking is implemented yet.
