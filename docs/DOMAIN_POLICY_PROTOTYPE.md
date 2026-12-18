@@ -31,11 +31,11 @@ The Windows service stores normalized rules in:
 
 `%ProgramData%\Aegis\Service\domain-policy.json`
 
-The store is local, size-bounded, written via a temporary file, and limited to 1,000 rules. The service loads the policy at startup and reports its rule count and `EvaluationOnly` state through its status response.
+The store is local, size-bounded, written via a temporary file, and limited to 1,000 rules. The service loads the policy at startup and reports its rule count and `EvaluationOnly` state through its status response. Authenticated UI-only IPC commands now support reading rules, replacing the local rule set, and evaluating a hostname against the active in-memory policy.
 
 ## Verification
 
-The dependency-free `Aegis.DomainPolicy.SmokeTests` project covers exact and subdomain matches, lookalike domains, IDN normalization, invalid host fail-open behavior, allow exceptions, application-specific scope, exact-host rules, disabled rules, and invalid policy input.
+The dependency-free `Aegis.DomainPolicy.SmokeTests` project covers exact and subdomain matches, lookalike domains, IDN normalization, invalid host fail-open behavior, allow exceptions, application-specific scope, exact-host rules, disabled rules, and invalid policy input. The Windows runtime test invokes the installed UI executable to save a temporary test policy, evaluate both block and allow cases through the service, and read the saved rules back.
 
 ## Not yet implemented
 
