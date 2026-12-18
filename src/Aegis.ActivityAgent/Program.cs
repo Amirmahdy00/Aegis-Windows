@@ -3,6 +3,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Security;
 using System.Text;
+using System.Text.Json;
 using Aegis.Core;
 using Microsoft.Win32.SafeHandles;
 
