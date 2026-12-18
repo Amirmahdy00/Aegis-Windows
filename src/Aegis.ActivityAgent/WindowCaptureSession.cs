@@ -234,23 +234,25 @@ internal sealed class WindowCaptureSession : IDisposable
             if (_disposed || _stopRequested)
                 return;
 
-            var now = Stopwatch.GetTimestamp();
-            var minimumTicks = (long)(_minimumFrameInterval.TotalSeconds * Stopwatch.Frequency);
-            if (_lastFrameTimestamp != 0 && now - _lastFrameTimestamp < minimumTicks)
-                return;
-
-            if (!_isStillAuthorized(_windowHandle, _processId, _executablePath))
-            {
-                RequestStopOnce("The selected application is no longer foreground or active.");
-                return;
-            }
-
             Direct3D11CaptureFrame? frame = null;
             try
             {
+                // Always drain the frame pool, even when this frame is outside the
+                // configured sampling interval. Otherwise the bounded pool can fill.
                 frame = sender.TryGetNextFrame();
                 if (frame is null)
                     return;
+
+                var now = Stopwatch.GetTimestamp();
+                var minimumTicks = (long)(_minimumFrameInterval.TotalSeconds * Stopwatch.Frequency);
+                if (_lastFrameTimestamp != 0 && now - _lastFrameTimestamp < minimumTicks)
+                    return;
+
+                if (!_isStillAuthorized(_windowHandle, _processId, _executablePath))
+                {
+                    RequestStopOnce("The selected application is no longer foreground or active.");
+                    return;
+                }
 
                 var contentSize = frame.ContentSize;
                 if (contentSize.Width <= 0 || contentSize.Height <= 0)
