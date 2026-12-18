@@ -15,10 +15,10 @@
 
         <StackPanel>
             <TextBlock Text="AEGIS" FontSize="13" FontWeight="Bold"
-                       Foreground="#A78BFA" />
+                       Foreground="#A78BFA"/>
             <TextBlock Text="Windows Protection" FontSize="30"
                        FontWeight="SemiBold" Margin="0,8,0,4"/>
-            <TextBlock Text="Choose which installed applications Aegis should protect."
+            <TextBlock Text="Choose the applications whose visible content Aegis should inspect."
                        FontSize="14" Foreground="#AAA6BC"/>
         </StackPanel>
 
@@ -34,9 +34,9 @@
                 </Grid.RowDefinitions>
 
                 <StackPanel>
-                    <TextBlock Text="Application protection" FontSize="21"
+                    <TextBlock Text="Protected applications" FontSize="21"
                                FontWeight="SemiBold"/>
-                    <TextBlock Text="The catalog combines Start Menu shortcuts, installed-app entries, and known browser install locations. Search by application name or executable path. Only selected applications are watched for process events."
+                    <TextBlock Text="Aegis will monitor only the foreground window of applications you select. Browsers and ordinary desktop applications use the same protection path. Screen capture and adult-content classification are the next implementation milestones; they are not active yet."
                                TextWrapping="Wrap" Margin="0,7,0,0"
                                Foreground="#AAA6BC" FontSize="13"/>
                 </StackPanel>
@@ -134,33 +134,22 @@
                     <TextBlock Text="Protection profile" FontSize="11"
                                Foreground="#AAA6BC"/>
                     <TextBlock x:Name="ProfileSummaryText"
-                               Text="Both • Balanced • System browser mode"
+                               Text="Balanced • Local processing • Selected applications only"
                                FontSize="13" Margin="0,4,0,0"
                                Foreground="#D8D2EA"/>
-                    <TextBlock Text="Selection is stored locally for this Windows user. Aegis detects selected-app start/stop events only; it does not block, terminate, or inspect application content."
+                    <TextBlock Text="Settings are stored locally for this Windows user. The background Activity Agent refreshes the selected-app list automatically. No screenshots are captured or analyzed in this build."
                                TextWrapping="Wrap" FontSize="12"
                                Foreground="#8F8BA3" Margin="0,8,0,0"/>
-                    <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
-                        <Button x:Name="CheckServiceButton"
-                                Content="Check service status"
-                                Click="CheckServiceButton_Click"
-                                Padding="14,8"
-                                Background="#34334A"
-                                Foreground="White"
-                                BorderThickness="0"
-                                Cursor="Hand"/>
-                        <TextBlock x:Name="ServiceStatusText"
-                                   Text="Service status: not checked"
-                                   Foreground="#AAA6BC"
-                                   VerticalAlignment="Center"
-                                   Margin="14,0,0,0"/>
-                    </StackPanel>
+                    <TextBlock x:Name="AgentStatusText"
+                               Text="Background monitor status: waiting for first sign-in"
+                               Foreground="#AAA6BC"
+                               Margin="0,12,0,0"/>
                 </StackPanel>
             </Grid>
         </Border>
 
         <DockPanel Grid.Row="2">
-            <TextBlock Text="MILESTONE 6  •  SELECTED APP EVENT MONITORING"
+            <TextBlock Text="SELECTED-APPLICATION MONITORING"
                        Foreground="#8F8BA3" FontSize="11"
                        VerticalAlignment="Center"/>
             <TextBlock Text=".NET 10  |  WPF"
