@@ -1,7 +1,11 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 using Aegis.Core;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -11,46 +15,85 @@ namespace Aegis.Service;
 public sealed class Worker(
     ILogger<Worker> logger) : BackgroundService
 {
+    private static readonly TimeSpan BrowserAgentStaleAfter = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan BrowserStateCleanupInterval = TimeSpan.FromSeconds(5);
+
     private readonly ProcessMonitor _processMonitor = new(logger);
+    private readonly ConcurrentDictionary<int, BrowserAgentState> _browserAgents = new();
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         logger.LogInformation("Aegis Protection Service started.");
 
         RestoreSavedApplications();
+        var cleanupTask = CleanupStaleBrowserAgentsAsync(stoppingToken);
 
+        try
+        {
+            while (!stoppingToken.IsCancellationRequested)
+            {
+                try
+                {
+                    await using var pipe = CreateServerPipe();
+                    await pipe.WaitForConnectionAsync(stoppingToken);
+
+                    using var reader = new StreamReader(pipe);
+                    await using var writer = new StreamWriter(pipe) { AutoFlush = true };
+
+                    var command = await reader.ReadLineAsync(stoppingToken);
+                    var response = HandleCommand(command, pipe);
+
+                    await writer.WriteLineAsync(response);
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (IOException ex)
+                {
+                    logger.LogWarning(ex, "Aegis IPC connection ended unexpectedly.");
+                }
+                catch (Exception ex)
+                {
+                    logger.LogError(ex, "Unexpected error in Aegis IPC server.");
+                    await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
+                }
+            }
+        }
+        finally
+        {
+            _processMonitor.Dispose();
+            logger.LogInformation("Aegis Protection Service is stopping.");
+        }
+
+        await cleanupTask;
+    }
+
+    private async Task CleanupStaleBrowserAgentsAsync(CancellationToken stoppingToken)
+    {
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
-                await using var pipe = CreateServerPipe();
-                await pipe.WaitForConnectionAsync(stoppingToken);
-
-                using var reader = new StreamReader(pipe);
-                await using var writer = new StreamWriter(pipe) { AutoFlush = true };
-
-                var command = await reader.ReadLineAsync(stoppingToken);
-                var response = HandleCommand(command);
-
-                await writer.WriteLineAsync(response);
+                await Task.Delay(BrowserStateCleanupInterval, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
                 break;
             }
-            catch (IOException ex)
+
+            var cutoff = DateTimeOffset.UtcNow - BrowserAgentStaleAfter;
+            foreach (var entry in _browserAgents)
             {
-                logger.LogWarning(ex, "Aegis IPC connection ended unexpectedly.");
-            }
-            catch (Exception ex)
-            {
-                logger.LogError(ex, "Unexpected error in Aegis IPC server.");
-                await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
+                if (entry.Value.LastHeartbeatUtc < cutoff &&
+                    _browserAgents.TryRemove(entry.Key, out _))
+                {
+                    logger.LogInformation(
+                        "Browser activity state expired for Windows session {SessionId}.",
+                        entry.Key);
+                }
             }
         }
-
-        _processMonitor.Dispose();
-        logger.LogInformation("Aegis Protection Service is stopping.");
     }
 
     private void RestoreSavedApplications()
@@ -70,7 +113,7 @@ public sealed class Worker(
         }
     }
 
-    private string HandleCommand(string? command)
+    private string HandleCommand(string? command, NamedPipeServerStream pipe)
     {
         if (string.IsNullOrWhiteSpace(command) ||
             command.Length > ServiceProtocol.MaximumMessageLength)
@@ -92,8 +135,15 @@ public sealed class Worker(
                 protectedApplicationCount = _processMonitor.SelectedApplicationCount,
                 monitoringEnabled = _processMonitor.MonitoringEnabled,
                 activeSelectedProcessCount = _processMonitor.ActiveProcessCount,
+                activeBrowserSessionCount = _browserAgents.Count,
                 timestampUtc = DateTimeOffset.UtcNow
             });
+        }
+
+        var browserPrefix = ServiceProtocol.BrowserActivityCommand + " ";
+        if (command.StartsWith(browserPrefix, StringComparison.Ordinal))
+        {
+            return HandleBrowserActivity(command[browserPrefix.Length..], pipe);
         }
 
         var prefix = ServiceProtocol.SetApplicationsCommand + " ";
@@ -203,6 +253,142 @@ public sealed class Worker(
         }
     }
 
+    private string HandleBrowserActivity(string payload, NamedPipeServerStream pipe)
+    {
+        if (!TryGetTrustedActivityAgent(pipe, out var agent, out var sessionId))
+        {
+            return JsonSerializer.Serialize(new
+            {
+                ok = false,
+                error = "Browser activity sender is not the installed Aegis Activity Agent"
+            });
+        }
+
+        using (agent)
+        {
+            try
+            {
+                var message = JsonSerializer.Deserialize<BrowserActivityMessage>(payload);
+                if (message is null)
+                {
+                    return JsonSerializer.Serialize(new { ok = false, error = "Invalid browser activity message" });
+                }
+
+                if (!message.Active)
+                {
+                    _browserAgents.TryRemove(sessionId, out _);
+                    logger.LogDebug("Browser activity stopped for Windows session {SessionId}.", sessionId);
+                    return JsonSerializer.Serialize(new { ok = true, active = false });
+                }
+
+                if (message.BrowserProcessId <= 0 ||
+                    string.IsNullOrWhiteSpace(message.BrowserPath) ||
+                    !Path.IsPathFullyQualified(message.BrowserPath))
+                {
+                    return JsonSerializer.Serialize(new { ok = false, error = "Invalid browser process identity" });
+                }
+
+                using var browser = Process.GetProcessById(message.BrowserProcessId);
+                if (browser.SessionId != sessionId)
+                {
+                    return JsonSerializer.Serialize(new { ok = false, error = "Browser is not in the agent's Windows session" });
+                }
+
+                var actualBrowserPath = browser.MainModule?.FileName;
+                var requestedBrowserPath = Path.GetFullPath(message.BrowserPath);
+                if (string.IsNullOrWhiteSpace(actualBrowserPath) ||
+                    !string.Equals(
+                        Path.GetFullPath(actualBrowserPath),
+                        requestedBrowserPath,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    return JsonSerializer.Serialize(new { ok = false, error = "Browser executable identity mismatch" });
+                }
+
+                _browserAgents[sessionId] = new BrowserAgentState(
+                    agent.Id,
+                    browser.Id,
+                    requestedBrowserPath,
+                    DateTimeOffset.UtcNow);
+
+                return JsonSerializer.Serialize(new
+                {
+                    ok = true,
+                    active = true,
+                    sessionId,
+                    browserProcessId = browser.Id
+                });
+            }
+            catch (JsonException)
+            {
+                return JsonSerializer.Serialize(new { ok = false, error = "Browser activity payload is not valid JSON" });
+            }
+            catch (ArgumentException)
+            {
+                return JsonSerializer.Serialize(new { ok = false, error = "Browser process is no longer available" });
+            }
+            catch (InvalidOperationException)
+            {
+                return JsonSerializer.Serialize(new { ok = false, error = "Browser process identity could not be read" });
+            }
+            catch (System.ComponentModel.Win32Exception ex)
+            {
+                logger.LogWarning(ex, "Could not verify the browser process reported by the Activity Agent.");
+                return JsonSerializer.Serialize(new { ok = false, error = "Could not verify browser process identity" });
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                logger.LogWarning(ex, "Access denied while verifying browser process identity.");
+                return JsonSerializer.Serialize(new { ok = false, error = "Access denied while verifying browser process identity" });
+            }
+        }
+    }
+
+    private bool TryGetTrustedActivityAgent(
+        NamedPipeServerStream pipe,
+        out Process agent,
+        out int sessionId)
+    {
+        agent = null!;
+        sessionId = 0;
+
+        if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle, out var clientProcessId) ||
+            clientProcessId == 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            var candidate = Process.GetProcessById(checked((int)clientProcessId));
+            var expectedPath = Path.GetFullPath(Path.Combine(
+                AppContext.BaseDirectory,
+                "..",
+                "ActivityAgent",
+                "Aegis.ActivityAgent.exe"));
+            var actualPath = candidate.MainModule?.FileName;
+
+            if (candidate.SessionId <= 0 ||
+                string.IsNullOrWhiteSpace(actualPath) ||
+                !string.Equals(Path.GetFullPath(actualPath), expectedPath, StringComparison.OrdinalIgnoreCase))
+            {
+                candidate.Dispose();
+                return false;
+            }
+
+            agent = candidate;
+            sessionId = candidate.SessionId;
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or
+                                   System.ComponentModel.Win32Exception or
+                                   UnauthorizedAccessException or OverflowException)
+        {
+            logger.LogWarning(ex, "Could not authenticate the named-pipe client as the installed Activity Agent.");
+            return false;
+        }
+    }
+
     private static NamedPipeServerStream CreateServerPipe()
     {
         var security = new PipeSecurity();
@@ -224,4 +410,16 @@ public sealed class Worker(
             0,
             security);
     }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetNamedPipeClientProcessId(
+        SafePipeHandle pipe,
+        out uint clientProcessId);
+
+    private sealed record BrowserAgentState(
+        int AgentProcessId,
+        int BrowserProcessId,
+        string BrowserPath,
+        DateTimeOffset LastHeartbeatUtc);
 }
