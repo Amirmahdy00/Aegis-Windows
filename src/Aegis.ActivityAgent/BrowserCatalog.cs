@@ -102,6 +102,20 @@ internal static class BrowserCatalog
                 Trace.WriteLine($"Aegis could not read browser executable metadata: {ex.Message}");
             }
 
+            if (MetadataCache.Count >= 512)
+            {
+                foreach (var key in MetadataCache
+                    .Where(entry => entry.Value.ExpiresUtc <= now)
+                    .Select(entry => entry.Key)
+                    .ToArray())
+                {
+                    MetadataCache.Remove(key);
+                }
+
+                if (MetadataCache.Count >= 512)
+                    MetadataCache.Clear();
+            }
+
             MetadataCache[executablePath] = (isBrowser, now + MetadataCacheLifetime);
             return isBrowser;
         }
