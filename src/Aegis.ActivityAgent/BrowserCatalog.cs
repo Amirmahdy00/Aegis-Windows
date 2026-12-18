@@ -23,10 +23,16 @@ internal static class BrowserCatalog
         "safari", "maxthon", "seamonkey", "palemoon", "iridium", "midori"
     };
 
+    private static readonly string[] NonBrowserMetadataTokens =
+    [
+        "remote desktop", "webview", "web view", "updater", "update service",
+        "crashpad", "crash handler", "installer", "setup", "runtime",
+        "driver", "helper", "notification"
+    ];
+
     private static readonly string[] BrowserMetadataTokens =
     [
-        "web browser", "browser", "microsoft edge", "google chrome",
-        "chromium", "chrome", "firefox", "brave", "opera", "vivaldi",
+        "microsoft edge", "google chrome", "chromium", "firefox", "brave", "opera", "vivaldi",
         "waterfox", "librewolf", "floorp", "duckduckgo", "yandex",
         "pale moon", "seamonkey", "maxthon", "iridium", "midori",
         "arc browser", "zen browser", "safari"
@@ -68,10 +74,16 @@ internal static class BrowserCatalog
             fileDescription ?? string.Empty,
             companyName ?? string.Empty);
 
+        if (NonBrowserMetadataTokens.Any(token =>
+            metadata.Contains(token, StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+
         return BrowserMetadataTokens.Any(token =>
             Regex.IsMatch(
                 metadata,
-                @"\b" + Regex.Escape(token) + @"\b",
+                @"\\b" + Regex.Escape(token) + @"\\b",
                 RegexOptions.IgnoreCase | RegexOptions.CultureInvariant));
     }
 
