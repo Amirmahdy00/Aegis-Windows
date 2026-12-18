@@ -1,0 +1,39 @@
+name: Aegis Windows CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build WPF application
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Display .NET information
+        run: dotnet --info
+
+      - name: Build application
+        run: dotnet build src/Aegis.UI/Aegis.UI.csproj --configuration Release
+
+      - name: Upload build output
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aegis-Windows-build
+          path: src/Aegis.UI/bin/Release/net10.0-windows/
+          if-no-files-found: error
+          retention-days: 14
