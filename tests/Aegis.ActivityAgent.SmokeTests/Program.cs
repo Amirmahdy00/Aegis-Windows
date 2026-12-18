@@ -38,7 +38,8 @@ var metadataCases = new (string Name, string? Product, string? Description, stri
     ("non-browser app containing ChromeCast", "ChromeCast Companion", "Media Controller", "Example Vendor", false),
     ("Chrome Remote Desktop host", "Chrome Remote Desktop", "Remote Desktop Host", "Google LLC", false),
     ("Microsoft Edge WebView runtime", "Microsoft Edge WebView2", "WebView2 Runtime", "Microsoft Corporation", false),
-    ("Zen Browser", "Zen Browser", "Zen Browser", "Zen Browser Ltd.", true)
+    ("Zen Browser", "Zen Browser", "Zen Browser", "Zen Browser Ltd.", true),
+    ("generic browser helper application", "Browser Companion", "Browser Integration Service", "Example Vendor", false)
 };
 
 var failures = 0;
