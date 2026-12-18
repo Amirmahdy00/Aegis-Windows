@@ -61,13 +61,13 @@ jobs:
         run: dotnet run --project tests/Aegis.ActivityAgent.SmokeTests/Aegis.ActivityAgent.SmokeTests.csproj --configuration Release
 
       - name: Publish Windows service
-        run: dotnet publish src/Aegis.Service/Aegis.Service.csproj --configuration Release --self-contained false --output artifacts/publish/Aegis.Service
+        run: dotnet publish src/Aegis.Service/Aegis.Service.csproj --configuration Release --runtime win-x64 --self-contained true --output artifacts/publish/Aegis.Service
 
       - name: Publish WPF application
-        run: dotnet publish src/Aegis.UI/Aegis.UI.csproj --configuration Release --self-contained false --output artifacts/publish/Aegis.UI
+        run: dotnet publish src/Aegis.UI/Aegis.UI.csproj --configuration Release --runtime win-x64 --self-contained true --output artifacts/publish/Aegis.UI
 
       - name: Publish browser activity agent
-        run: dotnet publish src/Aegis.ActivityAgent/Aegis.ActivityAgent.csproj --configuration Release --self-contained false --output artifacts/publish/Aegis.ActivityAgent
+        run: dotnet publish src/Aegis.ActivityAgent/Aegis.ActivityAgent.csproj --configuration Release --runtime win-x64 --self-contained true --output artifacts/publish/Aegis.ActivityAgent
 
       - name: Verify published executables
         shell: pwsh
