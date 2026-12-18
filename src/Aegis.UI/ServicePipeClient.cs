@@ -7,7 +7,7 @@ namespace Aegis.UI;
 
 internal static class ServicePipeClient
 {
-    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(7);
+    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(20);
 
     public static async Task<string> SendCommandAsync(string command)
     {
