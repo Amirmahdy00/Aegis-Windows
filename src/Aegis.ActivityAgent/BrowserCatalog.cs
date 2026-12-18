@@ -69,13 +69,10 @@ internal static class BrowserCatalog
             companyName ?? string.Empty);
 
         return BrowserMetadataTokens.Any(token =>
-        {
-            var pattern = "(?<![\\p{L}\\p{N}])" + Regex.Escape(token) + "(?![\\p{L}\\p{N}])";
-            return Regex.IsMatch(
+            Regex.IsMatch(
                 metadata,
-                pattern,
-                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-        });
+                @"\b" + Regex.Escape(token) + @"\b",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant));
     }
 
     private static bool IsBrowserByFileMetadata(string executablePath)
