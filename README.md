@@ -34,9 +34,11 @@ A standalone Windows implementation of Aegis. This repository is independent fro
 - [x] Activity Agent reports foreground browser state to the service over named-pipe IPC
 - [x] Service verifies the installed agent path and browser process/session identity
 - [x] Service expires stale browser activity state when an agent stops heartbeating
+- [x] Browser catalog reads registered Windows StartMenuInternet entries (per-user and machine-wide, 32-bit and 64-bit views)
 - [ ] Runtime verification of persistence across a service restart and Windows reboot
 - [ ] Runtime verification of browser activity IPC and multi-session behavior
-- [ ] Dynamic discovery of all installed and portable browsers
+- [ ] Runtime verification of browser detection across installed browsers and interactive sessions
+- [ ] Detection of unregistered portable browsers beyond the known fallback list
 - [ ] Browser/system protection engine
 - [ ] Local content blocking and exception handling
 - [ ] Performance and resource-use validation
@@ -44,7 +46,7 @@ A standalone Windows implementation of Aegis. This repository is independent fro
 
 ## Web protection architecture
 
-The active-browser and domain-protection design is documented in [docs/WEB_PROTECTION_ARCHITECTURE.md](docs/WEB_PROTECTION_ARCHITECTURE.md). The foreground-browser activity prototype and service IPC are implemented. The current agent recognizes a maintained list of common browser process names; discovery of all installed and portable browsers and runtime verification remain open. Network/domain enforcement is not implemented yet.
+The active-browser and domain-protection design is documented in [docs/WEB_PROTECTION_ARCHITECTURE.md](docs/WEB_PROTECTION_ARCHITECTURE.md). The foreground-browser activity prototype, service IPC, sender/process validation, stale-state expiry, and discovery of Windows-registered browsers are implemented. Unregistered portable browsers and runtime verification remain open. Network/domain enforcement is not implemented yet.
 
 ## Windows Service lifecycle
 
