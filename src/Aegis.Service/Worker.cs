@@ -156,6 +156,18 @@ public sealed class Worker(
             });
         }
 
+        if (!TryGetTrustedUiClient(pipe, out var uiClient))
+        {
+            logger.LogWarning("Rejected SET_APPS from an untrusted named-pipe client.");
+            return JsonSerializer.Serialize(new
+            {
+                ok = false,
+                error = "Application selection can only be changed by the installed Aegis UI"
+            });
+        }
+
+        uiClient.Dispose();
+
         try
         {
             var paths = JsonSerializer.Deserialize<string[]>(command[prefix.Length..]);
@@ -385,6 +397,51 @@ public sealed class Worker(
                                    UnauthorizedAccessException or OverflowException)
         {
             logger.LogWarning(ex, "Could not authenticate the named-pipe client as the installed Activity Agent.");
+            return false;
+        }
+    }
+
+    private bool TryGetTrustedUiClient(
+        NamedPipeServerStream pipe,
+        out Process uiClient)
+    {
+        uiClient = null!;
+
+        if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle, out var clientProcessId) ||
+            clientProcessId == 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            var candidate = Process.GetProcessById(checked((int)clientProcessId));
+            var expectedPath = Path.GetFullPath(Path.Combine(
+                AppContext.BaseDirectory,
+                "..",
+                "UI",
+                "Aegis.UI.exe"));
+            var actualPath = candidate.MainModule?.FileName;
+
+            if (candidate.SessionId <= 0 ||
+                string.IsNullOrWhiteSpace(actualPath) ||
+                !string.Equals(
+                    Path.GetFullPath(actualPath),
+                    expectedPath,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                candidate.Dispose();
+                return false;
+            }
+
+            uiClient = candidate;
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or
+                                   System.ComponentModel.Win32Exception or
+                                   UnauthorizedAccessException or OverflowException)
+        {
+            logger.LogWarning(ex, "Could not authenticate the named-pipe client as the installed Aegis UI.");
             return false;
         }
     }
