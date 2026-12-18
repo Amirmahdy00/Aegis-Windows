@@ -20,6 +20,12 @@ public partial class MainWindow : Window
 
         ApplicationsGrid.ItemsSource = _applications;
         RefreshApplicationCatalog();
+        Loaded += MainWindow_Loaded;
+    }
+
+    private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
+    {
+        await SyncSelectionWithServiceAsync(showErrors: false);
     }
 
     private void RefreshApplicationCatalog()
@@ -58,21 +64,27 @@ public partial class MainWindow : Window
         RefreshApplicationCatalog();
     }
 
-    private void SaveSelectionButton_Click(object sender, RoutedEventArgs e)
+    private async void SaveSelectionButton_Click(object sender, RoutedEventArgs e)
     {
         try
         {
             var selectedPaths = _applications
                 .Where(item => item.IsSelected)
-                .Select(item => item.ExecutablePath);
+                .Select(item => item.ExecutablePath)
+                .ToArray();
 
             ApplicationSelectionStore.Save(selectedPaths);
             UpdateCatalogStatus();
-            MessageBox.Show(
-                "Your protected-application selection has been saved on this Windows account.",
-                "Aegis",
-                MessageBoxButton.OK,
-                MessageBoxImage.Information);
+
+            var synced = await SyncSelectionWithServiceAsync(showErrors: true);
+            if (synced)
+            {
+                MessageBox.Show(
+                    $"Selection saved and {selectedPaths.Length} application(s) delivered to the Aegis service.",
+                    "Aegis",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+            }
         }
         catch (Exception ex)
         {
@@ -81,6 +93,71 @@ public partial class MainWindow : Window
                 "Aegis",
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
+        }
+    }
+
+    private async Task<bool> SyncSelectionWithServiceAsync(bool showErrors)
+    {
+        var selectedPaths = ApplicationSelectionStore.Load().ToArray();
+
+        try
+        {
+            await using var pipe = new NamedPipeClientStream(
+                ".",
+                ServiceProtocol.PipeName,
+                PipeDirection.InOut,
+                PipeOptions.Asynchronous);
+
+            await pipe.ConnectAsync(2000);
+
+            using var writer = new StreamWriter(pipe) { AutoFlush = true };
+            using var reader = new StreamReader(pipe);
+
+            var payload = JsonSerializer.Serialize(selectedPaths);
+            var command = $"{ServiceProtocol.SetApplicationsCommand} {payload}";
+            if (command.Length > ServiceProtocol.MaximumMessageLength)
+                throw new InvalidOperationException("The selected application list is too large.");
+
+            await writer.WriteLineAsync(command);
+            var response = await reader.ReadLineAsync();
+            if (string.IsNullOrWhiteSpace(response))
+                throw new IOException("The service returned an empty response.");
+
+            using var document = JsonDocument.Parse(response);
+            var root = document.RootElement;
+            var ok = root.TryGetProperty("ok", out var okValue) &&
+                     okValue.ValueKind == JsonValueKind.True;
+
+            if (!ok)
+            {
+                var error = root.TryGetProperty("error", out var errorValue)
+                    ? errorValue.GetString()
+                    : "The service rejected the application list.";
+                throw new InvalidOperationException(error);
+            }
+
+            var accepted = root.TryGetProperty("accepted", out var acceptedValue)
+                ? acceptedValue.GetInt32()
+                : selectedPaths.Length;
+
+            ServiceStatusText.Text = $"Service: Running • {accepted} selected app(s) received";
+            return true;
+        }
+        catch (Exception ex) when (
+            ex is IOException or TimeoutException or JsonException or InvalidOperationException)
+        {
+            ServiceStatusText.Text = "Service: selection saved locally; sync unavailable";
+
+            if (showErrors)
+            {
+                MessageBox.Show(
+                    $"The selection was saved locally, but could not be delivered to the service.\n\n{ex.Message}",
+                    "Aegis service unavailable",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+            }
+
+            return false;
         }
     }
 
@@ -113,13 +190,17 @@ public partial class MainWindow : Window
 
             using var document = JsonDocument.Parse(response);
             var root = document.RootElement;
-            var ok = root.TryGetProperty("ok", out var okValue) && okValue.GetBoolean();
+            var ok = root.TryGetProperty("ok", out var okValue) &&
+                     okValue.ValueKind == JsonValueKind.True;
             var state = root.TryGetProperty("state", out var stateValue)
                 ? stateValue.GetString()
                 : null;
+            var count = root.TryGetProperty("protectedApplicationCount", out var countValue)
+                ? countValue.GetInt32()
+                : 0;
 
             ServiceStatusText.Text = ok
-                ? $"Service status: {state ?? "Running"}"
+                ? $"Service: {state ?? "Running"} • {count} selected app(s)"
                 : "Service status: rejected";
         }
         catch (TimeoutException)
