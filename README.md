@@ -40,7 +40,6 @@ A standalone Windows implementation of Aegis. This repository is independent fro
 - [ ] Runtime verification of browser activity IPC and multi-session behavior
 - [ ] Runtime verification of browser detection across installed browsers and interactive sessions
 - [x] Best-effort detection of unregistered portable browsers using executable metadata (not guaranteed when metadata is missing or generic)
-- [ ] Runtime verification of browser detection across installed browsers and interactive sessions
 - [ ] Browser/system protection engine
 - [ ] Local content blocking and exception handling
 - [ ] Performance and resource-use validation
