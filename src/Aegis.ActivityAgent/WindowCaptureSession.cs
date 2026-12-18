@@ -266,8 +266,6 @@ internal sealed class WindowCaptureSession : IDisposable
             if (_disposed || Volatile.Read(ref _stopRequested) != 0)
                 return;
 
-            Interlocked.Exchange(ref _lastFrameArrivalTimestamp, Stopwatch.GetTimestamp());
-
             Direct3D11CaptureFrame? frame = null;
             try
             {
@@ -285,6 +283,10 @@ internal sealed class WindowCaptureSession : IDisposable
 
                 if (frame is null)
                     return;
+
+                // Count only frames actually dequeued from the frame pool as proof
+                // of a live stream; a callback alone is not sufficient evidence.
+                Interlocked.Exchange(ref _lastFrameArrivalTimestamp, Stopwatch.GetTimestamp());
 
                 var now = Stopwatch.GetTimestamp();
                 var minimumTicks = (long)(_minimumFrameInterval.TotalSeconds * Stopwatch.Frequency);
