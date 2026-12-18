@@ -37,6 +37,7 @@ internal static class Program
     private static DateTimeOffset _captureRetryAfterUtc;
     private static WindowCaptureSession? _captureSession;
     private static int _captureFrameReportedProcessId;
+    private static int _captureRetryRequested;
 
     [STAThread]
     private static int Main(string[] args)
@@ -107,7 +108,14 @@ internal static class Program
 
                 if (message.Message == WmCaptureStopRequested)
                 {
+                    var retryAfterCaptureFailure =
+                        Interlocked.Exchange(ref _captureRetryRequested, 0) != 0;
                     StopWindowCapture();
+                    if (retryAfterCaptureFailure)
+                    {
+                        _captureRetryAfterUtc = DateTimeOffset.UtcNow.AddSeconds(15);
+                        Trace.WriteLine("Aegis paused window-capture recovery for 15 seconds after a runtime capture failure.");
+                    }
                     continue;
                 }
 
@@ -315,8 +323,11 @@ internal static class Program
 
         StopWindowCapture();
 
-        if (DateTimeOffset.UtcNow < _captureRetryAfterUtc)
+        if (Volatile.Read(ref _captureRetryRequested) != 0 ||
+            DateTimeOffset.UtcNow < _captureRetryAfterUtc)
+        {
             return;
+        }
 
         WindowCaptureSession? capture = null;
         try
@@ -327,11 +338,17 @@ internal static class Program
                 executablePath,
                 TimeSpan.FromMilliseconds(_captureIntervalMilliseconds),
                 IsCaptureStillAuthorized,
-                () => PostThreadMessage(
-                    _mainThreadId,
-                    WmCaptureStopRequested,
-                    UIntPtr.Zero,
-                    IntPtr.Zero));
+                retryableFailure =>
+                {
+                    if (retryableFailure)
+                        Interlocked.Exchange(ref _captureRetryRequested, 1);
+
+                    PostThreadMessage(
+                        _mainThreadId,
+                        WmCaptureStopRequested,
+                        UIntPtr.Zero,
+                        IntPtr.Zero);
+                });
 
             capture.FrameCaptured += OnCapturedWindowFrame;
             capture.Start();
