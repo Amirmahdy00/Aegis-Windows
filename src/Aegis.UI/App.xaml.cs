@@ -37,8 +37,14 @@ public partial class App : System.Windows.Application
                 string.Equals(argument, "--domain-policy-self-test", StringComparison.OrdinalIgnoreCase)))
         {
             var exitCode = 1;
+            var stage = "prepare";
+            var diagnosticPath = Path.Combine(Path.GetTempPath(), "Aegis.DomainPolicySelfTest.log");
             try
             {
+                if (File.Exists(diagnosticPath))
+                    File.Delete(diagnosticPath);
+
+                stage = "save domain policy";
                 var rules = new[]
                 {
                     new DomainPolicyRule("blocked.example", DomainPolicyAction.Block),
@@ -56,9 +62,10 @@ public partial class App : System.Windows.Application
                     !setRoot.TryGetProperty("domainEnforcementEnabled", out var enforcement) ||
                     enforcement.ValueKind != JsonValueKind.False)
                 {
-                    throw new InvalidOperationException("The service did not accept the domain policy in evaluation-only mode.");
+                    throw new InvalidOperationException($"The service did not accept the domain policy in evaluation-only mode. Response: {setResponse}");
                 }
 
+                stage = "evaluate block rule";
                 var blockResponse = await ServicePipeClient.SendCommandAsync(
                     $"{ServiceProtocol.EvaluateDomainCommand} {JsonSerializer.Serialize(new DomainPolicyEvaluationRequest("ads.blocked.example"))}");
                 using var blockDocument = JsonDocument.Parse(blockResponse);
@@ -69,9 +76,10 @@ public partial class App : System.Windows.Application
                     !blockDecision.TryGetProperty("isBlocked", out var blocked) ||
                     blocked.ValueKind != JsonValueKind.True)
                 {
-                    throw new InvalidOperationException("The service did not evaluate a matching block rule.");
+                    throw new InvalidOperationException($"The service did not evaluate a matching block rule. Response: {blockResponse}");
                 }
 
+                stage = "evaluate allow exception";
                 var allowResponse = await ServicePipeClient.SendCommandAsync(
                     $"{ServiceProtocol.EvaluateDomainCommand} {JsonSerializer.Serialize(new DomainPolicyEvaluationRequest("allowed.blocked.example"))}");
                 using var allowDocument = JsonDocument.Parse(allowResponse);
@@ -82,9 +90,10 @@ public partial class App : System.Windows.Application
                     !allowDecision.TryGetProperty("isBlocked", out var allowed) ||
                     allowed.ValueKind != JsonValueKind.False)
                 {
-                    throw new InvalidOperationException("The service did not honor the explicit domain allow exception.");
+                    throw new InvalidOperationException($"The service did not honor the explicit domain allow exception. Response: {allowResponse}");
                 }
 
+                stage = "read saved domain policy";
                 var getResponse = await ServicePipeClient.SendCommandAsync(ServiceProtocol.GetDomainPolicyCommand);
                 using var getDocument = JsonDocument.Parse(getResponse);
                 var getRoot = getDocument.RootElement;
@@ -93,14 +102,23 @@ public partial class App : System.Windows.Application
                     !getRoot.TryGetProperty("rules", out var savedRules) ||
                     savedRules.GetArrayLength() != rules.Length)
                 {
-                    throw new InvalidOperationException("The service did not return the saved domain policy.");
+                    throw new InvalidOperationException($"The service did not return the saved domain policy. Response: {getResponse}");
                 }
 
                 exitCode = 0;
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Trace.WriteLine($"Aegis domain policy self-test failed: {ex}");
+                var diagnostic = $"Stage: {stage}{Environment.NewLine}{ex}";
+                try
+                {
+                    File.WriteAllText(diagnosticPath, diagnostic);
+                }
+                catch
+                {
+                    // Preserve the non-zero test exit code even if diagnostics cannot be written.
+                }
+                System.Diagnostics.Trace.WriteLine($"Aegis domain policy self-test failed: {diagnostic}");
             }
 
             Shutdown(exitCode);
