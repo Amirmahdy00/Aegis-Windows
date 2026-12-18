@@ -79,7 +79,7 @@ Implementation added:
 - [x] Attach an advisory `possibly blank/protected` hint to sampled near-black frames. This is not a definitive protected-surface detector; downstream classification must treat the hint as non-actionable/Uncertain.
 - [x] Apply a 15-second cooldown before recreating the capture session after a runtime Windows Graphics Capture/Direct3D frame failure, avoiding rapid repeated device/session creation.
 - [x] Tag stop requests with their originating capture-session generation so delayed callbacks from an old window cannot stop a newer session.
-- [x] Recreate the frame pool when GraphicsCaptureItem reports a new pixel size, including size changes caused by window resizing or movement between DPI contexts.
+- [x] Detect size changes from incoming capture frames and recreate the frame pool using the new `frame.ContentSize` before processing the resized surface.
 - [x] Re-check foreground authorization after GPU readback and immediately before delivering a frame to a consumer.
 - [x] Detect a stalled frame-arrival stream and schedule bounded capture-session recovery, covering silent failures after display/device/sleep transitions.
 - [x] Emit a privacy-safe Activity Agent diagnostic when a sampled frame is likely blank/protected; the hint remains advisory and non-actionable.

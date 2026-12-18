@@ -170,7 +170,6 @@ internal sealed class WindowCaptureSession : IDisposable
         _captureSession.IsCursorCaptureEnabled = false;
 
         _item.Closed += OnCaptureItemClosed;
-        _item.SizeChanged += OnCaptureItemSizeChanged;
         _framePool.FrameArrived += OnFrameArrived;
 
         _lastFrameTimestamp = 0;
@@ -260,62 +259,6 @@ internal sealed class WindowCaptureSession : IDisposable
         RequestStopOnce("The selected application window was closed.");
     }
 
-    private void OnCaptureItemSizeChanged(GraphicsCaptureItem sender, object args)
-    {
-        lock (_frameLock)
-        {
-            if (_disposed ||
-                Volatile.Read(ref _stopRequested) != 0 ||
-                _framePool is null ||
-                _winRtDevice is null)
-            {
-                return;
-            }
-
-            try
-            {
-                if (!_isStillAuthorized(_windowHandle, _processId, _executablePath))
-                {
-                    RequestStopOnce("The selected application lost foreground authorization during a size change.");
-                    return;
-                }
-
-                var newSize = sender.Size;
-                if (newSize.Width <= 0 || newSize.Height <= 0)
-                    return;
-
-                if (newSize.Width == _captureWidth && newSize.Height == _captureHeight)
-                    return;
-
-                EnsureSupportedSize(newSize.Width, newSize.Height);
-
-                // GraphicsCaptureItem reports the current pixel dimensions. Recreate
-                // the frame pool when the window moves between DPI contexts or its
-                // captured surface changes size.
-                _framePool.Recreate(
-                    _winRtDevice,
-                    DirectXPixelFormat.B8G8R8A8UIntNormalized,
-                    2,
-                    newSize);
-
-                _captureWidth = newSize.Width;
-                _captureHeight = newSize.Height;
-                _lastFrameTimestamp = 0;
-                ReleaseComObject(ref _stagingTexture);
-
-                Trace.WriteLine(
-                    $"Aegis capture surface dimensions changed to {_captureWidth}x{_captureHeight}; frame pool recreated.");
-            }
-            catch (Exception ex) when (
-                ex is COMException or InvalidOperationException or NotSupportedException or
-                ArgumentException or UnauthorizedAccessException or OverflowException)
-            {
-                Trace.WriteLine($"Aegis could not recreate the capture frame pool after a size/display change: {ex.Message}");
-                RequestStopOnce("The capture surface changed and could not be recreated.", retryableFailure: true);
-            }
-        }
-    }
-
     private void OnFrameArrived(Direct3D11CaptureFramePool sender, object args)
     {
         lock (_frameLock)
@@ -360,6 +303,8 @@ internal sealed class WindowCaptureSession : IDisposable
 
                 if (contentSize.Width != _captureWidth || contentSize.Height != _captureHeight)
                 {
+                    // GraphicsCaptureItem has no SizeChanged event. The incoming frame's
+                    // ContentSize is the authoritative signal for resize/DPI-driven changes.
                     EnsureSupportedSize(contentSize.Width, contentSize.Height);
                     // Release the frame before Recreate discards the frame-pool buffers.
                     frame.Dispose();
@@ -608,7 +553,6 @@ internal sealed class WindowCaptureSession : IDisposable
             if (_item is not null)
             {
                 _item.Closed -= OnCaptureItemClosed;
-                _item.SizeChanged -= OnCaptureItemSizeChanged;
             }
 
             _captureSession?.Dispose();
