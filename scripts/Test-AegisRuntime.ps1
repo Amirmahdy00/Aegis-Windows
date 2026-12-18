@@ -82,6 +82,14 @@ if ($uiTestProcess.ExitCode -ne 0) {
 }
 Write-Host "PASS: installed Aegis UI delivered SET_APPS successfully and exited cleanly."
 
+# The installed UI writes a temporary domain policy and asks the service to evaluate
+# block and allow cases. This validates policy IPC without enforcing network traffic.
+$domainPolicyTestProcess = Start-Process -FilePath $uiExecutable -ArgumentList '--domain-policy-self-test' -Wait -PassThru
+if ($domainPolicyTestProcess.ExitCode -ne 0) {
+    throw "The installed Aegis UI failed its domain policy IPC self-test (exit code $($domainPolicyTestProcess.ExitCode))."
+}
+Write-Host "PASS: installed Aegis UI saved and evaluated domain policy rules through the service."
+
 # Hold one connection without sending a request. The service should abandon it
 # after the configured five-second request timeout and accept a new connection.
 $idlePipe = [System.IO.Pipes.NamedPipeClientStream]::new(
