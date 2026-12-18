@@ -338,7 +338,7 @@ internal static class Program
             _captureRetryAfterUtc = DateTimeOffset.MinValue;
         }
         catch (Exception ex) when (
-            ex is COMException or PlatformNotSupportedException or NotSupportedException or
+            ex is COMException or NotSupportedException or
             InvalidOperationException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
         {
             _captureRetryAfterUtc = DateTimeOffset.UtcNow.AddSeconds(15);
