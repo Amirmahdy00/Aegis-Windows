@@ -24,6 +24,27 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
+      - name: Validate PowerShell deployment scripts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $scripts = Get-ChildItem -Path scripts -Filter *.ps1 -File
+          if (-not $scripts) { throw "No PowerShell deployment scripts were found." }
+          foreach ($script in $scripts) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              $script.FullName,
+              [ref]$tokens,
+              [ref]$errors
+            ) | Out-Null
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error $_.ToString() }
+              throw "PowerShell syntax validation failed for $($script.Name)."
+            }
+            Write-Host "Validated $($script.Name)"
+          }
+
       - name: Display .NET information
         run: dotnet --info
 
