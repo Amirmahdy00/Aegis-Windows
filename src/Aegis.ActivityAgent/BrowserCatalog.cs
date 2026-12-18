@@ -107,7 +107,7 @@ internal static class BrowserCatalog
         }
     }
 
-    private static string? ExtractExecutablePath(string command)
+    internal static string? ExtractExecutablePath(string command)
     {
         var expanded = Environment.ExpandEnvironmentVariables(command.Trim());
         string candidate;
