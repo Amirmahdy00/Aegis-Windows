@@ -23,6 +23,11 @@ internal sealed class WindowCaptureSession : IDisposable
     private const uint D3D11UsageStaging = 3;
     private const uint D3D11MapRead = 1;
     private const uint D3D11SdkVersion = 7;
+    private const int D3D11GetDeviceRemovedReasonVtableSlot = 39;
+    private const int DxgiErrorDeviceHung = unchecked((int)0x887A0006);
+    private const int DxgiErrorDeviceRemoved = unchecked((int)0x887A0005);
+    private const int DxgiErrorDeviceReset = unchecked((int)0x887A0007);
+    private const int DxgiErrorDriverInternal = unchecked((int)0x887A0020);
     private const int D3DDriverTypeHardware = 1;
     private const int D3DDriverTypeWarp = 5;
     private const uint MaximumPixels = 8_294_400; // 3840 × 2160
@@ -217,6 +222,9 @@ internal sealed class WindowCaptureSession : IDisposable
 
         if (result < 0)
         {
+            Trace.WriteLine(
+                $"Aegis hardware D3D11 device creation failed (HRESULT 0x{result:X8}); trying the software WARP adapter.");
+
             ReleaseComObject(ref _d3dDevice);
             ReleaseComObject(ref _d3dContext);
 
@@ -232,6 +240,11 @@ internal sealed class WindowCaptureSession : IDisposable
                 out _,
                 out _d3dContext);
         }
+
+        if (result < 0)
+            Trace.WriteLine($"Aegis WARP D3D11 device creation failed (HRESULT 0x{result:X8}).");
+        else if (_d3dDevice != IntPtr.Zero)
+            Trace.WriteLine("Aegis initialized the WARP D3D11 fallback device.");
 
         Marshal.ThrowExceptionForHR(result);
 
@@ -351,7 +364,8 @@ internal sealed class WindowCaptureSession : IDisposable
                 ex is COMException or InvalidOperationException or NotSupportedException or
                 ArgumentException or UnauthorizedAccessException or OverflowException)
             {
-                Trace.WriteLine($"Aegis window capture stopped after a frame error: {ex.Message}");
+                Trace.WriteLine(
+                    $"Aegis window capture stopped after a frame error: {DescribeCaptureFailure(ex)}");
                 RequestStopOnce("Window capture became unavailable.", retryableFailure: true);
             }
             finally
@@ -360,6 +374,49 @@ internal sealed class WindowCaptureSession : IDisposable
             }
         }
     }
+
+    private string DescribeCaptureFailure(Exception exception)
+    {
+        if (exception is not COMException comException)
+            return $"{exception.GetType().Name}: {exception.Message}";
+
+        var deviceRemovedReason = TryGetDeviceRemovedReason();
+        var deviceLost =
+            IsDeviceLostHresult(comException.HResult) ||
+            IsDeviceLostHresult(deviceRemovedReason);
+
+        return
+            $"Direct3D/WinRT COM failure HRESULT 0x{comException.HResult:X8}; " +
+            $"device removed reason 0x{deviceRemovedReason:X8}; " +
+            $"device-lost={deviceLost}.";
+    }
+
+    private int TryGetDeviceRemovedReason()
+    {
+        if (_d3dDevice == IntPtr.Zero)
+            return 0;
+
+        try
+        {
+            var getReason = GetVtableMethod<GetDeviceRemovedReasonDelegate>(
+                _d3dDevice,
+                D3D11GetDeviceRemovedReasonVtableSlot);
+            return getReason(_d3dDevice);
+        }
+        catch (Exception ex) when (
+            ex is ArgumentException or InvalidOperationException or
+            MarshalDirectiveException or TypeLoadException)
+        {
+            Trace.WriteLine($"Aegis could not query the D3D11 device removal reason: {ex.GetType().Name}.");
+            return 0;
+        }
+    }
+
+    private static bool IsDeviceLostHresult(int hresult) =>
+        hresult == DxgiErrorDeviceHung ||
+        hresult == DxgiErrorDeviceRemoved ||
+        hresult == DxgiErrorDeviceReset ||
+        hresult == DxgiErrorDriverInternal;
 
     private CapturedWindowFrame CopyFrameToMemory(Direct3D11CaptureFrame frame)
     {
@@ -622,6 +679,9 @@ internal sealed class WindowCaptureSession : IDisposable
         public uint RowPitch;
         public uint DepthPitch;
     }
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GetDeviceRemovedReasonDelegate(IntPtr device);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int CreateTexture2DDelegate(
