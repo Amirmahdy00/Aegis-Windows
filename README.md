@@ -31,7 +31,12 @@ A standalone Windows implementation of Aegis. This repository is independent fro
 - [x] Detect selected applications already running when monitoring starts
 - [x] Persist selected applications in service storage and restore them at service startup
 - [x] Windows Service install, startup, recovery, control, and removal scripts
+- [x] Activity Agent reports foreground browser state to the service over named-pipe IPC
+- [x] Service verifies the installed agent path and browser process/session identity
+- [x] Service expires stale browser activity state when an agent stops heartbeating
 - [ ] Runtime verification of persistence across a service restart and Windows reboot
+- [ ] Runtime verification of browser activity IPC and multi-session behavior
+- [ ] Dynamic discovery of all installed and portable browsers
 - [ ] Browser/system protection engine
 - [ ] Local content blocking and exception handling
 - [ ] Performance and resource-use validation
@@ -43,15 +48,15 @@ The active-browser and domain-protection design is documented in [docs/WEB_PROTE
 
 ## Windows Service lifecycle
 
-Build or publish the service on a Windows machine/runner. The service executable is expected at the published output path as `Aegis.Service.exe`.
+Download and extract the `Aegis-Windows-publish` artifact from GitHub Actions. Its `artifacts/publish` directory contains the separate `Aegis.Service`, `Aegis.UI`, and `Aegis.ActivityAgent` publish folders.
 
-Run PowerShell as Administrator:
+Run PowerShell as Administrator from the extracted artifact directory:
 
 ```powershell
-.\scripts\Install-AegisService.ps1 -ExecutablePath "C:\path\to\publish\Aegis.Service.exe"
+.\scripts\Install-AegisService.ps1 -PublishRoot ".\artifacts\publish"
 ```
 
-The installer creates or updates the `AegisProtection` service, configures delayed automatic startup and recovery restarts, then starts it.
+The installer copies all three components under `%ProgramFiles%\Aegis`, creates or updates the `AegisProtection` service, configures delayed automatic startup and recovery restarts, and registers the unelevated Activity Agent to start at each user's next Windows sign-in. The Agent communicates browser activity state only; it does not yet enforce domain blocking.
 
 Control and inspect the service:
 
@@ -62,7 +67,7 @@ Control and inspect the service:
 .\scripts\Manage-AegisService.ps1 -Action Restart
 ```
 
-Remove the service registration (does not delete the executable or saved application settings):
+Remove the installed service, Activity Agent startup entry, and application binaries (saved settings under ProgramData are preserved):
 
 ```powershell
 .\scripts\Uninstall-AegisService.ps1
