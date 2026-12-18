@@ -66,6 +66,17 @@ if ($unauthorized.ok -or
 }
 Write-Host "PASS: untrusted SET_APPS request was rejected."
 
+# Exercise the same authenticated named-pipe client used by the desktop UI.
+$uiExecutable = Join-Path $env:ProgramFiles 'Aegis\UI\Aegis.UI.exe'
+if (-not (Test-Path -LiteralPath $uiExecutable -PathType Leaf)) {
+    throw "Installed Aegis UI executable was not found: $uiExecutable"
+}
+$uiTestProcess = Start-Process -FilePath $uiExecutable -ArgumentList '--ipc-self-test' -Wait -PassThru
+if ($uiTestProcess.ExitCode -ne 0) {
+    throw "The installed Aegis UI failed its authenticated SET_APPS IPC self-test (exit code $($uiTestProcess.ExitCode))."
+}
+Write-Host "PASS: installed Aegis UI delivered SET_APPS successfully and exited cleanly."
+
 # Hold one connection without sending a request. The service should abandon it
 # after the configured five-second request timeout and accept a new connection.
 $idlePipe = [System.IO.Pipes.NamedPipeClientStream]::new(
