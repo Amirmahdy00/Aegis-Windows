@@ -338,10 +338,17 @@ public sealed class Worker(
                         });
                     }
 
+                    var decision = _domainPolicy.Evaluate(request.Host, request.ApplicationPath);
                     return JsonSerializer.Serialize(new
                     {
                         ok = true,
-                        decision = _domainPolicy.Evaluate(request.Host, request.ApplicationPath),
+                        decision = new
+                        {
+                            isBlocked = decision.IsBlocked,
+                            normalizedHost = decision.NormalizedHost,
+                            matchedRule = decision.MatchedRule,
+                            reason = decision.Reason
+                        },
                         domainPolicyState = "EvaluationOnly",
                         domainEnforcementEnabled = false
                     });
