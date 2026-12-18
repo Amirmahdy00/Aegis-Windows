@@ -89,8 +89,8 @@ public sealed class ProcessMonitor : IDisposable
     {
         var watcher = new ManagementEventWatcher(query);
         watcher.EventArrived += handler;
-        watcher.Start();
         _watchers.Add(watcher);
+        watcher.Start();
     }
 
     private void OnProcessStarted(object sender, EventArrivedEventArgs e)
@@ -126,9 +126,7 @@ public sealed class ProcessMonitor : IDisposable
                 fullPath,
                 processId);
         }
-        catch (Exception ex) when (
-            ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception or
-            UnauthorizedAccessException or IOException or OverflowException)
+        catch (Exception ex)
         {
             _logger.LogDebug(ex, "A process-start event could not be resolved to an executable path.");
         }
@@ -156,9 +154,9 @@ public sealed class ProcessMonitor : IDisposable
                 executablePath,
                 processId);
         }
-        catch (Exception ex) when (ex is InvalidCastException or FormatException or OverflowException)
+        catch (Exception ex)
         {
-            _logger.LogDebug(ex, "A process-stop event contained an invalid process identifier.");
+            _logger.LogDebug(ex, "A process-stop event could not be processed.");
         }
     }
 
