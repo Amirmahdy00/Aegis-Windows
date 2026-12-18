@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build:
-    name: Build Aegis Windows projects
+    name: Build and package Aegis Windows
     runs-on: windows-latest
 
     steps:
@@ -43,7 +43,6 @@ jobs:
               throw "PowerShell syntax validation failed for $($script.Name)."
             }
             Write-Host "Validated $($script.Name)"
-          }
 
       - name: Display .NET information
         run: dotnet --info
@@ -57,13 +56,38 @@ jobs:
       - name: Build browser activity agent
         run: dotnet build src/Aegis.ActivityAgent/Aegis.ActivityAgent.csproj --configuration Release
 
-      - name: Upload build output
+      - name: Publish Windows service
+        run: dotnet publish src/Aegis.Service/Aegis.Service.csproj --configuration Release --self-contained false --output artifacts/publish/Aegis.Service
+
+      - name: Publish WPF application
+        run: dotnet publish src/Aegis.UI/Aegis.UI.csproj --configuration Release --self-contained false --output artifacts/publish/Aegis.UI
+
+      - name: Publish browser activity agent
+        run: dotnet publish src/Aegis.ActivityAgent/Aegis.ActivityAgent.csproj --configuration Release --self-contained false --output artifacts/publish/Aegis.ActivityAgent
+
+      - name: Verify published executables
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $requiredFiles = @(
+            "artifacts/publish/Aegis.Service/Aegis.Service.exe",
+            "artifacts/publish/Aegis.UI/Aegis.UI.exe",
+            "artifacts/publish/Aegis.ActivityAgent/Aegis.ActivityAgent.exe"
+          )
+          foreach ($file in $requiredFiles) {
+            if (-not (Test-Path $file -PathType Leaf)) {
+              throw "Expected published executable was not found: $file"
+            }
+            Write-Host "Verified $file"
+          }
+
+      - name: Upload deployable publish output
         uses: actions/upload-artifact@v4
         with:
-          name: Aegis-Windows-build
+          name: Aegis-Windows-publish
           path: |
-            src/Aegis.Service/bin/Release/net10.0-windows/
-            src/Aegis.UI/bin/Release/net10.0-windows/
-            src/Aegis.ActivityAgent/bin/Release/net10.0-windows/
+            artifacts/publish/
+            scripts/
+            README.md
           if-no-files-found: error
           retention-days: 14
