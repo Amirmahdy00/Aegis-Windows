@@ -82,6 +82,7 @@ Implementation added:
 - [x] Detect size changes from incoming capture frames and recreate the frame pool using the new `frame.ContentSize` before processing the resized surface.
 - [x] Re-check foreground authorization after GPU readback and immediately before delivering a frame to a consumer.
 - [x] Detect a stalled frame-arrival stream using successfully dequeued frames (not event callbacks alone), then schedule bounded capture-session recovery for silent failures after display/device/sleep transitions.
+- [x] Use capped exponential retry backoff (15/30/60/120/240 seconds) for repeated capture/device failures, resetting the backoff only after a frame is successfully delivered.
 - [x] Emit a privacy-safe Activity Agent diagnostic when a sampled frame is likely blank/protected; the hint remains advisory and non-actionable.
 
 Remaining implementation/validation:

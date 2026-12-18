@@ -21,7 +21,9 @@ internal static class Program
     private const uint IdleCheckIntervalMilliseconds = 10_000;
     private const uint UserIdleThresholdMilliseconds = 60_000;
     private const int CaptureFrameStallTimeoutSeconds = 20;
-    private const int CaptureRecoveryCooldownSeconds = 15;
+    private const int CaptureRecoveryInitialDelaySeconds = 15;
+    private const int CaptureRecoveryMaximumDelaySeconds = 240;
+    private const int CaptureRecoveryMaximumBackoffSteps = 5;
 
     private static WinEventDelegate? _eventCallback;
     private static IntPtr _eventHook;
@@ -40,6 +42,7 @@ internal static class Program
     private static WindowCaptureSession? _captureSession;
     private static int _captureFrameReportedProcessId;
     private static int _captureFrameQualityReportedProcessId;
+    private static int _captureRecoveryFailureCount;
     private static int _captureGenerationCounter;
     private static int _activeCaptureGeneration;
 
@@ -119,10 +122,7 @@ internal static class Program
                     var retryAfterCaptureFailure = message.LParam != IntPtr.Zero;
                     StopWindowCapture();
                     if (retryAfterCaptureFailure)
-                    {
-                        _captureRetryAfterUtc = DateTimeOffset.UtcNow.AddSeconds(CaptureRecoveryCooldownSeconds);
-                        Trace.WriteLine("Aegis paused window-capture recovery for 15 seconds after a runtime capture failure.");
-                    }
+                        ScheduleCaptureRecovery("runtime capture failure");
                     continue;
                 }
 
@@ -334,7 +334,7 @@ internal static class Program
             Trace.WriteLine(
                 $"Aegis detected a stalled capture frame stream for PID {processId}; the capture session will be recreated after a cooldown.");
             StopWindowCapture();
-            _captureRetryAfterUtc = DateTimeOffset.UtcNow.AddSeconds(CaptureRecoveryCooldownSeconds);
+            ScheduleCaptureRecovery("capture frame stream stalled");
             return;
         }
 
@@ -380,9 +380,21 @@ internal static class Program
             if (_activeCaptureGeneration == generation)
                 _activeCaptureGeneration = 0;
 
-            _captureRetryAfterUtc = DateTimeOffset.UtcNow.AddSeconds(CaptureRecoveryCooldownSeconds);
-            Trace.WriteLine($"Aegis could not start foreground window capture: {ex.Message}");
+            ScheduleCaptureRecovery($"capture session start failed: {ex.Message}");
         }
+    }
+
+    private static void ScheduleCaptureRecovery(string reason)
+    {
+        var failureCount = Interlocked.Increment(ref _captureRecoveryFailureCount);
+        var backoffStep = Math.Min(failureCount - 1, CaptureRecoveryMaximumBackoffSteps - 1);
+        var delaySeconds = Math.Min(
+            CaptureRecoveryInitialDelaySeconds * (1 << backoffStep),
+            CaptureRecoveryMaximumDelaySeconds);
+
+        _captureRetryAfterUtc = DateTimeOffset.UtcNow.AddSeconds(delaySeconds);
+        Trace.WriteLine(
+            $"Aegis scheduled capture recovery in {delaySeconds} seconds after {reason} (consecutive recovery failure {failureCount}).");
     }
 
     private static void StopWindowCapture()
@@ -402,6 +414,9 @@ internal static class Program
 
     private static void OnCapturedWindowFrame(CapturedWindowFrame frame)
     {
+        // A successfully delivered frame proves the recreated device/session is live.
+        Interlocked.Exchange(ref _captureRecoveryFailureCount, 0);
+
         if (Interlocked.CompareExchange(
                 ref _captureFrameReportedProcessId,
                 frame.ProcessId,
