@@ -40,6 +40,7 @@ internal static class Program
     private static readonly object StatusWriteLock = new();
     private static readonly IntPtr DpiAwarenessContextPerMonitorAwareV2 = new(-4);
     private static readonly DiagnosticsCaptureFrameConsumer FrameConsumer = new();
+    private static readonly OnnxContentClassifier ContentClassifier = new();
     private static readonly List<CaptureBlock> PermanentlyBlockedCaptureTargets = new();
 
     private static WinEventDelegate? _eventCallback;
@@ -73,6 +74,7 @@ internal static class Program
     private static int _activeCaptureGeneration;
     private static string _lastStatusSignature = string.Empty;
     private static DateTimeOffset _lastStatusWriteUtc = DateTimeOffset.MinValue;
+    private static int _lastReportedAiEngineState = -1;
 
     [STAThread]
     private static int Main(string[] args)
@@ -227,6 +229,7 @@ internal static class Program
         {
             SetApplicationActive(false, 0, null);
             StopWindowCapture();
+            ContentClassifier.Dispose();
             DisableTimer();
             UnhookWinEvent(_eventHook);
             UnregisterSystemNotifications();
@@ -385,6 +388,7 @@ internal static class Program
 
             _systemSuspended = true;
             StopWindowCapture();
+            ContentClassifier.UnloadModel("System entered sleep.");
             DisableTimer();
             PublishCaptureStatus(
                 CaptureHealthState.Suspended,
@@ -417,8 +421,10 @@ internal static class Program
         {
             var settings = AegisSettingsStore.Load();
             _ = AegisSettingsStore.Normalize(settings);
+            var modelPath = AiModelLocations.ResolveModelPath();
             Trace.WriteLine(
-                $"Aegis Activity Agent self-test passed. Selected applications: {settings.ProtectedApplicationPaths.Length}.");
+                $"Aegis Activity Agent self-test passed. Selected applications: {settings.ProtectedApplicationPaths.Length}. " +
+                $"Local model present: {modelPath is not null}.");
             return 0;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
@@ -450,6 +456,7 @@ internal static class Program
 
             if (!_protectionEnabled)
             {
+                ContentClassifier.UnloadModel("Protection disabled in settings.");
                 PublishCaptureStatus(
                     CaptureHealthState.Inactive,
                     "Protection is disabled in local settings.",
@@ -457,6 +464,7 @@ internal static class Program
             }
             else if (settings.ProtectedApplicationPaths.Length == 0)
             {
+                ContentClassifier.UnloadModel("No protected applications selected.");
                 PublishCaptureStatus(
                     CaptureHealthState.Inactive,
                     "No applications selected for protection.",
@@ -479,6 +487,7 @@ internal static class Program
             // Invalid or unreadable settings must never broaden protection to other apps.
             Volatile.Write(ref _selectedApplications, Array.Empty<string>());
             _protectionEnabled = false;
+            ContentClassifier.UnloadModel("Local settings could not be read.");
             PublishCaptureStatus(
                 CaptureHealthState.Unavailable,
                 "Could not read local settings; protection is inactive.",
@@ -623,6 +632,8 @@ internal static class Program
             }
             else
             {
+                ContentClassifier.UnloadModel("Selected application is no longer active or user is idle.");
+
                 if (!_systemSuspended)
                 {
                     var inactiveSummary = !_protectionEnabled
@@ -905,9 +916,19 @@ internal static class Program
         Interlocked.Exchange(ref _captureRecoveryFailureCount, 0);
         _consecutiveDeviceLostCount = 0;
 
-        // Stage 3 will pass this transient frame directly to the local image classifier.
-        // The frame buffer is cleared and returned to the pool immediately after this callback.
         FrameConsumer.Consume(frame);
+
+        var classification = ContentClassifier.Classify(frame);
+        var engineState = ContentClassifier.State;
+        if (Interlocked.Exchange(ref _lastReportedAiEngineState, (int)engineState) != (int)engineState)
+        {
+            Trace.WriteLine(
+                $"Aegis local AI engine state changed: {engineState} ({ContentClassifier.LastDiagnostic ?? "ok"}).");
+        }
+
+        // Stage 4 will evaluate classification sequences and thresholds before Stage 5 acts.
+        // No application is closed from a single frame classification result here.
+        _ = classification;
 
         var session = Volatile.Read(ref _captureSession);
         var invalidOrDropped = session is null
@@ -925,9 +946,21 @@ internal static class Program
             CaptureFrameQuality.LikelyDarkOrBlank => (
                 CaptureHealthState.QualityWarning,
                 "Captured frame appears near-black or blank; treated as Uncertain."),
-            _ => (
-                CaptureHealthState.Active,
-                "Capturing active selected window into temporary memory.")
+            _ => engineState switch
+            {
+                AiEngineState.Ready => (
+                    CaptureHealthState.Active,
+                    "Capturing active selected window; local AI engine ready."),
+                AiEngineState.ModelMissing => (
+                    CaptureHealthState.Active,
+                    "Capturing active selected window; local AI model not installed."),
+                AiEngineState.Error => (
+                    CaptureHealthState.QualityWarning,
+                    "Capturing active selected window; local AI engine error."),
+                _ => (
+                    CaptureHealthState.Active,
+                    "Capturing active selected window into temporary memory.")
+            }
         };
 
         PublishCaptureStatus(
@@ -938,7 +971,8 @@ internal static class Program
             captureHeight: frame.Height,
             dpi: frame.Dpi,
             usingWarpFallback: session?.IsUsingWarpAdapter ?? false,
-            invalidFrames: invalidOrDropped);
+            invalidFrames: invalidOrDropped,
+            lastError: engineState == AiEngineState.Error ? ContentClassifier.LastDiagnostic : null);
     }
 
     private static void PublishCaptureStatus(
