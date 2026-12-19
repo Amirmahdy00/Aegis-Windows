@@ -28,9 +28,19 @@ internal sealed class WindowCaptureSession : IDisposable
     private const int DxgiErrorDeviceRemoved = unchecked((int)0x887A0005);
     private const int DxgiErrorDeviceReset = unchecked((int)0x887A0007);
     private const int DxgiErrorDriverInternal = unchecked((int)0x887A0020);
+    private const int EAccessDenied = unchecked((int)0x80070005);
+    private const int ENotImpl = unchecked((int)0x80004001);
+    private const int ENoInterface = unchecked((int)0x80004002);
+    private const int HResultInvalidWindowHandle = unchecked((int)0x80070578);
     private const int D3DDriverTypeHardware = 1;
     private const int D3DDriverTypeWarp = 5;
     private const uint MaximumPixels = 8_294_400; // 3840 × 2160
+    private const uint MonitorDefaultToNull = 0;
+    private const uint MonitorDefaultToNearest = 2;
+    private const uint DefaultDpi = 96;
+    private const uint WdaNone = 0x00000000;
+    private const uint WdaMonitor = 0x00000001;
+    private const uint WdaExcludeFromCapture = 0x00000011;
 
     private static readonly Guid GraphicsCaptureItemIid =
         new("79C3F95B-31F7-4EC2-A464-632EF5D30760");
@@ -48,6 +58,7 @@ internal sealed class WindowCaptureSession : IDisposable
     private readonly Func<IntPtr, int, string, bool> _isStillAuthorized;
     private readonly Action<CaptureStopDisposition> _requestStop;
     private readonly TimeSpan _minimumFrameInterval;
+    private readonly bool _preferWarpAdapter;
 
     private GraphicsCaptureItem? _item;
     private Direct3D11CaptureFramePool? _framePool;
@@ -61,10 +72,17 @@ internal sealed class WindowCaptureSession : IDisposable
     private uint _stagingFormat;
     private int _captureWidth;
     private int _captureHeight;
+    private IntPtr _monitorHandle;
+    private uint _windowDpi = DefaultDpi;
+    private bool _usingWarpAdapter;
+    private volatile bool _isDisplayAffinityProtected;
     private long _lastFrameTimestamp;
     private long _frameSequence;
     private long _captureStartedTimestamp;
     private long _lastFrameArrivalTimestamp;
+    private long _invalidFramesDropped;
+    private long _overlappingFramesDropped;
+    private int _frameDeliveryActive;
     private bool _disposed;
     private int _stopRequested;
 
@@ -74,6 +92,36 @@ internal sealed class WindowCaptureSession : IDisposable
     public int ProcessId => _processId;
     public string ExecutablePath => _executablePath;
     public int MinimumFrameIntervalMilliseconds => (int)_minimumFrameInterval.TotalMilliseconds;
+    public IntPtr MonitorHandle => Volatile.Read(ref _monitorHandle);
+    public uint WindowDpi => _windowDpi;
+    public bool IsUsingWarpAdapter => _usingWarpAdapter;
+    public bool IsDisplayAffinityProtected => _isDisplayAffinityProtected;
+    public long InvalidFramesDropped => Interlocked.Read(ref _invalidFramesDropped);
+    public long OverlappingFramesDropped => Interlocked.Read(ref _overlappingFramesDropped);
+
+    public void ResetStallTimer()
+    {
+        Interlocked.Exchange(ref _captureStartedTimestamp, Stopwatch.GetTimestamp());
+        Interlocked.Exchange(ref _lastFrameArrivalTimestamp, 0);
+    }
+
+    public bool HasDeviceBeenLost()
+    {
+        var lockTaken = false;
+        try
+        {
+            Monitor.TryEnter(_frameLock, ref lockTaken);
+            if (!lockTaken || _disposed || Volatile.Read(ref _stopRequested) != 0 || _d3dDevice == IntPtr.Zero)
+                return false;
+
+            return IsDeviceLostHresult(TryGetDeviceRemovedReason());
+        }
+        finally
+        {
+            if (lockTaken)
+                Monitor.Exit(_frameLock);
+        }
+    }
 
     public bool IsFrameStreamStalled(TimeSpan timeout)
     {
@@ -81,6 +129,13 @@ internal sealed class WindowCaptureSession : IDisposable
             throw new ArgumentOutOfRangeException(nameof(timeout));
 
         if (_disposed || Volatile.Read(ref _stopRequested) != 0)
+            return false;
+
+        // Windows intentionally suppresses or blanks frames for protected display affinity.
+        // Do not churn the capture session as if the GPU stream were broken.
+        var affinityProtected = CheckDisplayAffinityProtected();
+        _isDisplayAffinityProtected = affinityProtected;
+        if (affinityProtected)
             return false;
 
         var referenceTimestamp = Interlocked.Read(ref _lastFrameArrivalTimestamp);
@@ -117,7 +172,8 @@ internal sealed class WindowCaptureSession : IDisposable
         string executablePath,
         TimeSpan minimumFrameInterval,
         Func<IntPtr, int, string, bool> isStillAuthorized,
-        Action<CaptureStopDisposition> requestStop)
+        Action<CaptureStopDisposition> requestStop,
+        bool preferWarpAdapter = false)
     {
         if (windowHandle == IntPtr.Zero)
             throw new ArgumentException("A valid window handle is required.", nameof(windowHandle));
@@ -134,6 +190,7 @@ internal sealed class WindowCaptureSession : IDisposable
         _minimumFrameInterval = minimumFrameInterval;
         _isStillAuthorized = isStillAuthorized ?? throw new ArgumentNullException(nameof(isStillAuthorized));
         _requestStop = requestStop ?? throw new ArgumentNullException(nameof(requestStop));
+        _preferWarpAdapter = preferWarpAdapter;
     }
 
     public void Start()
@@ -158,6 +215,12 @@ internal sealed class WindowCaptureSession : IDisposable
         if (!_isStillAuthorized(_windowHandle, _processId, _executablePath))
             throw new InvalidOperationException("The selected application is no longer the active foreground window.");
 
+        RefreshDisplayMetrics(out _, out _);
+        if (Volatile.Read(ref _monitorHandle) == IntPtr.Zero)
+            throw new InvalidOperationException("The selected window is not attached to an active display monitor.");
+
+        _isDisplayAffinityProtected = CheckDisplayAffinityProtected();
+
         CreateD3DDevice();
 
         _item = CreateCaptureItemForWindow(_windowHandle);
@@ -178,12 +241,14 @@ internal sealed class WindowCaptureSession : IDisposable
         _framePool.FrameArrived += OnFrameArrived;
 
         _lastFrameTimestamp = 0;
-        _captureStartedTimestamp = Stopwatch.GetTimestamp();
-        Interlocked.Exchange(ref _lastFrameArrivalTimestamp, 0);
+        ResetStallTimer();
         _captureSession.StartCapture();
 
+        var adapterLabel = _usingWarpAdapter ? "WARP" : "Hardware";
         Trace.WriteLine(
-            $"Aegis window capture started: HWND {_windowHandle}, PID {_processId}, {_captureWidth}x{_captureHeight}.");
+            $"Aegis window capture started: HWND {_windowHandle}, PID {_processId}, {_captureWidth}x{_captureHeight}, " +
+            $"DPI {_windowDpi}, monitor 0x{Volatile.Read(ref _monitorHandle).ToInt64():X}, " +
+            $"adapter={adapterLabel}, displayAffinityProtected={_isDisplayAffinityProtected}.");
     }
 
     private static GraphicsCaptureItem CreateCaptureItemForWindow(IntPtr windowHandle)
@@ -208,43 +273,40 @@ internal sealed class WindowCaptureSession : IDisposable
 
     private void CreateD3DDevice()
     {
-        var result = D3D11CreateDevice(
-            IntPtr.Zero,
-            D3DDriverTypeHardware,
-            IntPtr.Zero,
-            D3D11CreateDeviceBgraSupport,
-            IntPtr.Zero,
-            0,
-            D3D11SdkVersion,
-            out _d3dDevice,
-            out _,
-            out _d3dContext);
-
-        if (result < 0)
+        int result;
+        if (_preferWarpAdapter)
         {
-            Trace.WriteLine(
-                $"Aegis hardware D3D11 device creation failed (HRESULT 0x{result:X8}); trying the software WARP adapter.");
-
-            ReleaseComObject(ref _d3dDevice);
-            ReleaseComObject(ref _d3dContext);
-
-            result = D3D11CreateDevice(
-                IntPtr.Zero,
-                D3DDriverTypeWarp,
-                IntPtr.Zero,
-                D3D11CreateDeviceBgraSupport,
-                IntPtr.Zero,
-                0,
-                D3D11SdkVersion,
-                out _d3dDevice,
-                out _,
-                out _d3dContext);
+            result = CreateD3DDeviceForDriverType(D3DDriverTypeWarp);
+            _usingWarpAdapter = result >= 0;
+            if (result < 0)
+                Trace.WriteLine($"Aegis WARP D3D11 device creation failed (HRESULT 0x{result:X8}).");
+            else
+                Trace.WriteLine("Aegis initialized the WARP D3D11 fallback device.");
         }
+        else
+        {
+            result = CreateD3DDeviceForDriverType(D3DDriverTypeHardware);
+            if (result >= 0)
+            {
+                _usingWarpAdapter = false;
+                Trace.WriteLine("Aegis initialized the hardware D3D11 capture device.");
+            }
+            else
+            {
+                Trace.WriteLine(
+                    $"Aegis hardware D3D11 device creation failed (HRESULT 0x{result:X8}); trying the software WARP adapter.");
 
-        if (result < 0)
-            Trace.WriteLine($"Aegis WARP D3D11 device creation failed (HRESULT 0x{result:X8}).");
-        else if (_d3dDevice != IntPtr.Zero)
-            Trace.WriteLine("Aegis initialized the WARP D3D11 fallback device.");
+                ReleaseComObject(ref _d3dDevice);
+                ReleaseComObject(ref _d3dContext);
+
+                result = CreateD3DDeviceForDriverType(D3DDriverTypeWarp);
+                _usingWarpAdapter = result >= 0;
+                if (result < 0)
+                    Trace.WriteLine($"Aegis WARP D3D11 device creation failed (HRESULT 0x{result:X8}).");
+                else
+                    Trace.WriteLine("Aegis initialized the WARP D3D11 fallback device.");
+            }
+        }
 
         Marshal.ThrowExceptionForHR(result);
 
@@ -265,6 +327,21 @@ internal sealed class WindowCaptureSession : IDisposable
             ReleaseComObject(ref inspectableDevice);
             ReleaseComObject(ref dxgiDevice);
         }
+    }
+
+    private int CreateD3DDeviceForDriverType(int driverType)
+    {
+        return D3D11CreateDevice(
+            IntPtr.Zero,
+            driverType,
+            IntPtr.Zero,
+            D3D11CreateDeviceBgraSupport,
+            IntPtr.Zero,
+            0,
+            D3D11SdkVersion,
+            out _d3dDevice,
+            out _,
+            out _d3dContext);
     }
 
     private void OnCaptureItemClosed(GraphicsCaptureItem sender, object args)
@@ -316,10 +393,27 @@ internal sealed class WindowCaptureSession : IDisposable
                 if (contentSize.Width <= 0 || contentSize.Height <= 0)
                     return;
 
-                if (contentSize.Width != _captureWidth || contentSize.Height != _captureHeight)
+                RefreshDisplayMetrics(out var monitorChanged, out var dpiChanged);
+                var currentMonitor = Volatile.Read(ref _monitorHandle);
+                if (currentMonitor == IntPtr.Zero)
+                {
+                    RequestStopOnce(
+                        "The selected window is no longer attached to an active display monitor.",
+                        CaptureStopDisposition.RetryableFailure);
+                    return;
+                }
+
+                if (monitorChanged)
+                {
+                    Trace.WriteLine(
+                        $"Aegis capture window moved to monitor 0x{currentMonitor.ToInt64():X} (DPI {_windowDpi}).");
+                }
+
+                var sizeChanged = contentSize.Width != _captureWidth || contentSize.Height != _captureHeight;
+                if (sizeChanged || (monitorChanged && dpiChanged))
                 {
                     // GraphicsCaptureItem has no SizeChanged event. The incoming frame's
-                    // ContentSize is the authoritative signal for resize/DPI-driven changes.
+                    // ContentSize and display metrics drive frame-pool recreation.
                     EnsureSupportedSize(contentSize.Width, contentSize.Height);
                     // Release the frame before Recreate discards the frame-pool buffers.
                     frame.Dispose();
@@ -333,12 +427,31 @@ internal sealed class WindowCaptureSession : IDisposable
                     _captureHeight = contentSize.Height;
                     ReleaseComObject(ref _stagingTexture);
                     _lastFrameTimestamp = now;
-                    Trace.WriteLine($"Aegis capture window resized to {_captureWidth}x{_captureHeight}.");
+                    Trace.WriteLine(
+                        $"Aegis capture frame pool refreshed for {contentSize.Width}x{contentSize.Height} " +
+                        $"(DPI {_windowDpi}, sizeChanged={sizeChanged}, monitorChanged={monitorChanged}).");
                     return;
                 }
 
+                _isDisplayAffinityProtected = CheckDisplayAffinityProtected();
+
                 var captured = CopyFrameToMemory(frame);
                 _lastFrameTimestamp = now;
+
+                if (!captured.IsValidFrameLayout())
+                {
+                    Interlocked.Increment(ref _invalidFramesDropped);
+                    captured.Dispose();
+                    return;
+                }
+
+                if (Interlocked.CompareExchange(ref _frameDeliveryActive, 1, 0) != 0)
+                {
+                    Interlocked.Increment(ref _overlappingFramesDropped);
+                    captured.Dispose();
+                    return;
+                }
+
                 try
                 {
                     // Re-check authorization after the GPU readback as focus can
@@ -357,19 +470,24 @@ internal sealed class WindowCaptureSession : IDisposable
                 }
                 finally
                 {
+                    Volatile.Write(ref _frameDeliveryActive, 0);
                     captured.Dispose();
                 }
             }
             catch (Exception ex) when (
                 ex is not OutOfMemoryException and not AccessViolationException)
             {
+                var deviceLost = IsDeviceLostFailure(ex);
                 Trace.WriteLine(
                     $"Aegis window capture stopped after a frame error: {DescribeCaptureFailure(ex)}");
-                RequestStopOnce(
-                    "Window capture became unavailable.",
-                    IsRetryableFailure(ex)
+
+                var disposition = deviceLost
+                    ? CaptureStopDisposition.DeviceLost
+                    : IsRetryableFailure(ex)
                         ? CaptureStopDisposition.RetryableFailure
-                        : CaptureStopDisposition.PermanentFailure);
+                        : CaptureStopDisposition.PermanentFailure;
+
+                RequestStopOnce("Window capture became unavailable.", disposition);
             }
             finally
             {
@@ -392,6 +510,14 @@ internal sealed class WindowCaptureSession : IDisposable
             $"Direct3D/WinRT COM failure HRESULT 0x{comException.HResult:X8}; " +
             $"device removed reason 0x{deviceRemovedReason:X8}; " +
             $"device-lost={deviceLost}.";
+    }
+
+    private bool IsDeviceLostFailure(Exception exception)
+    {
+        if (exception is COMException comException && IsDeviceLostHresult(comException.HResult))
+            return true;
+
+        return IsDeviceLostHresult(TryGetDeviceRemovedReason());
     }
 
     private int TryGetDeviceRemovedReason()
@@ -420,6 +546,35 @@ internal sealed class WindowCaptureSession : IDisposable
         hresult == DxgiErrorDeviceRemoved ||
         hresult == DxgiErrorDeviceReset ||
         hresult == DxgiErrorDriverInternal;
+
+    internal static bool IsDeviceLostException(Exception exception) =>
+        exception is COMException comException && IsDeviceLostHresult(comException.HResult);
+
+    private void RefreshDisplayMetrics(out bool monitorChanged, out bool dpiChanged)
+    {
+        var currentMonitor = MonitorFromWindow(_windowHandle, MonitorDefaultToNull);
+        if (currentMonitor == IntPtr.Zero)
+            currentMonitor = MonitorFromWindow(_windowHandle, MonitorDefaultToNearest);
+
+        var currentDpi = GetDpiForWindow(_windowHandle);
+        if (currentDpi == 0)
+            currentDpi = DefaultDpi;
+
+        var previousMonitor = Interlocked.Exchange(ref _monitorHandle, currentMonitor);
+        var previousDpi = _windowDpi;
+        _windowDpi = currentDpi;
+
+        monitorChanged = previousMonitor != IntPtr.Zero && previousMonitor != currentMonitor;
+        dpiChanged = previousDpi != currentDpi;
+    }
+
+    private bool CheckDisplayAffinityProtected()
+    {
+        if (!GetWindowDisplayAffinity(_windowHandle, out var affinity))
+            return false;
+
+        return affinity == WdaMonitor || affinity == WdaExcludeFromCapture;
+    }
 
     private CapturedWindowFrame CopyFrameToMemory(Direct3D11CaptureFrame frame)
     {
@@ -487,8 +642,9 @@ internal sealed class WindowCaptureSession : IDisposable
                         Marshal.Copy(sourceRow, rentedBuffer, y * stride, stride);
                     }
 
-                    var possiblyBlankOrProtected = IsLikelyBlankOrProtectedFrame(
-                        rentedBuffer, width, height, stride);
+                    var displayAffinityProtected = _isDisplayAffinityProtected;
+                    var quality = ClassifyFrameQuality(
+                        rentedBuffer, width, height, stride, displayAffinityProtected);
 
                     return new CapturedWindowFrame(
                         rentedBuffer,
@@ -500,7 +656,10 @@ internal sealed class WindowCaptureSession : IDisposable
                         _processId,
                         Interlocked.Increment(ref _frameSequence),
                         DateTimeOffset.UtcNow,
-                        possiblyBlankOrProtected);
+                        quality,
+                        displayAffinityProtected,
+                        _windowDpi,
+                        Volatile.Read(ref _monitorHandle));
                 }
                 catch
                 {
@@ -553,12 +712,24 @@ internal sealed class WindowCaptureSession : IDisposable
         _stagingFormat = source.Format;
     }
 
-    private static bool IsLikelyBlankOrProtectedFrame(byte[] pixels, int width, int height, int stride)
+    private static CaptureFrameQuality ClassifyFrameQuality(
+        byte[] pixels,
+        int width,
+        int height,
+        int stride,
+        bool displayAffinityProtected)
     {
-        // Sample a small grid only. A near-black result is a warning, not proof that
-        // capture failed; legitimate dark content must remain available to the classifier.
+        if (displayAffinityProtected)
+            return CaptureFrameQuality.ProtectedByDisplayAffinity;
+
+        // Sample a small grid only. A near-black or transparent result is advisory,
+        // not proof that capture failed; legitimate dark content must remain available
+        // to the classifier and must never trigger a blocking decision by itself.
         const byte NearBlackThreshold = 8;
         const int SamplesPerAxis = 8;
+
+        var allNearBlack = true;
+        var allTransparent = true;
 
         for (var sampleY = 0; sampleY < SamplesPerAxis; sampleY++)
         {
@@ -567,16 +738,32 @@ internal sealed class WindowCaptureSession : IDisposable
             {
                 var x = (int)((long)sampleX * (width - 1) / (SamplesPerAxis - 1));
                 var offset = checked(y * stride + x * 4);
-                if (pixels[offset] > NearBlackThreshold ||
-                    pixels[offset + 1] > NearBlackThreshold ||
-                    pixels[offset + 2] > NearBlackThreshold)
+                var b = pixels[offset];
+                var g = pixels[offset + 1];
+                var r = pixels[offset + 2];
+                var a = pixels[offset + 3];
+
+                if (a != 0)
+                    allTransparent = false;
+
+                if (b > NearBlackThreshold ||
+                    g > NearBlackThreshold ||
+                    r > NearBlackThreshold)
                 {
-                    return false;
+                    allNearBlack = false;
                 }
+
+                if (!allTransparent && !allNearBlack)
+                    return CaptureFrameQuality.Valid;
             }
         }
 
-        return true;
+        if (allTransparent)
+            return CaptureFrameQuality.LikelyTransparentOrEmpty;
+
+        return allNearBlack
+            ? CaptureFrameQuality.LikelyDarkOrBlank
+            : CaptureFrameQuality.Valid;
     }
 
     private static void EnsureSupportedSize(int width, int height)
@@ -592,9 +779,21 @@ internal sealed class WindowCaptureSession : IDisposable
         }
     }
 
-    internal static bool IsRetryableFailure(Exception exception) =>
-        exception is COMException or InvalidOperationException or
-        System.ComponentModel.Win32Exception;
+    internal static bool IsRetryableFailure(Exception exception)
+    {
+        if (exception is COMException comException)
+        {
+            if (IsDeviceLostHresult(comException.HResult))
+                return true;
+
+            if (comException.HResult is EAccessDenied or ENotImpl or ENoInterface or HResultInvalidWindowHandle)
+                return false;
+
+            return true;
+        }
+
+        return exception is InvalidOperationException or System.ComponentModel.Win32Exception;
+    }
 
     private void RequestStopOnce(
         string reason,
@@ -760,12 +959,22 @@ internal sealed class WindowCaptureSession : IDisposable
     private static extern int CreateDirect3D11DeviceFromDXGIDevice(
         IntPtr dxgiDevice,
         out IntPtr graphicsDevice);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr windowHandle, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr windowHandle);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetWindowDisplayAffinity(IntPtr windowHandle, out uint affinity);
 }
 
 /// <summary>
 /// A transient BGRA8 window frame. Its pooled pixel buffer is cleared and returned
-/// immediately after synchronous subscribers finish handling FrameCaptured. A sampled
-/// near-black hint lets downstream inference abstain on likely protected/blank frames.
+/// immediately after synchronous subscribers finish handling FrameCaptured. Advisory
+/// quality flags let downstream inference abstain on likely protected/blank frames.
 /// </summary>
 internal sealed class CapturedWindowFrame : IDisposable
 {
@@ -781,7 +990,10 @@ internal sealed class CapturedWindowFrame : IDisposable
         int processId,
         long sequence,
         DateTimeOffset capturedAtUtc,
-        bool isLikelyBlankOrProtected)
+        CaptureFrameQuality quality,
+        bool isDisplayAffinityProtected,
+        uint dpi,
+        IntPtr monitorHandle)
     {
         _buffer = buffer;
         ByteCount = byteCount;
@@ -792,7 +1004,10 @@ internal sealed class CapturedWindowFrame : IDisposable
         ProcessId = processId;
         Sequence = sequence;
         CapturedAtUtc = capturedAtUtc;
-        IsLikelyBlankOrProtected = isLikelyBlankOrProtected;
+        Quality = quality;
+        IsDisplayAffinityProtected = isDisplayAffinityProtected;
+        Dpi = dpi;
+        MonitorHandle = monitorHandle;
     }
 
     public ReadOnlyMemory<byte> Pixels =>
@@ -808,7 +1023,29 @@ internal sealed class CapturedWindowFrame : IDisposable
     public int ProcessId { get; }
     public long Sequence { get; }
     public DateTimeOffset CapturedAtUtc { get; }
-    public bool IsLikelyBlankOrProtected { get; }
+    public CaptureFrameQuality Quality { get; }
+    public bool IsDisplayAffinityProtected { get; }
+    public uint Dpi { get; }
+    public IntPtr MonitorHandle { get; }
+    public bool IsLikelyBlankOrProtected => Quality != CaptureFrameQuality.Valid;
+
+    public bool IsValidFrameLayout()
+    {
+        if (_buffer is null || WindowHandle == IntPtr.Zero || ProcessId <= 0 || Sequence <= 0)
+            return false;
+
+        if (Width <= 0 || Height <= 0)
+            return false;
+
+        long expectedStride = (long)Width * 4;
+        if (Stride != expectedStride)
+            return false;
+
+        long expectedByteCount = expectedStride * Height;
+        return ByteCount == expectedByteCount &&
+               ByteCount > 0 &&
+               _buffer.Length >= ByteCount;
+    }
 
     public void Dispose()
     {
@@ -818,10 +1055,31 @@ internal sealed class CapturedWindowFrame : IDisposable
     }
 }
 
+internal interface ICaptureFrameConsumer
+{
+    void Consume(CapturedWindowFrame frame);
+}
+
+internal readonly record struct CaptureDeliveryStats(
+    long DeliveredFrames,
+    long ProtectedFrames,
+    long DarkOrBlankFrames,
+    long TransparentFrames,
+    long InvalidFrames);
+
+internal enum CaptureFrameQuality
+{
+    Valid = 0,
+    LikelyDarkOrBlank = 1,
+    LikelyTransparentOrEmpty = 2,
+    ProtectedByDisplayAffinity = 3
+}
 
 internal enum CaptureStopDisposition
 {
     StopOnly = 0,
     RetryableFailure = 1,
-    PermanentFailure = 2
+    PermanentFailure = 2,
+    DeviceLost = 3,
+    MonitorChanged = 4
 }

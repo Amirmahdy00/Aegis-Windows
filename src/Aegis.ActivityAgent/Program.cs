@@ -14,36 +14,59 @@ internal static class Program
     private const uint EventSystemForeground = 0x0003;
     private const uint WineventOutOfContext = 0x0000;
     private const uint WineventSkipOwnProcess = 0x0002;
+    private const uint WmDisplayChange = 0x007E;
     private const uint WmTimer = 0x0113;
+    private const uint WmPowerBroadcast = 0x0218;
     private const uint WmSettingsChanged = 0x8001;
     private const uint WmCaptureStopRequested = 0x8002;
+    private const uint WmDisplayChanged = 0x8003;
+    private const uint WmPowerStateChanged = 0x8004;
+    private const uint WsPopup = 0x8000_0000;
+    private const uint DeviceNotifyCallback = 2;
+    private const uint PbtApmSuspend = 0x0004;
+    private const uint PbtApmResumeSuspend = 0x0007;
+    private const uint PbtApmResumeAutomatic = 0x0012;
     private const uint ActiveCheckIntervalMilliseconds = 1_000;
     private const uint IdleCheckIntervalMilliseconds = 10_000;
     private const uint UserIdleThresholdMilliseconds = 60_000;
     private const int CaptureFrameStallTimeoutSeconds = 20;
     private const int CaptureRecoveryInitialDelaySeconds = 15;
+    private const int DeviceLostInitialDelaySeconds = 4;
     private const int CaptureRecoveryMaximumDelaySeconds = 240;
     private const int CaptureRecoveryMaximumBackoffSteps = 5;
+    private const string NotificationWindowClassName = "AegisActivityAgentNotificationWindow";
+
+    private static readonly IntPtr DpiAwarenessContextPerMonitorAwareV2 = new(-4);
+    private static readonly DiagnosticsCaptureFrameConsumer FrameConsumer = new();
+    private static readonly List<CaptureBlock> PermanentlyBlockedCaptureTargets = new();
 
     private static WinEventDelegate? _eventCallback;
+    private static WndProcDelegate? _notificationWindowProc;
+    private static DeviceNotifyCallbackRoutine? _powerCallback;
     private static IntPtr _eventHook;
+    private static IntPtr _notificationWindowHandle;
+    private static IntPtr _moduleHandle;
+    private static bool _notificationClassRegistered;
+    private static IntPtr _powerNotifyHandle;
     private static UIntPtr _timerId = UIntPtr.Zero;
     private static uint _currentTimerInterval;
     private static uint _mainThreadId;
     private static FileSystemWatcher? _settingsWatcher;
     private static string[] _selectedApplications = Array.Empty<string>();
     private static volatile bool _protectionEnabled;
+    private static volatile bool _systemSuspended;
     private static bool _applicationActive;
     private static int _activeProcessId;
     private static string? _activeExecutablePath;
     private static IntPtr _activeWindowHandle;
+    private static IntPtr _lastRecoveryTargetWindow;
+    private static int _lastRecoveryTargetProcessId;
     private static int _captureIntervalMilliseconds = 1_000;
     private static DateTimeOffset _captureRetryAfterUtc;
     private static WindowCaptureSession? _captureSession;
-    private static int _captureFrameReportedProcessId;
-    private static int _captureFrameQualityReportedProcessId;
     private static int _captureRecoveryFailureCount;
-    private static readonly List<CaptureBlock> PermanentlyBlockedCaptureTargets = new();
+    private static int _consecutiveDeviceLostCount;
+    private static bool _preferWarpOnNextCapture;
     private static int _captureGenerationCounter;
     private static int _activeCaptureGeneration;
 
@@ -58,6 +81,8 @@ internal static class Program
         {
             return RunSelfTest();
         }
+
+        TryEnablePerMonitorDpiAwareness();
 
         _mainThreadId = GetCurrentThreadId();
         ReloadSettings();
@@ -74,6 +99,8 @@ internal static class Program
         _settingsWatcher.Created += OnSettingsFileChanged;
         _settingsWatcher.Renamed += OnSettingsFileRenamed;
 
+        RegisterSystemNotifications();
+
         _eventCallback = OnForegroundChanged;
         _eventHook = SetWinEventHook(
             EventSystemForeground,
@@ -87,6 +114,7 @@ internal static class Program
         if (_eventHook == IntPtr.Zero)
         {
             Trace.WriteLine("Aegis Activity Agent could not register the foreground-window event hook.");
+            UnregisterSystemNotifications();
             _settingsWatcher.Dispose();
             return 2;
         }
@@ -107,40 +135,74 @@ internal static class Program
                     continue;
                 }
 
-                if (message.Message == WmSettingsChanged)
+                if (message.WindowHandle == IntPtr.Zero && message.Message == WmSettingsChanged)
                 {
                     ReloadSettings();
-                    EvaluateForegroundApplication();
+                    if (!_systemSuspended)
+                        EvaluateForegroundApplication();
                     continue;
                 }
 
-                if (message.Message == WmCaptureStopRequested)
+                if (message.WindowHandle == IntPtr.Zero && message.Message == WmDisplayChanged)
+                {
+                    Trace.WriteLine("Aegis detected a display configuration change; refreshing window capture.");
+                    ResetRecoveryState();
+                    StopWindowCapture();
+                    if (!_systemSuspended)
+                        EvaluateForegroundApplication();
+                    continue;
+                }
+
+                if (message.WindowHandle == IntPtr.Zero && message.Message == WmPowerStateChanged)
+                {
+                    var suspending = message.WParam.ToUInt64() != 0;
+                    HandlePowerStateChange(suspending);
+                    continue;
+                }
+
+                if (message.WindowHandle == IntPtr.Zero && message.Message == WmCaptureStopRequested)
                 {
                     var requestedGeneration = unchecked((int)message.WParam.ToUInt64());
                     if (requestedGeneration == 0 || requestedGeneration != _activeCaptureGeneration)
                         continue;
 
                     var stopDisposition = (CaptureStopDisposition)message.LParam.ToInt32();
-                    var stoppedWindow = _activeWindowHandle;
-                    var stoppedProcessId = _activeProcessId;
-                    var stoppedExecutablePath = _activeExecutablePath;
-                    var stoppedInterval = _captureIntervalMilliseconds;
+                    var stoppedWindow = _captureSession?.WindowHandle ?? _activeWindowHandle;
+                    var stoppedProcessId = _captureSession?.ProcessId ?? _activeProcessId;
+                    var stoppedExecutablePath = _captureSession?.ExecutablePath ?? _activeExecutablePath;
+                    var stoppedInterval = _captureSession?.MinimumFrameIntervalMilliseconds ?? _captureIntervalMilliseconds;
 
                     StopWindowCapture();
 
-                    if (stopDisposition == CaptureStopDisposition.RetryableFailure)
+                    switch (stopDisposition)
                     {
-                        ScheduleCaptureRecovery("runtime capture failure");
-                    }
-                    else if (stopDisposition == CaptureStopDisposition.PermanentFailure &&
-                             !string.IsNullOrWhiteSpace(stoppedExecutablePath))
-                    {
-                        BlockCaptureTarget(
-                            stoppedWindow,
-                            stoppedProcessId,
-                            stoppedExecutablePath,
-                            stoppedInterval,
-                            "permanent capture failure");
+                        case CaptureStopDisposition.DeviceLost:
+                            HandleDeviceLostFailure(
+                                stoppedWindow,
+                                stoppedProcessId,
+                                "runtime D3D11 device loss");
+                            break;
+                        case CaptureStopDisposition.MonitorChanged:
+                            if (!_systemSuspended)
+                                EvaluateForegroundApplication();
+                            break;
+                        case CaptureStopDisposition.RetryableFailure:
+                            ScheduleCaptureRecovery(
+                                stoppedWindow,
+                                stoppedProcessId,
+                                "runtime capture failure");
+                            break;
+                        case CaptureStopDisposition.PermanentFailure:
+                            if (!string.IsNullOrWhiteSpace(stoppedExecutablePath))
+                            {
+                                BlockCaptureTarget(
+                                    stoppedWindow,
+                                    stoppedProcessId,
+                                    stoppedExecutablePath,
+                                    stoppedInterval,
+                                    "permanent capture failure");
+                            }
+                            break;
                     }
                     continue;
                 }
@@ -155,10 +217,172 @@ internal static class Program
             StopWindowCapture();
             DisableTimer();
             UnhookWinEvent(_eventHook);
+            UnregisterSystemNotifications();
             _settingsWatcher.Dispose();
         }
 
         return 0;
+    }
+
+    private static void TryEnablePerMonitorDpiAwareness()
+    {
+        try
+        {
+            _ = SetProcessDpiAwarenessContext(DpiAwarenessContextPerMonitorAwareV2);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            Trace.WriteLine("Aegis could not set Per-Monitor V2 DPI awareness on this Windows build.");
+        }
+    }
+
+    private static void RegisterSystemNotifications()
+    {
+        _powerCallback = OnPowerSuspendResumeCallback;
+        var parameters = new DeviceNotifySubscribeParameters
+        {
+            Callback = Marshal.GetFunctionPointerForDelegate(_powerCallback),
+            Context = IntPtr.Zero
+        };
+
+        var registerPowerResult = PowerRegisterSuspendResumeNotification(
+            DeviceNotifyCallback,
+            ref parameters,
+            out _powerNotifyHandle);
+
+        if (registerPowerResult != 0)
+        {
+            _powerNotifyHandle = IntPtr.Zero;
+            Trace.WriteLine($"Aegis could not register suspend/resume callback notification (error {registerPowerResult}).");
+        }
+
+        _moduleHandle = GetModuleHandleW(null);
+        _notificationWindowProc = NotificationWindowProc;
+
+        var windowClass = new WndClassEx
+        {
+            Size = (uint)Marshal.SizeOf<WndClassEx>(),
+            WindowProc = Marshal.GetFunctionPointerForDelegate(_notificationWindowProc),
+            Instance = _moduleHandle,
+            MenuName = IntPtr.Zero,
+            ClassName = NotificationWindowClassName
+        };
+
+        if (RegisterClassExW(in windowClass) != 0)
+        {
+            _notificationClassRegistered = true;
+            _notificationWindowHandle = CreateWindowExW(
+                0,
+                NotificationWindowClassName,
+                string.Empty,
+                WsPopup,
+                0,
+                0,
+                0,
+                0,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                _moduleHandle,
+                IntPtr.Zero);
+
+            if (_notificationWindowHandle == IntPtr.Zero)
+            {
+                Trace.WriteLine(
+                    $"Aegis could not create its hidden display/power notification window (error {Marshal.GetLastWin32Error()}).");
+            }
+        }
+        else
+        {
+            Trace.WriteLine(
+                $"Aegis could not register its hidden display/power notification window class (error {Marshal.GetLastWin32Error()}).");
+        }
+    }
+
+    private static void UnregisterSystemNotifications()
+    {
+        if (_notificationWindowHandle != IntPtr.Zero)
+        {
+            _ = DestroyWindow(_notificationWindowHandle);
+            _notificationWindowHandle = IntPtr.Zero;
+        }
+
+        if (_notificationClassRegistered)
+        {
+            _ = UnregisterClassW(NotificationWindowClassName, _moduleHandle);
+            _notificationClassRegistered = false;
+        }
+
+        if (_powerNotifyHandle != IntPtr.Zero)
+        {
+            _ = PowerUnregisterSuspendResumeNotification(_powerNotifyHandle);
+            _powerNotifyHandle = IntPtr.Zero;
+        }
+    }
+
+    private static uint OnPowerSuspendResumeCallback(IntPtr context, uint type, IntPtr setting)
+    {
+        if (type == PbtApmSuspend)
+            PostThreadMessage(_mainThreadId, WmPowerStateChanged, new UIntPtr(1), IntPtr.Zero);
+        else if (type is PbtApmResumeSuspend or PbtApmResumeAutomatic)
+            PostThreadMessage(_mainThreadId, WmPowerStateChanged, UIntPtr.Zero, IntPtr.Zero);
+
+        return 0;
+    }
+
+    private static IntPtr NotificationWindowProc(
+        IntPtr windowHandle,
+        uint message,
+        UIntPtr wParam,
+        IntPtr lParam)
+    {
+        if (message == WmDisplayChange)
+        {
+            PostThreadMessage(_mainThreadId, WmDisplayChanged, UIntPtr.Zero, IntPtr.Zero);
+            return IntPtr.Zero;
+        }
+
+        if (message == WmPowerBroadcast)
+        {
+            var eventType = wParam.ToUInt64();
+            if (eventType == PbtApmSuspend)
+            {
+                PostThreadMessage(_mainThreadId, WmPowerStateChanged, new UIntPtr(1), IntPtr.Zero);
+                return new IntPtr(1);
+            }
+
+            if (eventType is PbtApmResumeSuspend or PbtApmResumeAutomatic)
+            {
+                PostThreadMessage(_mainThreadId, WmPowerStateChanged, UIntPtr.Zero, IntPtr.Zero);
+                return new IntPtr(1);
+            }
+        }
+
+        return DefWindowProcW(windowHandle, message, wParam, lParam);
+    }
+
+    private static void HandlePowerStateChange(bool suspending)
+    {
+        if (suspending)
+        {
+            if (_systemSuspended)
+                return;
+
+            _systemSuspended = true;
+            StopWindowCapture();
+            DisableTimer();
+            Trace.WriteLine("Aegis suspended window capture for system sleep.");
+            return;
+        }
+
+        var wasSuspended = _systemSuspended;
+        _systemSuspended = false;
+        ResetRecoveryState();
+        _captureSession?.ResetStallTimer();
+
+        if (wasSuspended)
+            Trace.WriteLine("Aegis resumed after system wake; re-evaluating foreground application.");
+
+        EvaluateForegroundApplication();
     }
 
     private static int RunSelfTest()
@@ -196,6 +420,7 @@ internal static class Program
                 _ => 1_000
             };
             PermanentlyBlockedCaptureTargets.Clear();
+            ResetRecoveryState();
 
             Trace.WriteLine(
                 $"Aegis Activity Agent loaded {Volatile.Read(ref _selectedApplications).Length} selected application(s).");
@@ -208,6 +433,14 @@ internal static class Program
             _protectionEnabled = false;
             Trace.WriteLine($"Aegis could not read local settings; protection is inactive: {ex.Message}");
         }
+    }
+
+    private static void ResetRecoveryState()
+    {
+        _captureRetryAfterUtc = DateTimeOffset.MinValue;
+        Interlocked.Exchange(ref _captureRecoveryFailureCount, 0);
+        _consecutiveDeviceLostCount = 0;
+        _preferWarpOnNextCapture = false;
     }
 
     private static void OnSettingsFileChanged(object sender, FileSystemEventArgs e)
@@ -234,6 +467,13 @@ internal static class Program
 
     private static void EvaluateForegroundApplication()
     {
+        if (_systemSuspended)
+        {
+            SetApplicationActive(false, 0, null);
+            DisableTimer();
+            return;
+        }
+
         var selectedApplications = Volatile.Read(ref _selectedApplications);
         if (!_protectionEnabled || selectedApplications.Length == 0)
         {
@@ -318,6 +558,13 @@ internal static class Program
 
             if (active)
             {
+                if (_lastRecoveryTargetWindow != windowHandle || _lastRecoveryTargetProcessId != processId)
+                {
+                    ResetRecoveryState();
+                    _lastRecoveryTargetWindow = windowHandle;
+                    _lastRecoveryTargetProcessId = processId;
+                }
+
                 Trace.WriteLine(
                     $"Aegis selected application became active: {executablePath} (PID {processId}, HWND {windowHandle}).");
             }
@@ -338,6 +585,9 @@ internal static class Program
 
     private static void EnsureWindowCapture(IntPtr windowHandle, int processId, string executablePath)
     {
+        if (_systemSuspended)
+            return;
+
         if (_captureSession is not null &&
             _captureSession.IsFor(
                 windowHandle,
@@ -345,6 +595,15 @@ internal static class Program
                 executablePath,
                 _captureIntervalMilliseconds))
         {
+            if (_captureSession.HasDeviceBeenLost())
+            {
+                Trace.WriteLine(
+                    $"Aegis detected a lost D3D11 device for PID {processId}; scheduling recovery.");
+                StopWindowCapture();
+                HandleDeviceLostFailure(windowHandle, processId, "proactive D3D11 device removal check");
+                return;
+            }
+
             if (!_captureSession.IsFrameStreamStalled(
                     TimeSpan.FromSeconds(CaptureFrameStallTimeoutSeconds)))
             {
@@ -354,7 +613,7 @@ internal static class Program
             Trace.WriteLine(
                 $"Aegis detected a stalled capture frame stream for PID {processId}; the capture session will be recreated after a cooldown.");
             StopWindowCapture();
-            ScheduleCaptureRecovery("capture frame stream stalled");
+            ScheduleCaptureRecovery(windowHandle, processId, "capture frame stream stalled");
             return;
         }
 
@@ -384,7 +643,8 @@ internal static class Program
                     _mainThreadId,
                     WmCaptureStopRequested,
                     new UIntPtr(unchecked((uint)generation)),
-                    new IntPtr((int)stopDisposition)));
+                    new IntPtr((int)stopDisposition)),
+                _preferWarpOnNextCapture);
 
             capture.FrameCaptured += OnCapturedWindowFrame;
             capture.Start();
@@ -404,9 +664,13 @@ internal static class Program
             if (_activeCaptureGeneration == generation)
                 _activeCaptureGeneration = 0;
 
-            if (WindowCaptureSession.IsRetryableFailure(ex))
+            if (WindowCaptureSession.IsDeviceLostException(ex))
             {
-                ScheduleCaptureRecovery($"capture session start failed: {ex.Message}");
+                HandleDeviceLostFailure(windowHandle, processId, $"capture session start device loss: {ex.Message}");
+            }
+            else if (WindowCaptureSession.IsRetryableFailure(ex))
+            {
+                ScheduleCaptureRecovery(windowHandle, processId, $"capture session start failed: {ex.Message}");
             }
             else
             {
@@ -470,8 +734,35 @@ internal static class Program
         string ExecutablePath,
         int IntervalMilliseconds);
 
-    private static void ScheduleCaptureRecovery(string reason)
+    private static void HandleDeviceLostFailure(IntPtr windowHandle, int processId, string reason)
     {
+        _lastRecoveryTargetWindow = windowHandle;
+        _lastRecoveryTargetProcessId = processId;
+        var deviceLostCount = ++_consecutiveDeviceLostCount;
+
+        if (deviceLostCount == 1)
+        {
+            _captureRetryAfterUtc = DateTimeOffset.UtcNow.AddSeconds(DeviceLostInitialDelaySeconds);
+            Trace.WriteLine(
+                $"Aegis scheduled fast capture recovery in {DeviceLostInitialDelaySeconds} seconds after {reason}.");
+            return;
+        }
+
+        if (!_preferWarpOnNextCapture)
+        {
+            _preferWarpOnNextCapture = true;
+            Trace.WriteLine(
+                $"Aegis escalated capture recovery to the software WARP D3D11 adapter after {deviceLostCount} consecutive device-lost events.");
+        }
+
+        ScheduleCaptureRecovery(windowHandle, processId, reason);
+    }
+
+    private static void ScheduleCaptureRecovery(IntPtr windowHandle, int processId, string reason)
+    {
+        _lastRecoveryTargetWindow = windowHandle;
+        _lastRecoveryTargetProcessId = processId;
+
         var failureCount = Interlocked.Increment(ref _captureRecoveryFailureCount);
         var backoffStep = Math.Min(failureCount - 1, CaptureRecoveryMaximumBackoffSteps - 1);
         var delaySeconds = Math.Min(
@@ -487,9 +778,8 @@ internal static class Program
     {
         var capture = _captureSession;
         _captureSession = null;
-        _captureFrameReportedProcessId = 0;
-        _captureFrameQualityReportedProcessId = 0;
         _activeCaptureGeneration = 0;
+        FrameConsumer.ResetTarget();
 
         if (capture is null)
             return;
@@ -502,34 +792,84 @@ internal static class Program
     {
         // A successfully delivered frame proves the recreated device/session is live.
         Interlocked.Exchange(ref _captureRecoveryFailureCount, 0);
-
-        if (Interlocked.CompareExchange(
-                ref _captureFrameReportedProcessId,
-                frame.ProcessId,
-                0) == 0)
-        {
-            Trace.WriteLine(
-                $"Aegis captured the selected foreground window into transient memory: " +
-                $"{frame.Width}x{frame.Height}, BGRA8, PID {frame.ProcessId}.");
-        }
-
-        if (frame.IsLikelyBlankOrProtected &&
-            Interlocked.CompareExchange(
-                ref _captureFrameQualityReportedProcessId,
-                frame.ProcessId,
-                0) == 0)
-        {
-            Trace.WriteLine(
-                $"Aegis capture quality warning for PID {frame.ProcessId}: sampled frame is near-black and may be blank/protected. This hint is advisory and must be treated as Uncertain, never as a blocking decision.");
-        }
+        _consecutiveDeviceLostCount = 0;
 
         // Stage 3 will pass this transient frame directly to the local image classifier.
         // The frame buffer is cleared and returned to the pool immediately after this callback.
+        FrameConsumer.Consume(frame);
+    }
+
+    private sealed class DiagnosticsCaptureFrameConsumer : ICaptureFrameConsumer
+    {
+        private int _reportedFrameProcessId;
+        private int _reportedQualityProcessId;
+        private long _deliveredFrames;
+        private long _protectedFrames;
+        private long _darkOrBlankFrames;
+        private long _transparentFrames;
+
+        public void Consume(CapturedWindowFrame frame)
+        {
+            if (!frame.IsValidFrameLayout())
+                return;
+
+            Interlocked.Increment(ref _deliveredFrames);
+
+            if (Interlocked.CompareExchange(ref _reportedFrameProcessId, frame.ProcessId, 0) == 0)
+            {
+                Trace.WriteLine(
+                    $"Aegis captured the selected foreground window into transient memory: " +
+                    $"{frame.Width}x{frame.Height}, BGRA8, DPI {frame.Dpi}, PID {frame.ProcessId}.");
+            }
+
+            switch (frame.Quality)
+            {
+                case CaptureFrameQuality.ProtectedByDisplayAffinity:
+                    Interlocked.Increment(ref _protectedFrames);
+                    ReportQualityWarningOnce(
+                        frame.ProcessId,
+                        "display affinity restricts capture; frames are treated as Uncertain and never cause a block.");
+                    break;
+                case CaptureFrameQuality.LikelyTransparentOrEmpty:
+                    Interlocked.Increment(ref _transparentFrames);
+                    ReportQualityWarningOnce(
+                        frame.ProcessId,
+                        "sampled frame is fully transparent/empty; advisory warning treated as Uncertain.");
+                    break;
+                case CaptureFrameQuality.LikelyDarkOrBlank:
+                    Interlocked.Increment(ref _darkOrBlankFrames);
+                    ReportQualityWarningOnce(
+                        frame.ProcessId,
+                        "sampled frame is near-black and may be blank/protected; advisory warning treated as Uncertain.");
+                    break;
+            }
+        }
+
+        public CaptureDeliveryStats GetSnapshot(long invalidFrames) =>
+            new(
+                Interlocked.Read(ref _deliveredFrames),
+                Interlocked.Read(ref _protectedFrames),
+                Interlocked.Read(ref _darkOrBlankFrames),
+                Interlocked.Read(ref _transparentFrames),
+                invalidFrames);
+
+        public void ResetTarget()
+        {
+            Interlocked.Exchange(ref _reportedFrameProcessId, 0);
+            Interlocked.Exchange(ref _reportedQualityProcessId, 0);
+        }
+
+        private void ReportQualityWarningOnce(int processId, string message)
+        {
+            if (Interlocked.CompareExchange(ref _reportedQualityProcessId, processId, 0) == 0)
+                Trace.WriteLine($"Aegis capture quality warning for PID {processId}: {message}");
+        }
     }
 
     private static bool IsCaptureStillAuthorized(IntPtr windowHandle, int processId, string executablePath)
     {
-        if (!_protectionEnabled ||
+        if (_systemSuspended ||
+            !_protectionEnabled ||
             GetForegroundWindow() != windowHandle ||
             !IsWindow(windowHandle) ||
             IsIconic(windowHandle) ||
@@ -627,6 +967,37 @@ internal static class Program
         IntPtr hook, uint eventType, IntPtr windowHandle,
         int objectId, int childId, uint eventThread, uint eventTime);
 
+    private delegate IntPtr WndProcDelegate(
+        IntPtr windowHandle, uint message, UIntPtr wParam, IntPtr lParam);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate uint DeviceNotifyCallbackRoutine(IntPtr context, uint type, IntPtr setting);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DeviceNotifySubscribeParameters
+    {
+        public IntPtr Callback;
+        public IntPtr Context;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct WndClassEx
+    {
+        public uint Size;
+        public uint Style;
+        public IntPtr WindowProc;
+        public int ClassExtra;
+        public int WindowExtra;
+        public IntPtr Instance;
+        public IntPtr Icon;
+        public IntPtr Cursor;
+        public IntPtr Background;
+        public IntPtr MenuName;
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string ClassName;
+        public IntPtr SmallIcon;
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     private struct LastInputInfo
     {
@@ -650,6 +1021,9 @@ internal static class Program
     [DllImport("kernel32.dll")]
     private static extern uint GetCurrentThreadId();
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr GetModuleHandleW(string? moduleName);
+
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool PostThreadMessage(
         uint threadId, uint message, UIntPtr wParam, IntPtr lParam);
@@ -667,6 +1041,52 @@ internal static class Program
         uint flags,
         StringBuilder executablePath,
         ref uint size);
+
+    [DllImport("powrprof.dll")]
+    private static extern uint PowerRegisterSuspendResumeNotification(
+        uint flags,
+        ref DeviceNotifySubscribeParameters recipient,
+        out IntPtr registrationHandle);
+
+    [DllImport("powrprof.dll")]
+    private static extern uint PowerUnregisterSuspendResumeNotification(IntPtr registrationHandle);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern ushort RegisterClassExW(in WndClassEx windowClass);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool UnregisterClassW(string className, IntPtr instance);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateWindowExW(
+        uint exStyle,
+        string className,
+        string windowName,
+        uint style,
+        int x,
+        int y,
+        int width,
+        int height,
+        IntPtr parent,
+        IntPtr menu,
+        IntPtr instance,
+        IntPtr param);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DestroyWindow(IntPtr windowHandle);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr DefWindowProcW(
+        IntPtr windowHandle,
+        uint message,
+        UIntPtr wParam,
+        IntPtr lParam);
 
     [DllImport("user32.dll")]
     private static extern IntPtr SetWinEventHook(
@@ -691,16 +1111,17 @@ internal static class Program
     private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
 
     [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetLastInputInfo(ref LastInputInfo lastInputInfo);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern UIntPtr SetTimer(
         IntPtr window, UIntPtr timerId, uint interval, IntPtr timerCallback);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     private static extern bool KillTimer(IntPtr window, UIntPtr timerId);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     private static extern int GetMessage(out NativeMessage message, IntPtr window, uint min, uint max);
 
     [DllImport("user32.dll")]
