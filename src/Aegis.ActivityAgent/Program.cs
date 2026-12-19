@@ -812,8 +812,6 @@ internal static class Program
 
                 if (wasActive)
                 {
-                    // Promptly reclaim transient capture/ONNX memory once the user leaves
-                    // the selected app or goes idle without blocking the message loop.
                     GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false, compacting: false);
                 }
 
@@ -1084,8 +1082,6 @@ internal static class Program
     {
         var capture = Interlocked.Exchange(ref _captureSession, null);
         _activeCaptureGeneration = 0;
-        // Reset frame-sequence cursor so the next capture session starts cleanly;
-        // active target cooldown is preserved by ResetTarget().
         DecisionEngine.ResetTarget();
         FrameConsumer.ResetTarget();
 
@@ -1098,7 +1094,6 @@ internal static class Program
 
     private static void OnCapturedWindowFrame(CapturedWindowFrame frame)
     {
-        // A successfully delivered frame proves the recreated device/session is live.
         Interlocked.Exchange(ref _captureRecoveryFailureCount, 0);
         _consecutiveDeviceLostCount = 0;
 
@@ -1140,7 +1135,6 @@ internal static class Program
                         decision.Summary,
                         generation));
 
-                    // Dispatch to the main thread so StopWindowCapture never runs inside _frameLock.
                     PostThreadMessage(
                         _mainThreadId,
                         WmCloseTargetRequested,
@@ -1206,11 +1200,13 @@ internal static class Program
         string? lastError = null,
         bool force = false)
     {
+        var aiState = ContentClassifier.State;
+        var aiMessage = ContentClassifier.LastDiagnostic;
         var appName = string.IsNullOrWhiteSpace(executablePath)
             ? null
             : Path.GetFileName(executablePath);
         var signature =
-            $"{state}|{appName}|{captureWidth}|{captureHeight}|{dpi}|{usingWarpFallback}|{lastError}";
+            $"{state}|{appName}|{captureWidth}|{captureHeight}|{dpi}|{usingWarpFallback}|{lastError}|{aiState}|{aiMessage}";
         var now = DateTimeOffset.UtcNow;
 
         lock (StatusWriteLock)
@@ -1225,6 +1221,7 @@ internal static class Program
 
             try
             {
+                var isModelPresent = aiState == AiEngineState.Ready || AiModelLocations.ResolveModelPath() is not null;
                 var snapshot = FrameConsumer.GetSnapshot(invalidFrames);
                 AgentStatusStore.Save(new AgentCaptureStatus(
                     state,
@@ -1240,7 +1237,10 @@ internal static class Program
                     snapshot.DarkOrBlankFrames,
                     snapshot.TransparentFrames,
                     snapshot.InvalidFrames,
-                    lastError));
+                    lastError,
+                    aiState,
+                    isModelPresent,
+                    aiMessage));
 
                 _lastStatusSignature = signature;
                 _lastStatusWriteUtc = now;

@@ -103,6 +103,11 @@ public enum CaptureHealthState
     Unavailable = 6
 }
 
+public enum AiEngineHealthMetadata
+{
+    Placeholder = 0
+}
+
 public sealed record AgentCaptureStatus(
     CaptureHealthState State,
     string Summary,
@@ -117,7 +122,10 @@ public sealed record AgentCaptureStatus(
     long DarkOrBlankFrames = 0,
     long TransparentFrames = 0,
     long DroppedFrames = 0,
-    string? LastError = null)
+    string? LastError = null,
+    AiEngineState AiEngineState = AiEngineState.Unloaded,
+    bool IsModelPresent = false,
+    string? AiEngineMessage = null)
 {
     public const int MaximumSummaryLength = 240;
     public const int MaximumApplicationNameLength = 128;
@@ -168,6 +176,7 @@ public static class AgentStatusStore
         ArgumentNullException.ThrowIfNull(status);
 
         var state = Enum.IsDefined(status.State) ? status.State : CaptureHealthState.Inactive;
+        var aiState = Enum.IsDefined(status.AiEngineState) ? status.AiEngineState : AiEngineState.Unloaded;
         var summary = Truncate(
             string.IsNullOrWhiteSpace(status.Summary)
                 ? "Status unavailable."
@@ -184,6 +193,10 @@ public static class AgentStatusStore
             ? null
             : Truncate(status.LastError.Trim(), AgentCaptureStatus.MaximumErrorLength);
 
+        var aiMessage = string.IsNullOrWhiteSpace(status.AiEngineMessage)
+            ? null
+            : Truncate(status.AiEngineMessage.Trim(), AgentCaptureStatus.MaximumSummaryLength);
+
         return new AgentCaptureStatus(
             state,
             summary,
@@ -198,7 +211,10 @@ public static class AgentStatusStore
             Math.Max(0, status.DarkOrBlankFrames),
             Math.Max(0, status.TransparentFrames),
             Math.Max(0, status.DroppedFrames),
-            lastError);
+            lastError,
+            aiState,
+            status.IsModelPresent,
+            aiMessage);
     }
 
     private static string Truncate(string value, int maximumLength) =>
