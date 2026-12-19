@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -21,6 +22,7 @@ internal static class Program
     private const uint WmCaptureStopRequested = 0x8002;
     private const uint WmDisplayChanged = 0x8003;
     private const uint WmPowerStateChanged = 0x8004;
+    private const uint WmCloseTargetRequested = 0x8005;
     private const uint WsPopup = 0x8000_0000;
     private const uint DeviceNotifyCallback = 2;
     private const uint PbtApmSuspend = 0x0004;
@@ -42,6 +44,8 @@ internal static class Program
     private static readonly DiagnosticsCaptureFrameConsumer FrameConsumer = new();
     private static readonly OnnxContentClassifier ContentClassifier = new();
     private static readonly ProtectionDecisionEngine DecisionEngine = new();
+    private static readonly SafeProcessCloser ProcessCloser = new();
+    private static readonly ConcurrentQueue<PendingCloseRequest> PendingCloseRequests = new();
     private static readonly List<CaptureBlock> PermanentlyBlockedCaptureTargets = new();
 
     private static WinEventDelegate? _eventCallback;
@@ -72,7 +76,7 @@ internal static class Program
     private static int _consecutiveDeviceLostCount;
     private static bool _preferWarpOnNextCapture;
     private static int _captureGenerationCounter;
-    private static int _activeCaptureGeneration;
+    private static volatile int _activeCaptureGeneration;
     private static string _lastStatusSignature = string.Empty;
     private static DateTimeOffset _lastStatusWriteUtc = DateTimeOffset.MinValue;
     private static int _lastReportedAiEngineState = -1;
@@ -172,6 +176,23 @@ internal static class Program
                     continue;
                 }
 
+                if (message.WindowHandle == IntPtr.Zero && message.Message == WmCloseTargetRequested)
+                {
+                    var activeGeneration = _activeCaptureGeneration;
+                    PendingCloseRequest? matchedRequest = null;
+
+                    while (PendingCloseRequests.TryDequeue(out var candidate))
+                    {
+                        if (activeGeneration != 0 && candidate.Generation == activeGeneration)
+                            matchedRequest = candidate;
+                    }
+
+                    if (matchedRequest is not null)
+                        ExecuteConfirmedClose(matchedRequest);
+
+                    continue;
+                }
+
                 if (message.WindowHandle == IntPtr.Zero && message.Message == WmCaptureStopRequested)
                 {
                     var requestedGeneration = unchecked((int)message.WParam.ToUInt64());
@@ -244,6 +265,102 @@ internal static class Program
 
         return 0;
     }
+
+    private static void ExecuteConfirmedClose(PendingCloseRequest request)
+    {
+        if (!_protectionEnabled ||
+            !SelectedApplicationMatcher.IsSelected(
+                request.ExecutablePath,
+                Volatile.Read(ref _selectedApplications)))
+        {
+            return;
+        }
+
+        StopWindowCapture();
+        ContentClassifier.UnloadModel("Confirmed adult content action initiated.");
+
+        PublishCaptureStatus(
+            CaptureHealthState.Inactive,
+            "Confirmed adult content detected; closing selected application.",
+            executablePath: request.ExecutablePath,
+            force: true);
+
+        _ = Task.Run(() =>
+        {
+            var result = ProcessCloser.CloseTarget(
+                request.WindowHandle,
+                request.ProcessId,
+                request.ExecutablePath,
+                () => _protectionEnabled,
+                () => Volatile.Read(ref _selectedApplications));
+
+            DecisionEngine.MarkActionExecuted(
+                request.WindowHandle.ToInt64(),
+                request.ProcessId,
+                request.ExecutablePath,
+                DateTimeOffset.UtcNow);
+
+            try
+            {
+                ProtectionActionLogStore.Append(new ProtectionActionRecord(
+                    DateTimeOffset.UtcNow,
+                    result.ApplicationName,
+                    result.Outcome,
+                    request.Intensity,
+                    request.ConsecutiveAdultFrames,
+                    request.AverageAdultConfidence,
+                    request.SustainedDuration,
+                    request.Reason));
+            }
+            catch (Exception ex) when (
+                ex is IOException or UnauthorizedAccessException or SecurityException or ArgumentException)
+            {
+                Trace.WriteLine($"Aegis could not write local action log: {ex.Message}");
+            }
+
+            Trace.WriteLine(
+                $"Aegis safe close outcome for {result.ApplicationName} (PID {request.ProcessId}): " +
+                $"{result.Outcome} ({result.Diagnostic}).");
+
+            var (state, summary, error) = result.Outcome switch
+            {
+                CloseOutcome.ClosedGracefully => (
+                    CaptureHealthState.Inactive,
+                    $"Closed {result.ApplicationName} safely after confirmed adult content.",
+                    (string?)null),
+                CloseOutcome.ForceClosed => (
+                    CaptureHealthState.Inactive,
+                    $"Force closed {result.ApplicationName} safely after WM_CLOSE timeout.",
+                    (string?)null),
+                CloseOutcome.Failed => (
+                    CaptureHealthState.QualityWarning,
+                    $"Could not close {result.ApplicationName}.",
+                    result.Diagnostic),
+                _ => (
+                    CaptureHealthState.Inactive,
+                    $"Close action skipped for {result.ApplicationName} ({result.Outcome}).",
+                    (string?)null)
+            };
+
+            PublishCaptureStatus(
+                state,
+                summary,
+                executablePath: request.ExecutablePath,
+                lastError: error,
+                force: true);
+        });
+    }
+
+    private sealed record PendingCloseRequest(
+        IntPtr WindowHandle,
+        int ProcessId,
+        string ExecutablePath,
+        ProtectionIntensity Intensity,
+        int ConsecutiveAdultFrames,
+        double AverageAdultConfidence,
+        TimeSpan SustainedDuration,
+        string Reason,
+        int Generation);
 
     private static void TryEnablePerMonitorDpiAwareness()
     {
@@ -953,13 +1070,27 @@ internal static class Program
             }
             else if (decision.Action == ProtectionAction.CloseApplication)
             {
-                // Stage 5 will execute safe closing with identity re-validation and WM_CLOSE.
-                Trace.WriteLine(
-                    $"Aegis decision confirmed adult content for PID {frame.ProcessId}: " +
-                    $"{decision.ConsecutiveAdultFrames}/{decision.RequiredConsecutiveFrames} frames, " +
-                    $"avgConfidence={decision.AverageAdultConfidence:F2}, " +
-                    $"sustainedMs={(int)decision.SustainedDuration.TotalMilliseconds}. " +
-                    "Safe closing execution is pending Stage 5.");
+                var generation = _activeCaptureGeneration;
+                if (generation != 0)
+                {
+                    PendingCloseRequests.Enqueue(new PendingCloseRequest(
+                        frame.WindowHandle,
+                        frame.ProcessId,
+                        session.ExecutablePath,
+                        DecisionEngine.CurrentPolicy.Intensity,
+                        decision.ConsecutiveAdultFrames,
+                        decision.AverageAdultConfidence,
+                        decision.SustainedDuration,
+                        decision.Summary,
+                        generation));
+
+                    // Dispatch to the main thread so StopWindowCapture never runs inside _frameLock.
+                    PostThreadMessage(
+                        _mainThreadId,
+                        WmCloseTargetRequested,
+                        new UIntPtr(unchecked((uint)generation)),
+                        IntPtr.Zero);
+                }
             }
         }
 
