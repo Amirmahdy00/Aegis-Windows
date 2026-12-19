@@ -41,6 +41,7 @@ internal static class Program
     private static readonly IntPtr DpiAwarenessContextPerMonitorAwareV2 = new(-4);
     private static readonly DiagnosticsCaptureFrameConsumer FrameConsumer = new();
     private static readonly OnnxContentClassifier ContentClassifier = new();
+    private static readonly ProtectionDecisionEngine DecisionEngine = new();
     private static readonly List<CaptureBlock> PermanentlyBlockedCaptureTargets = new();
 
     private static WinEventDelegate? _eventCallback;
@@ -229,6 +230,7 @@ internal static class Program
         {
             SetApplicationActive(false, 0, null);
             StopWindowCapture();
+            DecisionEngine.ResetAll();
             ContentClassifier.Dispose();
             DisableTimer();
             UnhookWinEvent(_eventHook);
@@ -388,6 +390,7 @@ internal static class Program
 
             _systemSuspended = true;
             StopWindowCapture();
+            DecisionEngine.ResetTarget();
             ContentClassifier.UnloadModel("System entered sleep.");
             DisableTimer();
             PublishCaptureStatus(
@@ -422,9 +425,11 @@ internal static class Program
             var settings = AegisSettingsStore.Load();
             _ = AegisSettingsStore.Normalize(settings);
             var modelPath = AiModelLocations.ResolveModelPath();
+            var policy = ProtectionPolicy.ForIntensity(settings.Intensity);
             Trace.WriteLine(
                 $"Aegis Activity Agent self-test passed. Selected applications: {settings.ProtectedApplicationPaths.Length}. " +
-                $"Local model present: {modelPath is not null}.");
+                $"Local model present: {modelPath is not null}. " +
+                $"Decision policy: {policy.Intensity} ({policy.RequiredConsecutiveFrames} frames @ {policy.AdultConfidenceThreshold:F2}).");
             return 0;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
@@ -451,11 +456,13 @@ internal static class Program
                 ProtectionIntensity.Strict => 500,
                 _ => 1_000
             };
+            DecisionEngine.SetIntensity(settings.Intensity);
             PermanentlyBlockedCaptureTargets.Clear();
             ResetRecoveryState();
 
             if (!_protectionEnabled)
             {
+                DecisionEngine.ResetAll();
                 ContentClassifier.UnloadModel("Protection disabled in settings.");
                 PublishCaptureStatus(
                     CaptureHealthState.Inactive,
@@ -464,6 +471,7 @@ internal static class Program
             }
             else if (settings.ProtectedApplicationPaths.Length == 0)
             {
+                DecisionEngine.ResetAll();
                 ContentClassifier.UnloadModel("No protected applications selected.");
                 PublishCaptureStatus(
                     CaptureHealthState.Inactive,
@@ -479,7 +487,7 @@ internal static class Program
             }
 
             Trace.WriteLine(
-                $"Aegis Activity Agent loaded {Volatile.Read(ref _selectedApplications).Length} selected application(s).");
+                $"Aegis Activity Agent loaded {Volatile.Read(ref _selectedApplications).Length} selected application(s) (intensity={settings.Intensity}).");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
                                    JsonException or ArgumentException or SecurityException)
@@ -487,6 +495,7 @@ internal static class Program
             // Invalid or unreadable settings must never broaden protection to other apps.
             Volatile.Write(ref _selectedApplications, Array.Empty<string>());
             _protectionEnabled = false;
+            DecisionEngine.ResetAll();
             ContentClassifier.UnloadModel("Local settings could not be read.");
             PublishCaptureStatus(
                 CaptureHealthState.Unavailable,
@@ -632,6 +641,7 @@ internal static class Program
             }
             else
             {
+                DecisionEngine.ResetTarget();
                 ContentClassifier.UnloadModel("Selected application is no longer active or user is idle.");
 
                 if (!_systemSuspended)
@@ -901,6 +911,9 @@ internal static class Program
     {
         var capture = Interlocked.Exchange(ref _captureSession, null);
         _activeCaptureGeneration = 0;
+        // Reset frame-sequence cursor so the next capture session starts cleanly;
+        // active target cooldown is preserved by ResetTarget().
+        DecisionEngine.ResetTarget();
         FrameConsumer.ResetTarget();
 
         if (capture is null)
@@ -926,11 +939,30 @@ internal static class Program
                 $"Aegis local AI engine state changed: {engineState} ({ContentClassifier.LastDiagnostic ?? "ok"}).");
         }
 
-        // Stage 4 will evaluate classification sequences and thresholds before Stage 5 acts.
-        // No application is closed from a single frame classification result here.
-        _ = classification;
-
         var session = Volatile.Read(ref _captureSession);
+        if (session is not null)
+        {
+            var decision = DecisionEngine.Evaluate(
+                frame.WindowHandle.ToInt64(),
+                session.ExecutablePath,
+                classification);
+
+            if (decision.Action == ProtectionAction.Monitor)
+            {
+                Trace.WriteLine($"Aegis decision monitor (PID {frame.ProcessId}): {decision.Summary}");
+            }
+            else if (decision.Action == ProtectionAction.CloseApplication)
+            {
+                // Stage 5 will execute safe closing with identity re-validation and WM_CLOSE.
+                Trace.WriteLine(
+                    $"Aegis decision confirmed adult content for PID {frame.ProcessId}: " +
+                    $"{decision.ConsecutiveAdultFrames}/{decision.RequiredConsecutiveFrames} frames, " +
+                    $"avgConfidence={decision.AverageAdultConfidence:F2}, " +
+                    $"sustainedMs={(int)decision.SustainedDuration.TotalMilliseconds}. " +
+                    "Safe closing execution is pending Stage 5.");
+            }
+        }
+
         var invalidOrDropped = session is null
             ? 0
             : session.InvalidFramesDropped + session.OverlappingFramesDropped;
