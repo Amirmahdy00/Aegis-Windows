@@ -1608,7 +1608,3 @@ internal static class Program
     [DllImport("user32.dll")]
     private static extern IntPtr DispatchMessage(in NativeMessage message);
 }
-```[cite: 3]
-
----
-
