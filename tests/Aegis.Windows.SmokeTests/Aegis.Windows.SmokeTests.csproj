@@ -7,6 +7,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="..\..\src\Aegis.ActivityAgent\Aegis.ActivityAgent.csproj" />
+    <ProjectReference Include="..\..\src\Aegis.Core\Aegis.Core.csproj" />
+    <ProjectReference Include="..\..\src\Aegis.UI\Aegis.UI.csproj" />
   </ItemGroup>
 </Project>

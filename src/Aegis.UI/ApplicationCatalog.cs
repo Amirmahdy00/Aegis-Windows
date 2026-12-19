@@ -14,6 +14,7 @@ public static class ApplicationCatalog
         AddUninstallRegistryEntries(entries, RegistryHive.LocalMachine, RegistryView.Registry64);
         AddUninstallRegistryEntries(entries, RegistryHive.LocalMachine, RegistryView.Registry32);
 
+
         return entries.Values
             .OrderBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase)
             .ToArray();
@@ -141,7 +142,7 @@ public static class ApplicationCatalog
 
         try
         {
-            var fullPath = Path.GetFullPath(Environment.ExpandEnvironmentVariables(path.Trim()));
+            var fullPath = Path.GetFullPath(Environment.ExpandEnvironmentVariables(path.Trim().Trim('"')));
             if (!fullPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
                 !File.Exists(fullPath) ||
                 entries.ContainsKey(fullPath))

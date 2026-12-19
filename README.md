@@ -1,83 +1,80 @@
 # Aegis Windows
 
-A standalone Windows implementation of Aegis. This repository is independent from the Android application.
+A standalone Windows implementation of Aegis focused on **local, offline adult-content detection and safe closing for user-selected applications**.
 
-## Product decisions
+## Product goal
 
-- Protection scope: **Both** (selected Windows applications and system-level web/network protection)
-- Protection intensity: **Balanced**
-- Browser protection mode: **System-level**
-- Processing model: local-first; no cloud dependency for core protection
-- Build environment: GitHub Actions on Windows runners
+1. The user selects desktop applications from the installed-app catalog.
+2. Aegis monitors only the active foreground window of those selected applications.
+3. Frames are captured into transient RAM (never saved to disk) via Windows Graphics Capture.
+4. A lazy-loaded local ONNX model classifies visible content offline (`Adult` / `NonAdult` / `Uncertain`).
+5. A multi-frame consensus decision engine confirms sustained adult content with intensity-based thresholds and cooldown.
+6. Only the confirmed selected application is closed safely (`WM_CLOSE` first, identity-verified force-close fallback only if needed).
+
+The same protection path applies to browsers, chat apps, video players, image viewers, and games.
 
 ## Architecture
 
-- `Aegis.UI`: WPF desktop interface
-- `Aegis.Core`: shared domain models and protection policy
-- `Aegis.Service`: Windows background service and named-pipe endpoint
-- `Aegis.ActivityAgent`: per-user foreground-browser activity detection prototype
-- `ApplicationCatalog`: discovers installed applications
-- `ProcessMonitor`: event-driven monitoring for selected executable paths
-- `ServiceApplicationStore`: persists the service's selected executable paths under ProgramData
+- **Aegis.UI:** WPF dashboard for selecting applications, configuring intensity/startup, and viewing Agent health, AI Engine status, and privacy-safe action logs.
+- **Aegis.Core:** Shared settings, status store, action log store, AI contracts, and multi-frame decision engine.
+- **Aegis.ActivityAgent:** Unelevated per-user background process owning foreground tracking, DPI/multi-monitor capture, local ONNX inference, decision evaluation, and safe closing.
+- **Local data:** `%LOCALAPPDATA%\Aegis\` (no Windows Service required).
+
+Default profile: `Balanced` intensity • `Local` processing • `Selected Applications Only` • `Screenshot Storage: Disabled`.
 
 ## Development status
 
-- [x] Project skeleton and GitHub Actions build
-- [x] Windows Service host and IPC foundation
-- [x] WPF application shell
-- [x] Installed application catalog and selection
-- [x] UI-to-service selection synchronization
-- [x] Event-driven selected-process monitoring
-- [x] Detect selected applications already running when monitoring starts
-- [x] Persist selected applications in service storage and restore them at service startup
-- [x] Windows Service install, startup, recovery, control, and removal scripts
-- [x] Activity Agent reports foreground browser state to the service over named-pipe IPC
-- [x] Service verifies the installed agent path and browser process/session identity
-- [x] Service expires stale browser activity state when an agent stops heartbeating
-- [x] Browser catalog reads registered Windows StartMenuInternet entries (per-user and machine-wide, 32-bit and 64-bit views)
-- [x] Smoke tests cover quoted/unquoted registry commands, invalid commands, and browser executable metadata
-- [ ] Runtime verification of persistence across a service restart and Windows reboot
-- [ ] Runtime verification of browser activity IPC and multi-session behavior
-- [ ] Runtime verification of browser detection across installed browsers and interactive sessions
-- [x] Best-effort detection of unregistered portable browsers using executable metadata (not guaranteed when metadata is missing or generic)
-- [x] Exclude known WebView and remote-desktop helper binaries from metadata-based browser recognition
-- [x] Reduce idle browser activity checks to a 10-second interval after the user idle threshold
-- [ ] Browser/system protection engine
-- [ ] Local content blocking and exception handling
-- [ ] Performance and resource-use validation
-- [ ] Installer and release packaging
+All seven roadmap stages are implemented in code and verified by CI builds/packaging (`win-x64` self-contained). **Runtime testing on target Windows PCs, real-model accuracy calibration, and code signing have not yet been performed.**
 
-## Web protection architecture
+| Stage | Status |
+| :--- | :--- |
+| 1. Selected-app discovery & monitoring | Implemented (runtime validation pending) |
+| 2. Foreground window capture (WGC + D3D11) | Implemented / CI-green (runtime pending) |
+| 3. Local ONNX classifier (`Falconsai/nsfw_image_detection`, Apache-2.0) | Implemented / CI-green (runtime & model pending) |
+| 4. Multi-frame decision engine (`Light`/`Balanced`/`Strict` + cooldown) | Implemented / CI-green (runtime pending) |
+| 5. Safe identity-verified window closer & action log | Implemented / CI-green (runtime pending) |
+| 6. Resource optimization (buffer reuse, battery awareness, idle unload) | Implemented / CI-green (runtime pending) |
+| 7. Dashboard UI, per-user installer/uninstaller & docs | Implemented / CI-green (signing & E2E testing pending) |
 
-The active-browser and domain-protection design is documented in [docs/WEB_PROTECTION_ARCHITECTURE.md](docs/WEB_PROTECTION_ARCHITECTURE.md). The foreground-browser activity prototype, service IPC, sender/process validation, stale-state expiry, and discovery of Windows-registered browsers and best-effort executable-metadata recognition for unregistered browsers are implemented. Runtime verification remains open. Network/domain enforcement is not implemented yet.
+See [docs/PRODUCT_ROADMAP.md](docs/PRODUCT_ROADMAP.md) and [docs/PRIVACY.md](docs/PRIVACY.md) for details.
 
-## Windows Service lifecycle
+## Local AI model setup (offline)
 
-Download and extract the `Aegis-Windows-publish` artifact from GitHub Actions. Its `artifacts/publish` directory contains the separate `Aegis.Service`, `Aegis.UI`, and `Aegis.ActivityAgent` publish folders.
+Aegis does not bundle or download model weights automatically. Download the Apache-2.0 ONNX export of `Falconsai/nsfw_image_detection` (recommended: `model_int8.onnx` / `model_quantized.onnx`, ~83 MB) and place it at:
 
-Run PowerShell as Administrator from the extracted artifact directory:
-
-```powershell
-.\scripts\Install-AegisService.ps1 -PublishRoot ".\artifacts\publish"
+```text
+%LOCALAPPDATA%\Aegis\models\nsfw_image_detection.onnx
 ```
 
-The installer copies all three components under `%ProgramFiles%\Aegis`, creates or updates the `AegisProtection` service, configures delayed automatic startup and recovery restarts, and registers the unelevated Activity Agent to start at each user's next Windows sign-in. The Agent communicates browser activity state only; it does not yet enforce domain blocking.
+Or pass `-ModelPath` to `scripts/Install-Aegis.ps1`. While no model file is present, Aegis reports `NO MODEL`, returns `Uncertain` for every frame, and never closes any application.
 
-Control and inspect the service:
+## Requirements
 
-```powershell
-.\scripts\Manage-AegisService.ps1 -Action Status
-.\scripts\Manage-AegisService.ps1 -Action Start
-.\scripts\Manage-AegisService.ps1 -Action Stop
-.\scripts\Manage-AegisService.ps1 -Action Restart
-```
+- Windows 10 version 2004 (build 19041) or later (required to guarantee cursor exclusion via `IsCursorCaptureEnabled = false`).
+- 64-bit Windows (`win-x64`).
 
-Remove the installed service, Activity Agent startup entry, and application binaries (saved settings under ProgramData are preserved):
+## Per-user install & uninstall
+
+From an extracted CI publish artifact folder containing `publish\`:
 
 ```powershell
-.\scripts\Uninstall-AegisService.ps1
+# Install (optionally copying an offline ONNX model file)
+.\scripts\Install-Aegis.ps1 -PublishRoot .\publish -ModelPath C:\path\to\model_int8.onnx
+
+# Uninstall binaries and startup entry (preserves settings, logs, and model)
+.\scripts\Uninstall-Aegis.ps1
+
+# Uninstall and also remove the local model file
+.\scripts\Uninstall-Aegis.ps1 -RemoveModel
+
+# Uninstall and remove all local data under %LOCALAPPDATA%\Aegis
+.\scripts\Uninstall-Aegis.ps1 -RemoveUserData
 ```
 
-## Build
+## Legacy installation cleanup
 
-GitHub Actions builds and publishes the Windows service, WPF UI, and Activity Agent on Windows runners, verifies their executable outputs, and uploads the deployable artifact. Local compilation is optional.
+If an older elevated `AegisProtection` Windows Service build is still installed:
+
+```powershell
+.\scripts\Remove-LegacyAegisService.ps1
+```

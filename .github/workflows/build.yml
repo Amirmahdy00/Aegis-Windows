@@ -45,45 +45,108 @@ jobs:
             Write-Host "Validated $($script.Name)"
           }
 
-      - name: Display .NET information
-        run: dotnet --info
+      - name: Build shared core
+        run: dotnet build src/Aegis.Core/Aegis.Core.csproj --configuration Release
 
-      - name: Build Windows service
-        run: dotnet build src/Aegis.Service/Aegis.Service.csproj --configuration Release
-
-      - name: Build WPF application
+      - name: Build WPF settings application
         run: dotnet build src/Aegis.UI/Aegis.UI.csproj --configuration Release
 
-      - name: Build browser activity agent
+      - name: Build user-session Activity Agent
         run: dotnet build src/Aegis.ActivityAgent/Aegis.ActivityAgent.csproj --configuration Release
 
-      - name: Run browser catalog smoke tests
-        run: dotnet run --project tests/Aegis.ActivityAgent.SmokeTests/Aegis.ActivityAgent.SmokeTests.csproj --configuration Release
-
-      - name: Publish Windows service
-        run: dotnet publish src/Aegis.Service/Aegis.Service.csproj --configuration Release --self-contained false --output artifacts/publish/Aegis.Service
+      - name: Run selected-application smoke tests
+        run: dotnet run --project tests/Aegis.Windows.SmokeTests/Aegis.Windows.SmokeTests.csproj --configuration Release
 
       - name: Publish WPF application
-        run: dotnet publish src/Aegis.UI/Aegis.UI.csproj --configuration Release --self-contained false --output artifacts/publish/Aegis.UI
+        run: dotnet publish src/Aegis.UI/Aegis.UI.csproj --configuration Release --runtime win-x64 --self-contained true --output artifacts/publish/Aegis.UI
 
-      - name: Publish browser activity agent
-        run: dotnet publish src/Aegis.ActivityAgent/Aegis.ActivityAgent.csproj --configuration Release --self-contained false --output artifacts/publish/Aegis.ActivityAgent
+      - name: Publish Activity Agent
+        run: dotnet publish src/Aegis.ActivityAgent/Aegis.ActivityAgent.csproj --configuration Release --runtime win-x64 --self-contained true --output artifacts/publish/Aegis.ActivityAgent
+
+      - name: Download and bundle local ONNX model
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $modelDir = "artifacts/publish/Aegis.ActivityAgent/models"
+          $modelPath = Join-Path $modelDir "nsfw_image_detection.onnx"
+          $modelUrl = "https://huggingface.co/onnx-community/nsfw_image_detection-ONNX/resolve/main/onnx/model_int8.onnx"
+          New-Item -ItemType Directory -Path $modelDir -Force | Out-Null
+          curl.exe -fL --retry 3 --retry-delay 3 -sS -o $modelPath $modelUrl
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to download the local ONNX model (curl exit code $LASTEXITCODE)."
+          }
+          $fileInfo = Get-Item -LiteralPath $modelPath
+          $sizeMb = [Math]::Round($fileInfo.Length / 1MB, 1)
+          if ($fileInfo.Length -lt 50MB) {
+            throw "Downloaded ONNX model is unexpectedly small ($sizeMb MB)."
+          }
+          $hash = (Get-FileHash -LiteralPath $modelPath -Algorithm SHA256).Hash
+          Write-Host "Bundled ONNX model verified: $sizeMb MB, SHA256=$hash"
 
       - name: Verify published executables
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $requiredFiles = @(
-            "artifacts/publish/Aegis.Service/Aegis.Service.exe",
             "artifacts/publish/Aegis.UI/Aegis.UI.exe",
-            "artifacts/publish/Aegis.ActivityAgent/Aegis.ActivityAgent.exe"
+            "artifacts/publish/Aegis.ActivityAgent/Aegis.ActivityAgent.exe",
+            "artifacts/publish/Aegis.ActivityAgent/models/nsfw_image_detection.onnx"
           )
           foreach ($file in $requiredFiles) {
             if (-not (Test-Path $file -PathType Leaf)) {
-              throw "Expected published executable was not found: $file"
+              throw "Expected published file was not found: $file"
             }
             Write-Host "Verified $file"
           }
+
+      - name: Verify Activity Agent settings startup
+        shell: pwsh
+        run: |
+          $agent = Join-Path (Get-Location) "artifacts/publish/Aegis.ActivityAgent/Aegis.ActivityAgent.exe"
+          $testProcess = Start-Process -FilePath $agent -ArgumentList "--self-test" -Wait -PassThru
+          if ($testProcess.ExitCode -ne 0) {
+            throw "Activity Agent settings self-test failed with exit code $($testProcess.ExitCode)."
+          }
+          Write-Host "PASS: Activity Agent loaded local settings and exited cleanly."
+
+      - name: Build single-file Windows installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $isccCandidates = @(
+            (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"),
+            (Join-Path $env:ProgramFiles "Inno Setup 6\ISCC.exe")
+          )
+          $iscc = $isccCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          if (-not $iscc) {
+            $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y
+            $iscc = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) {
+            throw "Inno Setup compiler (ISCC.exe) was not found."
+          }
+          & $iscc "/DAppVersion=0.1.0-dev" "installer\Aegis.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup build failed with exit code $LASTEXITCODE."
+          }
+          $setupExe = "artifacts/installer/Aegis-Windows-Setup.exe"
+          if (-not (Test-Path -LiteralPath $setupExe -PathType Leaf)) {
+            throw "Expected installer was not produced: $setupExe"
+          }
+          $sizeMb = [Math]::Round((Get-Item -LiteralPath $setupExe).Length / 1MB, 1)
+          Write-Host "Built single-file installer: $setupExe ($sizeMb MB)"
+
+      - name: Upload single-file Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aegis-Windows-Setup
+          path: artifacts/installer/Aegis-Windows-Setup.exe
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Upload deployable publish output
         uses: actions/upload-artifact@v4
@@ -93,5 +156,6 @@ jobs:
             artifacts/publish/
             scripts/
             README.md
+            docs/
           if-no-files-found: error
           retention-days: 14

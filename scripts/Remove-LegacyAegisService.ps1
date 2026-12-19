@@ -7,11 +7,11 @@ $serviceName = "AegisProtection"
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    throw "Run this script from an elevated PowerShell session (Run as administrator)."
+    throw "Run this one-time legacy cleanup from an elevated PowerShell session."
 }
 
-$runKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
-Remove-ItemProperty -Path $runKey -Name "AegisActivityAgent" -ErrorAction SilentlyContinue
+$oldRunKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+Remove-ItemProperty -Path $oldRunKey -Name "AegisActivityAgent" -ErrorAction SilentlyContinue
 
 Get-Process -Name "Aegis.ActivityAgent" -ErrorAction SilentlyContinue |
     Stop-Process -Force -ErrorAction SilentlyContinue
@@ -24,12 +24,15 @@ if ($null -ne $service) {
     }
 
     & sc.exe delete $serviceName
-    if ($LASTEXITCODE -ne 0) { throw "sc.exe delete failed with exit code $LASTEXITCODE." }
+    if ($LASTEXITCODE -ne 0) {
+        throw "Could not remove the legacy Aegis Windows service (exit code $LASTEXITCODE)."
+    }
 }
 
-$installRoot = Join-Path $env:ProgramFiles "Aegis"
-if (Test-Path -LiteralPath $installRoot) {
-    Remove-Item -LiteralPath $installRoot -Recurse -Force
+$legacyInstallRoot = Join-Path $env:ProgramFiles "Aegis"
+if (Test-Path -LiteralPath $legacyInstallRoot) {
+    Remove-Item -LiteralPath $legacyInstallRoot -Recurse -Force
 }
 
-Write-Host "Aegis Windows components removed. Application settings under ProgramData are preserved." -ForegroundColor Yellow
+Write-Host "Legacy Aegis Windows service and Program Files installation removed." -ForegroundColor Green
+Write-Host "User settings under %LOCALAPPDATA%\Aegis were preserved."
