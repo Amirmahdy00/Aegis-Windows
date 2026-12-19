@@ -36,6 +36,8 @@ internal static class Program
     private const int CaptureRecoveryMaximumBackoffSteps = 5;
     private const string NotificationWindowClassName = "AegisActivityAgentNotificationWindow";
 
+    private static readonly TimeSpan StatusUpdateThrottleInterval = TimeSpan.FromSeconds(5);
+    private static readonly object StatusWriteLock = new();
     private static readonly IntPtr DpiAwarenessContextPerMonitorAwareV2 = new(-4);
     private static readonly DiagnosticsCaptureFrameConsumer FrameConsumer = new();
     private static readonly List<CaptureBlock> PermanentlyBlockedCaptureTargets = new();
@@ -69,6 +71,8 @@ internal static class Program
     private static bool _preferWarpOnNextCapture;
     private static int _captureGenerationCounter;
     private static int _activeCaptureGeneration;
+    private static string _lastStatusSignature = string.Empty;
+    private static DateTimeOffset _lastStatusWriteUtc = DateTimeOffset.MinValue;
 
     [STAThread]
     private static int Main(string[] args)
@@ -114,6 +118,11 @@ internal static class Program
         if (_eventHook == IntPtr.Zero)
         {
             Trace.WriteLine("Aegis Activity Agent could not register the foreground-window event hook.");
+            PublishCaptureStatus(
+                CaptureHealthState.Unavailable,
+                "Could not register foreground-window monitoring.",
+                lastError: "SetWinEventHook failed",
+                force: true);
             UnregisterSystemNotifications();
             _settingsWatcher.Dispose();
             return 2;
@@ -167,10 +176,11 @@ internal static class Program
                         continue;
 
                     var stopDisposition = (CaptureStopDisposition)message.LParam.ToInt32();
-                    var stoppedWindow = _captureSession?.WindowHandle ?? _activeWindowHandle;
-                    var stoppedProcessId = _captureSession?.ProcessId ?? _activeProcessId;
-                    var stoppedExecutablePath = _captureSession?.ExecutablePath ?? _activeExecutablePath;
-                    var stoppedInterval = _captureSession?.MinimumFrameIntervalMilliseconds ?? _captureIntervalMilliseconds;
+                    var activeSession = Volatile.Read(ref _captureSession);
+                    var stoppedWindow = activeSession?.WindowHandle ?? _activeWindowHandle;
+                    var stoppedProcessId = activeSession?.ProcessId ?? _activeProcessId;
+                    var stoppedExecutablePath = activeSession?.ExecutablePath ?? _activeExecutablePath;
+                    var stoppedInterval = activeSession?.MinimumFrameIntervalMilliseconds ?? _captureIntervalMilliseconds;
 
                     StopWindowCapture();
 
@@ -180,6 +190,7 @@ internal static class Program
                             HandleDeviceLostFailure(
                                 stoppedWindow,
                                 stoppedProcessId,
+                                stoppedExecutablePath,
                                 "runtime D3D11 device loss");
                             break;
                         case CaptureStopDisposition.MonitorChanged:
@@ -190,6 +201,7 @@ internal static class Program
                             ScheduleCaptureRecovery(
                                 stoppedWindow,
                                 stoppedProcessId,
+                                stoppedExecutablePath,
                                 "runtime capture failure");
                             break;
                         case CaptureStopDisposition.PermanentFailure:
@@ -219,6 +231,10 @@ internal static class Program
             UnhookWinEvent(_eventHook);
             UnregisterSystemNotifications();
             _settingsWatcher.Dispose();
+            PublishCaptureStatus(
+                CaptureHealthState.Inactive,
+                "Activity Agent stopped.",
+                force: true);
         }
 
         return 0;
@@ -370,6 +386,10 @@ internal static class Program
             _systemSuspended = true;
             StopWindowCapture();
             DisableTimer();
+            PublishCaptureStatus(
+                CaptureHealthState.Suspended,
+                "Capture paused while Windows is sleeping.",
+                force: true);
             Trace.WriteLine("Aegis suspended window capture for system sleep.");
             return;
         }
@@ -377,10 +397,16 @@ internal static class Program
         var wasSuspended = _systemSuspended;
         _systemSuspended = false;
         ResetRecoveryState();
-        _captureSession?.ResetStallTimer();
+        Volatile.Read(ref _captureSession)?.ResetStallTimer();
 
         if (wasSuspended)
+        {
             Trace.WriteLine("Aegis resumed after system wake; re-evaluating foreground application.");
+            PublishCaptureStatus(
+                CaptureHealthState.Inactive,
+                "Resumed from sleep; waiting for a selected application.",
+                force: true);
+        }
 
         EvaluateForegroundApplication();
     }
@@ -422,6 +448,28 @@ internal static class Program
             PermanentlyBlockedCaptureTargets.Clear();
             ResetRecoveryState();
 
+            if (!_protectionEnabled)
+            {
+                PublishCaptureStatus(
+                    CaptureHealthState.Inactive,
+                    "Protection is disabled in local settings.",
+                    force: true);
+            }
+            else if (settings.ProtectedApplicationPaths.Length == 0)
+            {
+                PublishCaptureStatus(
+                    CaptureHealthState.Inactive,
+                    "No applications selected for protection.",
+                    force: true);
+            }
+            else
+            {
+                PublishCaptureStatus(
+                    CaptureHealthState.Inactive,
+                    "Monitoring ready; waiting for a selected application.",
+                    force: true);
+            }
+
             Trace.WriteLine(
                 $"Aegis Activity Agent loaded {Volatile.Read(ref _selectedApplications).Length} selected application(s).");
         }
@@ -431,6 +479,11 @@ internal static class Program
             // Invalid or unreadable settings must never broaden protection to other apps.
             Volatile.Write(ref _selectedApplications, Array.Empty<string>());
             _protectionEnabled = false;
+            PublishCaptureStatus(
+                CaptureHealthState.Unavailable,
+                "Could not read local settings; protection is inactive.",
+                lastError: ex.Message,
+                force: true);
             Trace.WriteLine($"Aegis could not read local settings; protection is inactive: {ex.Message}");
         }
     }
@@ -570,6 +623,16 @@ internal static class Program
             }
             else
             {
+                if (!_systemSuspended)
+                {
+                    var inactiveSummary = !_protectionEnabled
+                        ? "Protection is disabled in local settings."
+                        : Volatile.Read(ref _selectedApplications).Length == 0
+                            ? "No applications selected for protection."
+                            : "No selected application is active; capture is paused.";
+                    PublishCaptureStatus(CaptureHealthState.Inactive, inactiveSummary);
+                }
+
                 Trace.WriteLine("Aegis selected application is no longer active; window capture is suspended.");
             }
         }
@@ -588,23 +651,28 @@ internal static class Program
         if (_systemSuspended)
             return;
 
-        if (_captureSession is not null &&
-            _captureSession.IsFor(
+        var currentSession = Volatile.Read(ref _captureSession);
+        if (currentSession is not null &&
+            currentSession.IsFor(
                 windowHandle,
                 processId,
                 executablePath,
                 _captureIntervalMilliseconds))
         {
-            if (_captureSession.HasDeviceBeenLost())
+            if (currentSession.HasDeviceBeenLost())
             {
                 Trace.WriteLine(
                     $"Aegis detected a lost D3D11 device for PID {processId}; scheduling recovery.");
                 StopWindowCapture();
-                HandleDeviceLostFailure(windowHandle, processId, "proactive D3D11 device removal check");
+                HandleDeviceLostFailure(
+                    windowHandle,
+                    processId,
+                    executablePath,
+                    "proactive D3D11 device removal check");
                 return;
             }
 
-            if (!_captureSession.IsFrameStreamStalled(
+            if (!currentSession.IsFrameStreamStalled(
                     TimeSpan.FromSeconds(CaptureFrameStallTimeoutSeconds)))
             {
                 return;
@@ -613,7 +681,11 @@ internal static class Program
             Trace.WriteLine(
                 $"Aegis detected a stalled capture frame stream for PID {processId}; the capture session will be recreated after a cooldown.");
             StopWindowCapture();
-            ScheduleCaptureRecovery(windowHandle, processId, "capture frame stream stalled");
+            ScheduleCaptureRecovery(
+                windowHandle,
+                processId,
+                executablePath,
+                "capture frame stream stalled");
             return;
         }
 
@@ -622,6 +694,11 @@ internal static class Program
         if (IsCaptureTargetPermanentlyBlocked(
                 windowHandle, processId, executablePath, _captureIntervalMilliseconds))
         {
+            PublishCaptureStatus(
+                CaptureHealthState.Unavailable,
+                "Capture is unavailable for this window until it or settings change.",
+                executablePath: executablePath,
+                lastError: "non-retryable capture failure");
             return;
         }
 
@@ -648,7 +725,7 @@ internal static class Program
 
             capture.FrameCaptured += OnCapturedWindowFrame;
             capture.Start();
-            _captureSession = capture;
+            Volatile.Write(ref _captureSession, capture);
             capture = null;
             _captureRetryAfterUtc = DateTimeOffset.MinValue;
         }
@@ -666,11 +743,19 @@ internal static class Program
 
             if (WindowCaptureSession.IsDeviceLostException(ex))
             {
-                HandleDeviceLostFailure(windowHandle, processId, $"capture session start device loss: {ex.Message}");
+                HandleDeviceLostFailure(
+                    windowHandle,
+                    processId,
+                    executablePath,
+                    $"capture session start device loss: {ex.Message}");
             }
             else if (WindowCaptureSession.IsRetryableFailure(ex))
             {
-                ScheduleCaptureRecovery(windowHandle, processId, $"capture session start failed: {ex.Message}");
+                ScheduleCaptureRecovery(
+                    windowHandle,
+                    processId,
+                    executablePath,
+                    $"capture session start failed: {ex.Message}");
             }
             else
             {
@@ -724,6 +809,12 @@ internal static class Program
             intervalMilliseconds));
 
         _captureRetryAfterUtc = DateTimeOffset.MinValue;
+        PublishCaptureStatus(
+            CaptureHealthState.Unavailable,
+            "Capture disabled for the current window until it or settings change.",
+            executablePath: executablePath,
+            lastError: reason,
+            force: true);
         Trace.WriteLine(
             $"Aegis disabled capture retries for HWND {windowHandle}, PID {processId}, until the target or settings change ({reason}).");
     }
@@ -734,7 +825,11 @@ internal static class Program
         string ExecutablePath,
         int IntervalMilliseconds);
 
-    private static void HandleDeviceLostFailure(IntPtr windowHandle, int processId, string reason)
+    private static void HandleDeviceLostFailure(
+        IntPtr windowHandle,
+        int processId,
+        string? executablePath,
+        string reason)
     {
         _lastRecoveryTargetWindow = windowHandle;
         _lastRecoveryTargetProcessId = processId;
@@ -743,6 +838,12 @@ internal static class Program
         if (deviceLostCount == 1)
         {
             _captureRetryAfterUtc = DateTimeOffset.UtcNow.AddSeconds(DeviceLostInitialDelaySeconds);
+            PublishCaptureStatus(
+                CaptureHealthState.Recovering,
+                $"Graphics device reset; retrying capture in {DeviceLostInitialDelaySeconds}s.",
+                executablePath: executablePath,
+                lastError: reason,
+                force: true);
             Trace.WriteLine(
                 $"Aegis scheduled fast capture recovery in {DeviceLostInitialDelaySeconds} seconds after {reason}.");
             return;
@@ -755,10 +856,14 @@ internal static class Program
                 $"Aegis escalated capture recovery to the software WARP D3D11 adapter after {deviceLostCount} consecutive device-lost events.");
         }
 
-        ScheduleCaptureRecovery(windowHandle, processId, reason);
+        ScheduleCaptureRecovery(windowHandle, processId, executablePath, reason);
     }
 
-    private static void ScheduleCaptureRecovery(IntPtr windowHandle, int processId, string reason)
+    private static void ScheduleCaptureRecovery(
+        IntPtr windowHandle,
+        int processId,
+        string? executablePath,
+        string reason)
     {
         _lastRecoveryTargetWindow = windowHandle;
         _lastRecoveryTargetProcessId = processId;
@@ -770,14 +875,20 @@ internal static class Program
             CaptureRecoveryMaximumDelaySeconds);
 
         _captureRetryAfterUtc = DateTimeOffset.UtcNow.AddSeconds(delaySeconds);
+        PublishCaptureStatus(
+            CaptureHealthState.Recovering,
+            $"Capture interrupted; retrying in {delaySeconds}s (attempt {failureCount}).",
+            executablePath: executablePath,
+            usingWarpFallback: _preferWarpOnNextCapture,
+            lastError: reason,
+            force: true);
         Trace.WriteLine(
             $"Aegis scheduled capture recovery in {delaySeconds} seconds after {reason} (consecutive recovery failure {failureCount}).");
     }
 
     private static void StopWindowCapture()
     {
-        var capture = _captureSession;
-        _captureSession = null;
+        var capture = Interlocked.Exchange(ref _captureSession, null);
         _activeCaptureGeneration = 0;
         FrameConsumer.ResetTarget();
 
@@ -797,6 +908,96 @@ internal static class Program
         // Stage 3 will pass this transient frame directly to the local image classifier.
         // The frame buffer is cleared and returned to the pool immediately after this callback.
         FrameConsumer.Consume(frame);
+
+        var session = Volatile.Read(ref _captureSession);
+        var invalidOrDropped = session is null
+            ? 0
+            : session.InvalidFramesDropped + session.OverlappingFramesDropped;
+
+        var (state, summary) = frame.Quality switch
+        {
+            CaptureFrameQuality.ProtectedByDisplayAffinity => (
+                CaptureHealthState.ProtectedWindow,
+                "Window restricts capture (display affinity); treated as Uncertain."),
+            CaptureFrameQuality.LikelyTransparentOrEmpty => (
+                CaptureHealthState.QualityWarning,
+                "Captured frame appears empty or transparent; treated as Uncertain."),
+            CaptureFrameQuality.LikelyDarkOrBlank => (
+                CaptureHealthState.QualityWarning,
+                "Captured frame appears near-black or blank; treated as Uncertain."),
+            _ => (
+                CaptureHealthState.Active,
+                "Capturing active selected window into temporary memory.")
+        };
+
+        PublishCaptureStatus(
+            state,
+            summary,
+            executablePath: session?.ExecutablePath,
+            captureWidth: frame.Width,
+            captureHeight: frame.Height,
+            dpi: frame.Dpi,
+            usingWarpFallback: session?.IsUsingWarpAdapter ?? false,
+            invalidFrames: invalidOrDropped);
+    }
+
+    private static void PublishCaptureStatus(
+        CaptureHealthState state,
+        string summary,
+        string? executablePath = null,
+        int? captureWidth = null,
+        int? captureHeight = null,
+        uint? dpi = null,
+        bool usingWarpFallback = false,
+        long invalidFrames = 0,
+        string? lastError = null,
+        bool force = false)
+    {
+        var appName = string.IsNullOrWhiteSpace(executablePath)
+            ? null
+            : Path.GetFileName(executablePath);
+        var signature =
+            $"{state}|{appName}|{captureWidth}|{captureHeight}|{dpi}|{usingWarpFallback}|{lastError}";
+        var now = DateTimeOffset.UtcNow;
+
+        lock (StatusWriteLock)
+        {
+            if (!force &&
+                signature == _lastStatusSignature &&
+                _lastStatusWriteUtc != DateTimeOffset.MinValue &&
+                now - _lastStatusWriteUtc < StatusUpdateThrottleInterval)
+            {
+                return;
+            }
+
+            try
+            {
+                var snapshot = FrameConsumer.GetSnapshot(invalidFrames);
+                AgentStatusStore.Save(new AgentCaptureStatus(
+                    state,
+                    summary,
+                    now,
+                    appName,
+                    captureWidth,
+                    captureHeight,
+                    dpi,
+                    usingWarpFallback,
+                    snapshot.DeliveredFrames,
+                    snapshot.ProtectedFrames,
+                    snapshot.DarkOrBlankFrames,
+                    snapshot.TransparentFrames,
+                    snapshot.InvalidFrames,
+                    lastError));
+
+                _lastStatusSignature = signature;
+                _lastStatusWriteUtc = now;
+            }
+            catch (Exception ex) when (
+                ex is IOException or UnauthorizedAccessException or SecurityException or ArgumentException)
+            {
+                Trace.WriteLine($"Aegis could not publish local capture status: {ex.Message}");
+            }
+        }
     }
 
     private sealed class DiagnosticsCaptureFrameConsumer : ICaptureFrameConsumer

@@ -1,8 +1,8 @@
 <Window x:Class="Aegis.UI.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Aegis" Height="760" Width="1080"
-        MinHeight="620" MinWidth="820"
+        Title="Aegis" Height="780" Width="1080"
+        MinHeight="640" MinWidth="820"
         WindowStartupLocation="CenterScreen"
         Background="#11111B"
         Foreground="#F4F1FF">
@@ -140,10 +140,44 @@
                     <TextBlock Text="Settings are stored locally for this Windows user. The background Activity Agent refreshes the selected-app list automatically. Captured frames remain in temporary memory and are not saved to disk. Adult-content classification is not implemented yet."
                                TextWrapping="Wrap" FontSize="12"
                                Foreground="#8F8BA3" Margin="0,8,0,0"/>
+
+                    <Border Margin="0,12,0,0" Padding="12,9"
+                            Background="#171725" CornerRadius="10"
+                            BorderBrush="#2E2D45" BorderThickness="1">
+                        <StackPanel>
+                            <DockPanel LastChildFill="True">
+                                <Border x:Name="CaptureStatusBadge"
+                                        Background="#2A2940"
+                                        CornerRadius="6"
+                                        Padding="8,2"
+                                        Margin="0,0,10,0"
+                                        VerticalAlignment="Center">
+                                    <TextBlock x:Name="CaptureStatusBadgeText"
+                                               Text="INACTIVE"
+                                               FontSize="10"
+                                               FontWeight="Bold"
+                                               Foreground="#8F8BA3"/>
+                                </Border>
+                                <TextBlock x:Name="CaptureStatusText"
+                                           Text="Capture status: waiting for Activity Agent."
+                                           Foreground="#D8D2EA"
+                                           FontSize="12"
+                                           TextWrapping="Wrap"
+                                           VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <TextBlock x:Name="CaptureMetricsText"
+                                       Text="No capture metrics recorded yet."
+                                       Foreground="#8F8BA3"
+                                       FontSize="11"
+                                       TextWrapping="Wrap"
+                                       Margin="0,5,0,0"/>
+                        </StackPanel>
+                    </Border>
+
                     <TextBlock x:Name="AgentStatusText"
                                Text="Background monitor status: waiting for first sign-in"
                                Foreground="#AAA6BC"
-                               Margin="0,12,0,0"/>
+                               Margin="0,10,0,0"/>
                 </StackPanel>
             </Grid>
         </Border>
