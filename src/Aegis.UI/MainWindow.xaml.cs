@@ -145,6 +145,18 @@ public partial class MainWindow : Window
         }
     }
 
+    private static string? ResolveActivityAgentPath()
+    {
+        var sideBySide = Path.Combine(AppContext.BaseDirectory, "Aegis.ActivityAgent.exe");
+        if (File.Exists(sideBySide))
+            return Path.GetFullPath(sideBySide);
+
+        // Matches Install-Aegis.ps1 layout: Programs\Aegis\UI and Programs\Aegis\ActivityAgent.
+        var installedSibling = Path.GetFullPath(
+            Path.Combine(AppContext.BaseDirectory, "..", "ActivityAgent", "Aegis.ActivityAgent.exe"));
+        return File.Exists(installedSibling) ? installedSibling : null;
+    }
+
     private void RefreshCaptureStatus()
     {
         try
@@ -185,7 +197,6 @@ public partial class MainWindow : Window
 
             AgentSummaryText.Text = string.Join(" • ", summaryParts);
 
-            // AI Engine card
             var localModelExists = status.IsModelPresent || AiModelLocations.ResolveModelPath() is not null;
             var (aiLabel, aiBg, aiFg, aiSummary) = status.AiEngineState switch
             {
@@ -454,12 +465,12 @@ public partial class MainWindow : Window
 
             if (enable)
             {
-                var agentPath = Path.Combine(AppContext.BaseDirectory, "Aegis.ActivityAgent.exe");
-                if (!File.Exists(agentPath))
+                var agentPath = ResolveActivityAgentPath();
+                if (agentPath is null)
                 {
                     AutoStartCheckBox.IsChecked = false;
                     AutoStartStatusText.Text =
-                        "Aegis.ActivityAgent.exe was not found next to Aegis.UI.exe; auto-start was not enabled.";
+                        "Aegis.ActivityAgent.exe was not found in this installation; auto-start was not enabled.";
                     return;
                 }
 

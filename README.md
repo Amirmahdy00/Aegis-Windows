@@ -1,53 +1,80 @@
 # Aegis Windows
 
-A standalone Windows implementation of Aegis, focused on local adult-content image detection in user-selected applications.
+A standalone Windows implementation of Aegis focused on **local, offline adult-content detection and safe closing for user-selected applications**.
 
 ## Product goal
 
-The user selects desktop applications. While one of those apps is the active foreground window, Aegis will capture that window, classify visible images locally, and close the selected application when adult content is confirmed with sufficient confidence.
+1. The user selects desktop applications from the installed-app catalog.
+2. Aegis monitors only the active foreground window of those selected applications.
+3. Frames are captured into transient RAM (never saved to disk) via Windows Graphics Capture.
+4. A lazy-loaded local ONNX model classifies visible content offline (`Adult` / `NonAdult` / `Uncertain`).
+5. A multi-frame consensus decision engine confirms sustained adult content with intensity-based thresholds and cooldown.
+6. Only the confirmed selected application is closed safely (`WM_CLOSE` first, identity-verified force-close fallback only if needed).
 
-The same protection path is intended for browsers and ordinary desktop applications. Aegis is not a domain blocker or a browser-only extension.
+The same protection path applies to browsers, chat apps, video players, image viewers, and games.
 
-## Minimal architecture
+## Architecture
 
-- Aegis.UI: WPF application catalog, search, and protection settings.
-- Aegis.Core: local settings model, validation, and selected-application matching.
-- Aegis.ActivityAgent: lightweight per-user foreground-window monitor and selected-window capture owner. It captures only the authorized foreground HWND into transient memory; local classification, decisions, and application closure are still to come.
-- Settings: %LOCALAPPDATA%\Aegis\settings.json.
+- **Aegis.UI:** WPF dashboard for selecting applications, configuring intensity/startup, and viewing Agent health, AI Engine status, and privacy-safe action logs.
+- **Aegis.Core:** Shared settings, status store, action log store, AI contracts, and multi-frame decision engine.
+- **Aegis.ActivityAgent:** Unelevated per-user background process owning foreground tracking, DPI/multi-monitor capture, local ONNX inference, decision evaluation, and safe closing.
+- **Local data:** `%LOCALAPPDATA%\Aegis\` (no Windows Service required).
 
-There is no Windows Service in the core design. The Activity Agent runs unelevated in the same Windows session as the selected applications.
+Default profile: `Balanced` intensity • `Local` processing • `Selected Applications Only` • `Screenshot Storage: Disabled`.
 
-## Current development status
+## Development status
 
-- [x] WPF application catalog, search, and selected-app selection.
-- [x] Local settings storage shared by the UI and Activity Agent.
-- [x] Generic foreground selected-application detection (not browser-specific).
-- [x] Pause active checks when another app is foreground or the user is idle.
-- [x] Capture the selected foreground window through Windows Graphics Capture (HWND-targeted, transient in-memory frames only).
-- [ ] Local adult-content image classifier.
-- [ ] Confidence/temporal confirmation and decision engine.
-- [ ] Graceful close and narrowly scoped force-close fallback.
-- [ ] Resource optimization, resilience, and end-to-end target-PC tests.
-- [ ] Final per-user installer and release packaging.
+All seven roadmap stages are implemented in code and verified by CI builds/packaging (`win-x64` self-contained). **Runtime testing on target Windows PCs, real-model accuracy calibration, and code signing have not yet been performed.**
 
-The current build can capture the selected foreground window into transient memory, but it does not yet classify adult content or close applications. It is an intermediate development build and is not ready for user testing.
+| Stage | Status |
+| :--- | :--- |
+| 1. Selected-app discovery & monitoring | Implemented (runtime validation pending) |
+| 2. Foreground window capture (WGC + D3D11) | Implemented / CI-green (runtime pending) |
+| 3. Local ONNX classifier (`Falconsai/nsfw_image_detection`, Apache-2.0) | Implemented / CI-green (runtime & model pending) |
+| 4. Multi-frame decision engine (`Light`/`Balanced`/`Strict` + cooldown) | Implemented / CI-green (runtime pending) |
+| 5. Safe identity-verified window closer & action log | Implemented / CI-green (runtime pending) |
+| 6. Resource optimization (buffer reuse, battery awareness, idle unload) | Implemented / CI-green (runtime pending) |
+| 7. Dashboard UI, per-user installer/uninstaller & docs | Implemented / CI-green (signing & E2E testing pending) |
 
-## Development roadmap
+See [docs/PRODUCT_ROADMAP.md](docs/PRODUCT_ROADMAP.md) and [docs/PRIVACY.md](docs/PRIVACY.md) for details.
 
-The authoritative scope, exclusions, architecture, acceptance criteria, and phase order are in docs/PRODUCT_ROADMAP.md. All new work must follow that document.
+## Local AI model setup (offline)
 
-## Building
+Aegis does not bundle or download model weights automatically. Download the Apache-2.0 ONNX export of `Falconsai/nsfw_image_detection` (recommended: `model_int8.onnx` / `model_quantized.onnx`, ~83 MB) and place it at:
 
-GitHub Actions builds the WPF settings application and the per-user Activity Agent for win-x64 as self-contained applications, runs selected-application smoke tests, verifies the Activity Agent's settings startup, and uploads a development artifact.
+```text
+%LOCALAPPDATA%\Aegis\models\nsfw_image_detection.onnx
+```
 
-The artifact is not a final product release. Do not install or test it until the screenshot capture, local classifier, decision engine, and application-close phases have passed end-to-end tests.
+Or pass `-ModelPath` to `scripts/Install-Aegis.ps1`. While no model file is present, Aegis reports `NO MODEL`, returns `Uncertain` for every frame, and never closes any application.
+
+## Requirements
+
+- Windows 10 version 2004 (build 19041) or later (required to guarantee cursor exclusion via `IsCursorCaptureEnabled = false`).
+- 64-bit Windows (`win-x64`).
+
+## Per-user install & uninstall
+
+From an extracted CI publish artifact folder containing `publish\`:
+
+```powershell
+# Install (optionally copying an offline ONNX model file)
+.\scripts\Install-Aegis.ps1 -PublishRoot .\publish -ModelPath C:\path\to\model_int8.onnx
+
+# Uninstall binaries and startup entry (preserves settings, logs, and model)
+.\scripts\Uninstall-Aegis.ps1
+
+# Uninstall and also remove the local model file
+.\scripts\Uninstall-Aegis.ps1 -RemoveModel
+
+# Uninstall and remove all local data under %LOCALAPPDATA%\Aegis
+.\scripts\Uninstall-Aegis.ps1 -RemoveUserData
+```
 
 ## Legacy installation cleanup
 
-Older development builds installed an AegisProtection Windows Service under Program Files. If that older version is still installed, the one-time elevated cleanup script is:
+If an older elevated `AegisProtection` Windows Service build is still installed:
 
-~~~powershell
+```powershell
 .\scripts\Remove-LegacyAegisService.ps1
-~~~
-
-The new architecture does not install or use that service.
+```

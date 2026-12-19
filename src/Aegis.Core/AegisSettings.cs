@@ -103,11 +103,6 @@ public enum CaptureHealthState
     Unavailable = 6
 }
 
-public enum AiEngineHealthMetadata
-{
-    Placeholder = 0
-}
-
 public sealed record AgentCaptureStatus(
     CaptureHealthState State,
     string Summary,
