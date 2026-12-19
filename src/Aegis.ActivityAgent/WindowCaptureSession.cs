@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -12,9 +11,10 @@ using WinRT;
 namespace Aegis.ActivityAgent;
 
 /// <summary>
-/// A single-window Windows Graphics Capture session. Frames are exposed synchronously
-/// from a pooled, transient buffer and are cleared/returned as soon as subscribers finish.
-/// No image is written to disk.
+/// A single-window Windows Graphics Capture session. Frames are copied into a single
+/// reusable, session-scoped transient buffer (avoiding repeated LOH allocations for
+/// 1080p/4K frames), cleared immediately after synchronous subscribers finish, and
+/// released as soon as the session stops. No image is written to disk.
 /// </summary>
 internal sealed class WindowCaptureSession : IDisposable
 {
@@ -67,6 +67,7 @@ internal sealed class WindowCaptureSession : IDisposable
     private IntPtr _d3dDevice;
     private IntPtr _d3dContext;
     private IntPtr _stagingTexture;
+    private byte[]? _frameCopyBuffer;
     private uint _stagingWidth;
     private uint _stagingHeight;
     private uint _stagingFormat;
@@ -248,7 +249,7 @@ internal sealed class WindowCaptureSession : IDisposable
         Trace.WriteLine(
             $"Aegis window capture started: HWND {_windowHandle}, PID {_processId}, {_captureWidth}x{_captureHeight}, " +
             $"DPI {_windowDpi}, monitor 0x{Volatile.Read(ref _monitorHandle).ToInt64():X}, " +
-            $"adapter={adapterLabel}, displayAffinityProtected={_isDisplayAffinityProtected}.");
+            $"adapter={adapterLabel}, intervalMs={MinimumFrameIntervalMilliseconds}, displayAffinityProtected={_isDisplayAffinityProtected}.");
     }
 
     private static GraphicsCaptureItem CreateCaptureItemForWindow(IntPtr windowHandle)
@@ -426,6 +427,7 @@ internal sealed class WindowCaptureSession : IDisposable
                     _captureWidth = contentSize.Width;
                     _captureHeight = contentSize.Height;
                     ReleaseComObject(ref _stagingTexture);
+                    ReleaseFrameCopyBuffer();
                     _lastFrameTimestamp = now;
                     Trace.WriteLine(
                         $"Aegis capture frame pool refreshed for {contentSize.Width}x{contentSize.Height} " +
@@ -632,22 +634,29 @@ internal sealed class WindowCaptureSession : IDisposable
                     throw new InvalidOperationException("Direct3D returned an invalid mapped frame layout.");
 
                 var byteCount = checked(stride * height);
-                var rentedBuffer = ArrayPool<byte>.Shared.Rent(byteCount);
+                var frameBuffer = EnsureFrameCopyBuffer(byteCount);
 
                 try
                 {
-                    for (var y = 0; y < height; y++)
+                    if (mapped.RowPitch == (uint)stride)
                     {
-                        var sourceRow = IntPtr.Add(mapped.Data, checked((int)((long)y * mapped.RowPitch)));
-                        Marshal.Copy(sourceRow, rentedBuffer, y * stride, stride);
+                        Marshal.Copy(mapped.Data, frameBuffer, 0, byteCount);
+                    }
+                    else
+                    {
+                        for (var y = 0; y < height; y++)
+                        {
+                            var sourceRow = IntPtr.Add(mapped.Data, checked((int)((long)y * mapped.RowPitch)));
+                            Marshal.Copy(sourceRow, frameBuffer, y * stride, stride);
+                        }
                     }
 
                     var displayAffinityProtected = _isDisplayAffinityProtected;
                     var quality = ClassifyFrameQuality(
-                        rentedBuffer, width, height, stride, displayAffinityProtected);
+                        frameBuffer, width, height, stride, displayAffinityProtected);
 
                     return new CapturedWindowFrame(
-                        rentedBuffer,
+                        frameBuffer,
                         byteCount,
                         width,
                         height,
@@ -663,7 +672,7 @@ internal sealed class WindowCaptureSession : IDisposable
                 }
                 catch
                 {
-                    ArrayPool<byte>.Shared.Return(rentedBuffer, clearArray: true);
+                    Array.Clear(frameBuffer, 0, byteCount);
                     throw;
                 }
             }
@@ -680,6 +689,29 @@ internal sealed class WindowCaptureSession : IDisposable
             ReleaseComObject(ref accessPointer);
             ReleaseComObject(ref surfacePointer);
         }
+    }
+
+    private byte[] EnsureFrameCopyBuffer(int requiredByteCount)
+    {
+        if (_frameCopyBuffer is not null &&
+            _frameCopyBuffer.Length >= requiredByteCount &&
+            _frameCopyBuffer.Length <= requiredByteCount * 2L)
+        {
+            return _frameCopyBuffer;
+        }
+
+        ReleaseFrameCopyBuffer();
+        _frameCopyBuffer = new byte[requiredByteCount];
+        return _frameCopyBuffer;
+    }
+
+    private void ReleaseFrameCopyBuffer()
+    {
+        if (_frameCopyBuffer is null)
+            return;
+
+        Array.Clear(_frameCopyBuffer, 0, _frameCopyBuffer.Length);
+        _frameCopyBuffer = null;
     }
 
     private void EnsureStagingTexture(D3D11Texture2DDescription source)
@@ -835,6 +867,7 @@ internal sealed class WindowCaptureSession : IDisposable
             _winRtDevice?.Dispose();
             _winRtDevice = null;
 
+            ReleaseFrameCopyBuffer();
             ReleaseComObject(ref _stagingTexture);
             ReleaseComObject(ref _d3dContext);
             ReleaseComObject(ref _d3dDevice);
@@ -972,9 +1005,10 @@ internal sealed class WindowCaptureSession : IDisposable
 }
 
 /// <summary>
-/// A transient BGRA8 window frame. Its pooled pixel buffer is cleared and returned
-/// immediately after synchronous subscribers finish handling FrameCaptured. Advisory
-/// quality flags let downstream inference abstain on likely protected/blank frames.
+/// A transient BGRA8 window frame backed by the owning session's reusable buffer.
+/// The valid pixel region is cleared immediately when Dispose runs after synchronous
+/// consumers complete. Advisory quality flags let downstream inference abstain on
+/// likely protected/blank frames.
 /// </summary>
 internal sealed class CapturedWindowFrame : IDisposable
 {
@@ -1051,7 +1085,7 @@ internal sealed class CapturedWindowFrame : IDisposable
     {
         var buffer = Interlocked.Exchange(ref _buffer, null);
         if (buffer is not null)
-            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+            Array.Clear(buffer, 0, Math.Min(ByteCount, buffer.Length));
     }
 }
 

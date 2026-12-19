@@ -28,14 +28,18 @@ internal static class Program
     private const uint PbtApmSuspend = 0x0004;
     private const uint PbtApmResumeSuspend = 0x0007;
     private const uint PbtApmResumeAutomatic = 0x0012;
-    private const uint ActiveCheckIntervalMilliseconds = 1_000;
-    private const uint IdleCheckIntervalMilliseconds = 10_000;
+    private const uint ActiveCheckIntervalAcMilliseconds = 1_000;
+    private const uint ActiveCheckIntervalBatteryMilliseconds = 2_000;
+    private const uint IdleCheckIntervalAcMilliseconds = 10_000;
+    private const uint IdleCheckIntervalBatteryMilliseconds = 15_000;
     private const uint UserIdleThresholdMilliseconds = 60_000;
+    private const int ErrorInsufficientBuffer = 122;
     private const int CaptureFrameStallTimeoutSeconds = 20;
     private const int CaptureRecoveryInitialDelaySeconds = 15;
     private const int DeviceLostInitialDelaySeconds = 4;
     private const int CaptureRecoveryMaximumDelaySeconds = 240;
     private const int CaptureRecoveryMaximumBackoffSteps = 5;
+    private const int MaximumBatterySaverCaptureIntervalMilliseconds = 5_000;
     private const string NotificationWindowClassName = "AegisActivityAgentNotificationWindow";
 
     private static readonly TimeSpan StatusUpdateThrottleInterval = TimeSpan.FromSeconds(5);
@@ -61,6 +65,7 @@ internal static class Program
     private static uint _mainThreadId;
     private static FileSystemWatcher? _settingsWatcher;
     private static string[] _selectedApplications = Array.Empty<string>();
+    private static ProtectionIntensity _configuredIntensity = ProtectionIntensity.Balanced;
     private static volatile bool _protectionEnabled;
     private static volatile bool _systemSuspended;
     private static bool _applicationActive;
@@ -249,6 +254,10 @@ internal static class Program
         }
         finally
         {
+            while (PendingCloseRequests.TryDequeue(out _))
+            {
+            }
+
             SetApplicationActive(false, 0, null);
             StopWindowCapture();
             DecisionEngine.ResetAll();
@@ -566,13 +575,10 @@ internal static class Program
                 ref _selectedApplications,
                 settings.ProtectedApplicationPaths.ToArray());
             _protectionEnabled = settings.ProtectionEnabled;
-            _captureIntervalMilliseconds = settings.Intensity switch
-            {
-                ProtectionIntensity.Light => 2_500,
-                ProtectionIntensity.Balanced => 1_000,
-                ProtectionIntensity.Strict => 500,
-                _ => 1_000
-            };
+            _configuredIntensity = settings.Intensity;
+            _captureIntervalMilliseconds = GetEffectiveCaptureIntervalMilliseconds(
+                _configuredIntensity,
+                out _);
             DecisionEngine.SetIntensity(settings.Intensity);
             PermanentlyBlockedCaptureTargets.Clear();
             ResetRecoveryState();
@@ -604,7 +610,7 @@ internal static class Program
             }
 
             Trace.WriteLine(
-                $"Aegis Activity Agent loaded {Volatile.Read(ref _selectedApplications).Length} selected application(s) (intensity={settings.Intensity}).");
+                $"Aegis Activity Agent loaded {Volatile.Read(ref _selectedApplications).Length} selected application(s) (intensity={settings.Intensity}, intervalMs={_captureIntervalMilliseconds}).");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
                                    JsonException or ArgumentException or SecurityException)
@@ -621,6 +627,41 @@ internal static class Program
                 force: true);
             Trace.WriteLine($"Aegis could not read local settings; protection is inactive: {ex.Message}");
         }
+    }
+
+    private static int GetEffectiveCaptureIntervalMilliseconds(
+        ProtectionIntensity intensity,
+        out bool powerSaving)
+    {
+        var baseInterval = intensity switch
+        {
+            ProtectionIntensity.Light => 2_500,
+            ProtectionIntensity.Balanced => 1_000,
+            ProtectionIntensity.Strict => 500,
+            _ => 1_000
+        };
+
+        powerSaving = false;
+        if (!GetSystemPowerStatus(out var status))
+            return baseInterval;
+
+        var onBattery = status.AcLineStatus == 0;
+        var batterySaverOn = status.SystemStatusFlag != 0;
+        var lowBattery = onBattery && status.BatteryLifePercent <= 20;
+
+        if (batterySaverOn || lowBattery)
+        {
+            powerSaving = true;
+            return Math.Min(baseInterval * 2, MaximumBatterySaverCaptureIntervalMilliseconds);
+        }
+
+        if (onBattery)
+        {
+            powerSaving = true;
+            return Math.Min((int)(baseInterval * 1.5), MaximumBatterySaverCaptureIntervalMilliseconds);
+        }
+
+        return baseInterval;
     }
 
     private static void ResetRecoveryState()
@@ -671,7 +712,7 @@ internal static class Program
         }
 
         var foregroundWindow = GetForegroundWindow();
-        if (foregroundWindow == IntPtr.Zero)
+        if (foregroundWindow == IntPtr.Zero || IsIconic(foregroundWindow))
         {
             SetApplicationActive(false, 0, null);
             DisableTimer();
@@ -688,8 +729,8 @@ internal static class Program
 
         try
         {
-            using var process = Process.GetProcessById(checked((int)processId));
-            var executablePath = GetProcessImagePath(process.Id);
+            var resolvedProcessId = checked((int)processId);
+            var executablePath = GetProcessImagePath(resolvedProcessId);
 
             if (string.IsNullOrWhiteSpace(executablePath) ||
                 !SelectedApplicationMatcher.IsSelected(executablePath, selectedApplications))
@@ -699,16 +740,22 @@ internal static class Program
                 return;
             }
 
+            _captureIntervalMilliseconds = GetEffectiveCaptureIntervalMilliseconds(
+                _configuredIntensity,
+                out var powerSaving);
+
             var idleMilliseconds = GetIdleMilliseconds();
             var isRecentlyUsed = idleMilliseconds <= UserIdleThresholdMilliseconds;
 
-            EnableTimer(isRecentlyUsed
-                ? ActiveCheckIntervalMilliseconds
-                : IdleCheckIntervalMilliseconds);
+            var timerInterval = isRecentlyUsed
+                ? (powerSaving ? ActiveCheckIntervalBatteryMilliseconds : ActiveCheckIntervalAcMilliseconds)
+                : (powerSaving ? IdleCheckIntervalBatteryMilliseconds : IdleCheckIntervalAcMilliseconds);
+
+            EnableTimer(timerInterval);
 
             SetApplicationActive(
                 isRecentlyUsed,
-                isRecentlyUsed ? process.Id : 0,
+                isRecentlyUsed ? resolvedProcessId : 0,
                 isRecentlyUsed ? Path.GetFullPath(executablePath) : null,
                 isRecentlyUsed ? foregroundWindow : IntPtr.Zero);
         }
@@ -728,6 +775,7 @@ internal static class Program
         string? executablePath,
         IntPtr windowHandle = default)
     {
+        var wasActive = _applicationActive;
         var changed =
             _applicationActive != active ||
             _activeProcessId != processId ||
@@ -758,8 +806,16 @@ internal static class Program
             }
             else
             {
+                StopWindowCapture();
                 DecisionEngine.ResetTarget();
                 ContentClassifier.UnloadModel("Selected application is no longer active or user is idle.");
+
+                if (wasActive)
+                {
+                    // Promptly reclaim transient capture/ONNX memory once the user leaves
+                    // the selected app or goes idle without blocking the message loop.
+                    GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false, compacting: false);
+                }
 
                 if (!_systemSuspended)
                 {
@@ -1353,8 +1409,17 @@ internal static class Program
         if (processHandle.IsInvalid)
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
 
-        var path = new StringBuilder(32768);
-        uint pathLength = (uint)path.Capacity;
+        var path = new StringBuilder(1024);
+        var pathLength = (uint)path.Capacity;
+        if (QueryFullProcessImageName(processHandle, 0, path, ref pathLength))
+            return path.ToString();
+
+        var error = Marshal.GetLastWin32Error();
+        if (error != ErrorInsufficientBuffer)
+            throw new System.ComponentModel.Win32Exception(error);
+
+        path = new StringBuilder(32768);
+        pathLength = (uint)path.Capacity;
         if (!QueryFullProcessImageName(processHandle, 0, path, ref pathLength))
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
 
@@ -1370,6 +1435,17 @@ internal static class Program
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate uint DeviceNotifyCallbackRoutine(IntPtr context, uint type, IntPtr setting);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SystemPowerStatus
+    {
+        public byte AcLineStatus;
+        public byte BatteryFlag;
+        public byte BatteryLifePercent;
+        public byte SystemStatusFlag;
+        public int BatteryLifeTime;
+        public int BatteryFullLifeTime;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct DeviceNotifySubscribeParameters
@@ -1421,6 +1497,10 @@ internal static class Program
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr GetModuleHandleW(string? moduleName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetSystemPowerStatus(out SystemPowerStatus status);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool PostThreadMessage(
@@ -1528,3 +1608,7 @@ internal static class Program
     [DllImport("user32.dll")]
     private static extern IntPtr DispatchMessage(in NativeMessage message);
 }
+```[cite: 3]
+
+---
+
