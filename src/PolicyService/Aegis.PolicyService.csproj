@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Aegis.PolicyService</RootNamespace>
+    <AssemblyName>Aegis.PolicyService</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\SharedContracts\Aegis.SharedContracts.csproj" />
+  </ItemGroup>
+</Project>
