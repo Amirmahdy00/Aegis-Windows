@@ -8,8 +8,8 @@ namespace Aegis.Inference;
 
 /// <summary>
 /// On-device ONNX Runtime CPU classifier with strict fail-closed manifest &amp; SHA-256 verification.
-/// Supports configurable normalization (ZeroToOne / MinusOneToOne) and numerically stable Softmax.
-/// Never downloads model weights, never writes frames to disk, and always zeroes/disposes buffers.
+/// Supports relative model paths resolved against the manifest directory, configurable normalization
+/// (ZeroToOne / MinusOneToOne), and numerically stable Softmax.
 /// </summary>
 public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
 {
@@ -35,7 +35,8 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
         int cpuThreadLimit = 2,
         bool isBgra = true,
         int positiveClassIndex = 1,
-        TensorLayout layout = TensorLayout.Nchw)
+        TensorLayout layout = TensorLayout.Nchw,
+        string? manifestDirectory = null)
     {
         _manifest = manifest;
         _cpuThreadLimit = Math.Max(1, cpuThreadLimit);
@@ -45,10 +46,10 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
         _normalization = ParseNormalization(manifest?.Normalization);
         _applySoftmax = manifest?.ApplySoftmax ?? false;
 
-        Verification = ModelManifestVerifier.Verify(manifest);
-        if (Verification.IsVerified && manifest is not null)
+        Verification = ModelManifestVerifier.Verify(manifest, manifestDirectory);
+        if (Verification.IsVerified && !string.IsNullOrWhiteSpace(Verification.ResolvedModelPath))
         {
-            TryInitializeSession(manifest);
+            TryInitializeSession(Verification.ResolvedModelPath);
         }
     }
 
@@ -64,7 +65,8 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
             {
                 PropertyNameCaseInsensitive = true
             });
-            return new OnnxContentClassifier(manifest, cpuThreadLimit);
+            var manifestDir = Path.GetDirectoryName(Path.GetFullPath(manifestPath));
+            return new OnnxContentClassifier(manifest, cpuThreadLimit, manifestDirectory: manifestDir);
         }
         catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
         {
@@ -72,9 +74,6 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
         }
     }
 
-    /// <summary>
-    /// Numerically stable Softmax over raw logits (subtracts max before exponentiation to prevent overflow).
-    /// </summary>
     public static float[] Softmax(ReadOnlySpan<float> logits)
     {
         if (logits.Length == 0)
@@ -115,7 +114,7 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
             ? NormalizationMode.MinusOneToOne
             : NormalizationMode.ZeroToOne;
 
-    private void TryInitializeSession(ModelManifest manifest)
+    private void TryInitializeSession(string resolvedModelPath)
     {
         try
         {
@@ -126,7 +125,7 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
                 ExecutionMode = ExecutionMode.ORT_SEQUENTIAL
             };
 
-            _session = new InferenceSession(manifest.ModelPath, options);
+            _session = new InferenceSession(resolvedModelPath, options);
             _inputName = _session.InputMetadata.Keys.FirstOrDefault();
             if (string.IsNullOrWhiteSpace(_inputName))
             {

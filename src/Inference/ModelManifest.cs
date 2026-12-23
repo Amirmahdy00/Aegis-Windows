@@ -4,7 +4,7 @@ namespace Aegis.Inference;
 
 /// <summary>
 /// Provenance and integrity manifest for an approved local ONNX model.
-/// No model weights are bundled or downloaded automatically.
+/// No model weights are bundled in Git history.
 /// </summary>
 public sealed record ModelManifest(
     string ModelPath,
@@ -24,15 +24,28 @@ public sealed record ModelManifest(
 public sealed record ModelVerificationResult(
     bool IsVerified,
     string ReasonCode,
-    string? ActualSha256 = null);
+    string? ActualSha256 = null,
+    string? ResolvedModelPath = null);
 
 /// <summary>
 /// Strict fail-closed verifier ensuring local model weights are approved, licensed,
 /// attributed, present on disk, and match an exact pinned SHA-256 digest.
+/// Supports resolving relative ModelPath entries against the manifest's directory.
 /// </summary>
 public static class ModelManifestVerifier
 {
-    public static ModelVerificationResult Verify(ModelManifest? manifest)
+    public static string ResolveModelPath(string modelPath, string? manifestDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(modelPath))
+            return string.Empty;
+
+        if (!Path.IsPathRooted(modelPath) && !string.IsNullOrWhiteSpace(manifestDirectory))
+            return Path.GetFullPath(Path.Combine(manifestDirectory, modelPath));
+
+        return modelPath;
+    }
+
+    public static ModelVerificationResult Verify(ModelManifest? manifest, string? manifestDirectory = null)
     {
         if (manifest is null)
             return new ModelVerificationResult(false, "manifest_missing_fail_closed");
@@ -55,25 +68,26 @@ public static class ModelManifestVerifier
         if (string.IsNullOrWhiteSpace(manifest.ExpectedSha256))
             return new ModelVerificationResult(false, "model_expected_hash_missing_fail_closed");
 
-        if (string.IsNullOrWhiteSpace(manifest.ModelPath) || !File.Exists(manifest.ModelPath))
-            return new ModelVerificationResult(false, "model_file_missing_fail_closed");
+        var resolvedPath = ResolveModelPath(manifest.ModelPath, manifestDirectory);
+        if (string.IsNullOrWhiteSpace(resolvedPath) || !File.Exists(resolvedPath))
+            return new ModelVerificationResult(false, "model_file_missing_fail_closed", ResolvedModelPath: resolvedPath);
 
         string actualHash;
         try
         {
-            using var stream = File.OpenRead(manifest.ModelPath);
+            using var stream = File.OpenRead(resolvedPath);
             var digest = SHA256.HashData(stream);
             actualHash = Convert.ToHexString(digest);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return new ModelVerificationResult(false, "model_read_error_fail_closed");
+            return new ModelVerificationResult(false, "model_read_error_fail_closed", ResolvedModelPath: resolvedPath);
         }
 
         var expected = manifest.ExpectedSha256.Trim();
         if (!string.Equals(actualHash, expected, StringComparison.OrdinalIgnoreCase))
-            return new ModelVerificationResult(false, "model_hash_mismatch_fail_closed", actualHash);
+            return new ModelVerificationResult(false, "model_hash_mismatch_fail_closed", actualHash, resolvedPath);
 
-        return new ModelVerificationResult(true, "model_verified", actualHash);
+        return new ModelVerificationResult(true, "model_verified", actualHash, resolvedPath);
     }
 }

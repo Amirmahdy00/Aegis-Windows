@@ -1,43 +1,41 @@
-# CI Setup (`.github/workflows/ci.yml`)
+# CI & Bundled Build Setup (`.github/workflows/build.yml`)
 
-## Why Not Pushed Automatically
-The connected GitHub MCP Server returned `403 Forbidden` (`TOOL_AGENT_CONSENT_MISSING`) when attempting to push `.github/workflows/ci.yml`. GitHub requires the `workflow` OAuth scope to create or modify files under `.github/workflows/`.
-
-## One-Step Setup
-Create `.github/workflows/ci.yml` directly in GitHub (or locally with `git push` using a token that has the `workflow` scope) with the exact least-privilege configuration below:
+Because our GitHub token lacks the `workflow` OAuth scope, update `.github/workflows/build.yml` directly in GitHub with the YAML below. It uses `.NET 8`, runs all unit tests, publishes `Aegis.DesktopGui.exe`, automatically downloads the `Falconsai/nsfw_image_detection` INT8 `.onnx` model (Apache-2.0) into `artifacts/win-x64/models/` with a pinned SHA-256 `model-manifest.json` (relative path), and uploads a single portable artifact named **`app-windows-x64`**:
 
 ```yaml
-name: CI
+name: Build
 
 on:
+  workflow_dispatch:
   push:
-    branches: [ "main" ]
-  pull_request:
     branches: [ "main" ]
 
 permissions:
   contents: read
 
 jobs:
-  build-and-test:
+  build:
     runs-on: windows-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup .NET 8 SDK
-        uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
 
-      - name: Restore dependencies
-        run: dotnet restore AegisWindows.sln
+      - run: dotnet restore AegisWindows.sln
+      - run: dotnet build AegisWindows.sln -c Release --no-restore
+      - run: dotnet test AegisWindows.sln -c Release --no-build
 
-      - name: Build solution
-        run: dotnet build AegisWindows.sln --no-restore --configuration Release
+      - name: Publish portable app with bundled SHA-256-pinned ONNX model
+        shell: pwsh
+        run: ./packaging/publish-win-x64.ps1 -BundleModel:$true -OutputDir artifacts/win-x64
 
-      - name: Run unit tests
-        run: dotnet test AegisWindows.sln --no-build --configuration Release --verbosity normal
+      - name: Upload bundled build output
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-windows-x64
+          path: artifacts/win-x64/**
 ```
 
-This workflow requests only `contents: read`, uses no secrets, and uploads no sensitive artifacts.
+No `.onnx` weights are committed to Git history, no secrets are required, and no system services are installed.

@@ -93,4 +93,33 @@ public sealed class ModelManifestVerifierTests
             File.Delete(path);
         }
     }
+
+    [Fact]
+    public void RelativeModelPath_ResolvesAgainstManifestDirectory_AndStillFailsClosedOnBadHash()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"aegis-bundle-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var fileName = "falconsai-nsfw-int8.onnx";
+            byte[] bytes = [5, 6, 7, 8];
+            var fullPath = Path.Combine(tempDir, fileName);
+            File.WriteAllBytes(fullPath, bytes);
+            var expectedHash = Convert.ToHexString(SHA256.HashData(bytes));
+
+            var good = new ModelManifest(fileName, expectedHash, 224, 224, ["normal", "nsfw"], "Apache-2.0", "Falconsai", true);
+            var ok = ModelManifestVerifier.Verify(good, tempDir);
+            Assert.True(ok.IsVerified);
+            Assert.Equal(Path.GetFullPath(fullPath), ok.ResolvedModelPath);
+
+            var bad = good with { ExpectedSha256 = "DEADBEEF" };
+            var failed = ModelManifestVerifier.Verify(bad, tempDir);
+            Assert.False(failed.IsVerified);
+            Assert.Equal("model_hash_mismatch_fail_closed", failed.ReasonCode);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }

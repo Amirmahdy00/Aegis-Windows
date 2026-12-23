@@ -1,5 +1,7 @@
 param(
+    [string]$OutputDir = (Join-Path (Join-Path $env:LOCALAPPDATA "AegisWindows") "models"),
     [switch]$Approve,
+    [switch]$UseRelativeModelPath,
     [switch]$UpdateConfig
 )
 
@@ -7,14 +9,14 @@ $ErrorActionPreference = "Stop"
 
 $modelUrl = "https://huggingface.co/onnx-community/nsfw_image_detection-ONNX/resolve/main/onnx/model_int8.onnx"
 $baseDir = Join-Path $env:LOCALAPPDATA "AegisWindows"
-$modelsDir = Join-Path $baseDir "models"
-$modelFile = Join-Path $modelsDir "falconsai-nsfw-int8.onnx"
-$manifestFile = Join-Path $modelsDir "model-manifest.json"
+$modelFileName = "falconsai-nsfw-int8.onnx"
+$modelFile = Join-Path $OutputDir $modelFileName
+$manifestFile = Join-Path $OutputDir "model-manifest.json"
 $configFile = Join-Path $baseDir "config.json"
 
-New-Item -ItemType Directory -Force -Path $modelsDir | Out-Null
+New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 
-Write-Host "Downloading Falconsai/nsfw_image_detection ONNX INT8 (~83.3 MB, Apache-2.0)..."
+Write-Host "Downloading Falconsai/nsfw_image_detection ONNX INT8 (~83.3 MB, Apache-2.0) to $modelFile..."
 Invoke-WebRequest -Uri $modelUrl -OutFile $modelFile -UseBasicParsing
 
 $hash = (Get-FileHash -Path $modelFile -Algorithm SHA256).Hash
@@ -30,8 +32,10 @@ if ($Approve) {
     }
 }
 
+$manifestModelPath = if ($UseRelativeModelPath) { $modelFileName } else { $modelFile }
+
 $manifest = [ordered]@{
-    modelPath          = $modelFile
+    modelPath          = $manifestModelPath
     expectedSha256     = $hash
     inputWidth         = 224
     inputHeight        = 224
@@ -47,7 +51,7 @@ $manifest = [ordered]@{
 }
 
 $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path $manifestFile -Encoding UTF8
-Write-Host "Wrote manifest: $manifestFile (isApproved=$isApproved)"
+Write-Host "Wrote manifest: $manifestFile (modelPath=$manifestModelPath, isApproved=$isApproved)"
 
 if ($UpdateConfig -and (Test-Path $configFile)) {
     $cfg = Get-Content -Path $configFile -Raw | ConvertFrom-Json

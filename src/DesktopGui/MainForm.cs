@@ -98,7 +98,6 @@ public sealed class MainForm : Form
         };
         _trayIcon.DoubleClick += (_, _) => ShowAndActivate();
 
-        // Synchronously stop monitoring host inside a bounded timeout to avoid async void FormClosing races.
         FormClosing += (_, _) =>
         {
             if (_monitoringHost is not null)
@@ -147,14 +146,32 @@ public sealed class MainForm : Form
         previous?.Dispose();
     }
 
+    private string? ResolveEffectiveManifestPath()
+    {
+        if (!string.IsNullOrWhiteSpace(_config.ModelManifestPath))
+            return _config.ModelManifestPath;
+
+        var bundled = Path.Combine(AppContext.BaseDirectory, "models", "model-manifest.json");
+        return File.Exists(bundled) ? bundled : null;
+    }
+
     private void ReloadClassifier()
     {
         _classifier.Dispose();
-        _classifier = OnnxContentClassifier.FromManifestFile(_config.ModelManifestPath, _config.CpuThreadLimitPlaceholder);
-        _lblModelVerifyStatus.Text = _classifier.IsModelReady
-            ? $"Verified & Ready ({_classifier.Verification.ReasonCode})"
-            : $"Fail-Closed / Unverified ({_classifier.Verification.ReasonCode})";
-        _lblModelVerifyStatus.ForeColor = _classifier.IsModelReady ? Color.DarkGreen : Color.DarkRed;
+        var effectivePath = ResolveEffectiveManifestPath();
+        _classifier = OnnxContentClassifier.FromManifestFile(effectivePath, _config.CpuThreadLimitPlaceholder);
+
+        if (_classifier.IsModelReady)
+        {
+            var sourceLabel = string.IsNullOrWhiteSpace(_config.ModelManifestPath) ? "bundled" : "configured";
+            _lblModelVerifyStatus.Text = $"Verified & Ready ({sourceLabel}: {_classifier.Verification.ReasonCode})";
+            _lblModelVerifyStatus.ForeColor = Color.DarkGreen;
+        }
+        else
+        {
+            _lblModelVerifyStatus.Text = $"Fail-Closed / Unverified ({_classifier.Verification.ReasonCode})";
+            _lblModelVerifyStatus.ForeColor = Color.DarkRed;
+        }
     }
 
     private void ShowAndActivate()
@@ -392,7 +409,7 @@ public sealed class MainForm : Form
 
         var note = new Label
         {
-            Text = "Placeholder Defaults Notice: Thresholds and timings below are conservative untuned placeholders until a verified local ONNX model is calibrated.",
+            Text = "Placeholder Defaults Notice: Thresholds and timings below are conservative untuned placeholders. Leave manifest path blank to auto-discover the bundled models\\model-manifest.json.",
             AutoSize = true,
             ForeColor = Color.DarkOrange,
             Padding = new Padding(0, 0, 0, 10)
@@ -444,7 +461,7 @@ public sealed class MainForm : Form
         btnBrowseManifest.Click += (_, _) => BrowseModelManifest();
         manifestPanel.Controls.Add(_txtModelManifestPath);
         manifestPanel.Controls.Add(btnBrowseManifest);
-        layout.Controls.Add(new Label { Text = "Local Model Manifest (.json):", AutoSize = true, Anchor = AnchorStyles.Left, Padding = new Padding(0, 6, 0, 6) }, 0, 9);
+        layout.Controls.Add(new Label { Text = "Override Model Manifest (.json):", AutoSize = true, Anchor = AnchorStyles.Left, Padding = new Padding(0, 6, 0, 6) }, 0, 9);
         layout.Controls.Add(manifestPanel, 1, 9);
 
         _lblModelVerifyStatus.AutoSize = true;
