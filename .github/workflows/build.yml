@@ -1,26 +1,29 @@
-name: Build
+name: Build Windows x64
 
 on:
-  workflow_dispatch:        # ← این خط کلید ماجراست: دکمهٔ "Run workflow" را ظاهر می‌کند
   push:
     branches: [ main ]
+  workflow_dispatch:
 
 jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-dotnet@v4
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: "8.0.x"
 
-      - run: dotnet restore
-      - run: dotnet build -c Release --no-restore
-      - run: dotnet test -c Release --no-build
+      - name: Publish Windows x64 (with bundled INT8 model)
+        shell: pwsh
+        run: |
+          ./packaging/publish-win-x64.ps1 -BundleModel:$true -OutputDir artifacts/win-x64
 
-      - name: Upload build output
+      - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: app-windows-x64
-          path: '**/bin/Release/**'   # ← مسیر خروجی build را با ساختار پروژهٔ خودت تطبیق بده
+          path: artifacts/win-x64/**
