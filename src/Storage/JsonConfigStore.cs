@@ -1,0 +1,197 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Aegis.SharedContracts;
+
+namespace Aegis.Storage;
+
+public sealed record AegisUserConfig(
+    int SchemaVersion,
+    bool IsPlaceholder,
+    double PositiveThresholdPlaceholder,
+    int ConfirmationCountPlaceholder,
+    int GracePeriodMsPlaceholder,
+    int MaxFrameAgeMsPlaceholder,
+    int QueueCapacityPlaceholder,
+    int AuditRetentionDaysPlaceholder,
+    int AuditMaxEntriesPlaceholder,
+    List<TargetPolicy> Targets,
+    List<ScheduleWindowConfig> ScheduleWindows)
+{
+    public static AegisUserConfig CreateConservativeDefaults() => new(
+        SchemaVersion: 1,
+        IsPlaceholder: true,
+        PositiveThresholdPlaceholder: 0.85,
+        ConfirmationCountPlaceholder: 3,
+        GracePeriodMsPlaceholder: 3000,
+        MaxFrameAgeMsPlaceholder: 5000,
+        QueueCapacityPlaceholder: 4,
+        AuditRetentionDaysPlaceholder: 14,
+        AuditMaxEntriesPlaceholder: 10000,
+        Targets: new List<TargetPolicy>(),
+        ScheduleWindows: new List<ScheduleWindowConfig>());
+}
+
+/// <summary>
+/// Serializable schedule window config using string times ("HH:mm") for clean cross-platform JSON round-trips.
+/// </summary>
+public sealed record ScheduleWindowConfig(
+    string WindowId,
+    string StartLocal,
+    string EndLocal,
+    List<DayOfWeek> DaysOfWeek,
+    string TimeZoneId,
+    bool Enabled = true)
+{
+    public ScheduleWindow ToDomainWindow()
+    {
+        if (!TimeOnly.TryParseExact(StartLocal, "HH:mm", out var start))
+            throw new FormatException($"Invalid StartLocal '{StartLocal}'. Expected HH:mm.");
+        if (!TimeOnly.TryParseExact(EndLocal, "HH:mm", out var end))
+            throw new FormatException($"Invalid EndLocal '{EndLocal}'. Expected HH:mm.");
+        if (start == end)
+            throw new ArgumentException($"ScheduleWindow '{WindowId}' StartLocal and EndLocal cannot be equal.");
+
+        return new ScheduleWindow(
+            WindowId,
+            start,
+            end,
+            DaysOfWeek.ToHashSet(),
+            string.IsNullOrWhiteSpace(TimeZoneId) ? "UTC" : TimeZoneId,
+            Enabled);
+    }
+}
+
+public sealed record ConfigLoadResult(
+    bool IsValid,
+    AegisUserConfig? Config,
+    string ReasonCode,
+    string? Detail = null);
+
+/// <summary>
+/// Zero-dependency JSON configuration store with fail-closed validation on malformed JSON.
+/// </summary>
+public sealed class JsonConfigStore
+{
+    private static readonly JsonSerializerOptions SerializerOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNameCaseInsensitive = true,
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    private readonly string _filePath;
+
+    public JsonConfigStore(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+            throw new ArgumentException("Config file path is required.", nameof(filePath));
+        _filePath = filePath;
+    }
+
+    public string FilePath => _filePath;
+
+    public ConfigLoadResult Load()
+    {
+        if (!File.Exists(_filePath))
+        {
+            return new ConfigLoadResult(
+                IsValid: true,
+                Config: AegisUserConfig.CreateConservativeDefaults(),
+                ReasonCode: "defaults_created_in_memory");
+        }
+
+        try
+        {
+            var json = File.ReadAllText(_filePath);
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                return new ConfigLoadResult(false, null, "config_empty_fail_closed", "Configuration file is empty.");
+            }
+
+            var config = JsonSerializer.Deserialize<AegisUserConfig>(json, SerializerOptions);
+            if (config is null)
+            {
+                return new ConfigLoadResult(false, null, "config_null_fail_closed", "Deserialized configuration was null.");
+            }
+
+            var validationError = Validate(config);
+            if (validationError is not null)
+            {
+                return new ConfigLoadResult(false, null, "config_validation_failed", validationError);
+            }
+
+            return new ConfigLoadResult(true, config, "config_loaded");
+        }
+        catch (JsonException ex)
+        {
+            return new ConfigLoadResult(false, null, "config_malformed_json_fail_closed", ex.Message);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return new ConfigLoadResult(false, null, "config_io_error_fail_closed", ex.Message);
+        }
+    }
+
+    public void Save(AegisUserConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        var error = Validate(config);
+        if (error is not null)
+            throw new InvalidOperationException($"Refusing to save invalid config: {error}");
+
+        var dir = Path.GetDirectoryName(_filePath);
+        if (!string.IsNullOrWhiteSpace(dir))
+            Directory.CreateDirectory(dir);
+
+        var tempPath = _filePath + ".tmp";
+        var json = JsonSerializer.Serialize(config, SerializerOptions);
+        File.WriteAllText(tempPath, json);
+        File.Move(tempPath, _filePath, overwrite: true);
+    }
+
+    public static string? Validate(AegisUserConfig config)
+    {
+        if (config.SchemaVersion <= 0)
+            return "SchemaVersion must be positive.";
+        if (config.PositiveThresholdPlaceholder is <= 0 or > 1.0)
+            return "PositiveThresholdPlaceholder must be in (0, 1].";
+        if (config.ConfirmationCountPlaceholder <= 0)
+            return "ConfirmationCountPlaceholder must be positive.";
+        if (config.GracePeriodMsPlaceholder < 0)
+            return "GracePeriodMsPlaceholder cannot be negative.";
+        if (config.MaxFrameAgeMsPlaceholder <= 0)
+            return "MaxFrameAgeMsPlaceholder must be positive.";
+        if (config.QueueCapacityPlaceholder <= 0)
+            return "QueueCapacityPlaceholder must be positive.";
+        if (config.AuditRetentionDaysPlaceholder <= 0)
+            return "AuditRetentionDaysPlaceholder must be positive.";
+        if (config.AuditMaxEntriesPlaceholder <= 0)
+            return "AuditMaxEntriesPlaceholder must be positive.";
+
+        foreach (var target in config.Targets)
+        {
+            if (string.IsNullOrWhiteSpace(target.PolicyId))
+                return "Target PolicyId cannot be empty.";
+            if (string.IsNullOrWhiteSpace(target.NormalizedExecutablePath))
+                return $"Target '{target.PolicyId}' NormalizedExecutablePath cannot be empty.";
+        }
+
+        foreach (var window in config.ScheduleWindows)
+        {
+            if (string.IsNullOrWhiteSpace(window.WindowId))
+                return "ScheduleWindow WindowId cannot be empty.";
+            if (window.DaysOfWeek.Count == 0)
+                return $"ScheduleWindow '{window.WindowId}' must specify at least one day of week.";
+            try
+            {
+                _ = window.ToDomainWindow();
+            }
+            catch (Exception ex) when (ex is FormatException or ArgumentException)
+            {
+                return ex.Message;
+            }
+        }
+
+        return null;
+    }
+}

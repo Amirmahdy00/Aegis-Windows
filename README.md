@@ -1,72 +1,47 @@
 # Aegis-Windows
 
-**Windows Adult-Content Enforcement: Implementation Plan and Repository Blueprint**
+**Windows Adult-Content Enforcement: Implementation Plan and Stage A v1 Foundation**
 
-> **Status: Planning-Only Blueprint**  
-> This repository intentionally contains **only** planning documentation, architecture specifications, threat modeling, test criteria, and GitHub collaboration templates. It contains **no** application source code, binaries, model weights, unapproved dependencies, or CI/secret credentials.
+> **Status: Stage A v1 Testable CLI Foundation (Fail-Closed)**  
+> Core modules, unit tests, and a runnable `Aegis.Desktop` CLI host are implemented on `main` (`net8.0`). Live visual enforcement intentionally **fails closed** until an approved local ONNX model is verified and Windows Graphics Capture (`GraphicsCaptureItem`) interop is validated on an interactive Windows desktop.
 
----
+## Running v1 (`Aegis.Desktop`)
 
-## Purpose
+### 1. Download from GitHub Actions (`build.yml`)
+1. Open **Actions → Build** in this repository.
+2. Select the latest successful run on `main`.
+3. Download the artifact **`app-windows-x64`**.
+4. Extract it and locate `src/Desktop/bin/Release/net8.0/Aegis.Desktop.exe` (requires the .NET 8 runtime on Windows).
 
-Aegis-Windows is a planned Windows desktop enforcement system designed to detect and respond to adult content locally on the device while respecting user privacy, enforcing schedule windows accurately, and remaining honest about realistic Windows tamper-resistance limits.
+### 2. CLI Commands
+```powershell
+.\Aegis.Desktop.exe --help
+.\Aegis.Desktop.exe --status
+.\Aegis.Desktop.exe --list-processes
+.\Aegis.Desktop.exe --add-target --id browser --label "Browser" --path "C:\Path\To\app.exe"
+.\Aegis.Desktop.exe --list-targets
+.\Aegis.Desktop.exe --add-window --id workday --start 09:00 --end 17:00 --days Mon,Tue,Wed,Thu,Fri --tz "Central Standard Time"
+.\Aegis.Desktop.exe --list-windows
+.\Aegis.Desktop.exe --run
+.\Aegis.Desktop.exe --audit --prune
+```
+Config and metadata-only audit logs are stored under `%LOCALAPPDATA%\AegisWindows\`.
 
 ## Scope Locks
+- Explicit user-selected targets only; exact process-instance verification (`PID` + creation time + normalized path + optional signer).
+- No whole-desktop capture fallback, no frame persistence to disk, no cloud processing, no recursive process-tree kill.
+- Metadata-only audit store (zero frames, window titles, URLs, thumbnails, or embeddings).
+- Fail closed on missing model, stale frames, uninspectable capture, malformed config, or inactive schedule.
+- No kernel drivers, stealth, or admin-proof claims.
 
-The following constraints apply across all planning phases (M0–M8) unless formally amended via decision record:
-
-- **Planning-first gate:** No implementation code, dependencies, or model files are added until M0 discovery and open decisions are approved.
-- **Local-only inference:** All classification runs strictly on-device. No frames, screenshots, or raw media leave the machine or are persisted to disk.
-- **Metadata-only audit:** Logs record policy decisions, timestamps, enforcement outcomes, and rule identifiers—never captured imagery or identifiable page payloads.
-- **Realistic security posture:** Standard-user (Stage A) and hardened-service (Stage B) protections are explicitly separated; full OS administrator / physical-access immunity is **out of scope**.
-- **Independent repository:** `Amirmahdy00/Aegis-Windows` is maintained separately from `Amirmahdy00/Aegis`.
-
-## Open Decisions (M0 Gate)
-
-Before moving past M0 into prototype implementation, the following decisions must be confirmed:
-
-1. **Runtime & Packaging Stack:** Target Windows versions (Windows 10/11), service runtime, and UI host framework.
-2. **Local Inference Runtime & Model License:** Approved on-device inference engine and permissively licensed model artifact handling.
-3. **Enforcement Actions:** Approved Stage A / Stage B mitigation actions (e.g., overlay, tab/window close, process signal, or network rule) and cooldown policy.
-4. **Tamper-Protection Scope:** Exact boundary between Stage A convenience enforcement and Stage B elevated service controls.
-5. **Audit Retention & Export:** Default metadata retention window and whether local export is allowed.
-6. **Admin Recovery Mechanism:** Signed/offline recovery procedure for lockouts and failed upgrades.
-
-## Repository Map
-
-```text
-Aegis-Windows/
-├── README.md                          # Purpose, scope locks, open decisions, map
-├── SECURITY.md                        # Private reporting, scope boundaries, tamper limits
-├── CONTRIBUTING.md                    # Workflow, stop conditions, privacy/security rules
-├── CODE_OF_CONDUCT.md                 # Contributor expectations
-├── docs/
-│   ├── implementation-plan.md         # Full M0–M8 roadmap & planning blueprint
-│   ├── architecture.md                # Module inventory, data flow, trust boundaries
-│   ├── threat-model.md                # Stage A vs Stage B resistance & admin limits
-│   ├── privacy.md                     # Local inference, zero frame persistence, audit rules
-│   ├── scheduling.md                  # Wall-clock rules, DST handling, [start, end)
-│   ├── test-plan.md                   # V1–V9 binary acceptance checks & test matrix
-│   └── installation-recovery.md       # Install, upgrade, rollback, admin recovery
-└── .github/
-    ├── PULL_REQUEST_TEMPLATE.md       # Scope, tests, privacy, rollback checklist
-    └── ISSUE_TEMPLATE/
-        ├── bug_report.md              # Structured bug report template
-        └── feature_request.md         # Structured feature/change proposal template
-```
-
-## Milestone Overview (M0–M8)
-
-| Phase | Name | Primary Outcome |
-| --- | --- | --- |
-| **M0** | Discovery & Approvals | Scope locks, architecture decisions, and security/privacy sign-off |
-| **M1** | Solution Skeleton & Contracts | Approved module interfaces, config schema, IPC contracts |
-| **M2** | Scheduling & Policy Engine | Deterministic local wall-clock `[start, end)` & DST-safe scheduler |
-| **M3** | Local Inference Pipeline | On-device inference wrapper with zero frame persistence |
-| **M4** | Stage A Enforcement & UX | Standard-user enforcement flow, status UI, cooldowns |
-| **M5** | Stage B Service & Hardening | Elevated Windows service, ACLs, IPC hardening, tamper telemetry |
-| **M6** | Privacy & Metadata Audit | Metadata-only structured audit store, redaction, retention |
-| **M7** | Installer, Upgrade & Recovery | Signed install, atomic upgrade, rollback, admin recovery |
-| **M8** | Acceptance Verification (V1–V9) | Full binary verification matrix and release readiness review |
-
-*Note: This initial blueprint was generated from the requested repository structure while the referenced attachment (`525fa70e.txt`) was not available in the workspace. Verify and merge any additional verbatim blueprint details from `525fa70e.txt` during M0 review.*
+## Key Docs & Map
+- `docs/implementation-plan.md` — M0–M8 roadmap and open blockers
+- `docs/architecture.md` — Module inventory, data flow, trust boundaries
+- `docs/threat-model.md` — Stage A vs. Stage B resistance & admin limits
+- `docs/privacy.md` — Local inference & zero frame persistence rules
+- `docs/scheduling.md` — Wall-clock `[start, end)` & DST rules
+- `docs/test-plan.md` — V1–V9 binary acceptance matrix
+- `docs/model-card.md` — Blocked/unverified local ONNX model template
+- `docs/ci-setup.md` — Least-privilege CI workflow notes
+- `docs/adr/` — Accepted architecture decision records (`0001`–`0003`)
+- `third_party/NOTICES.md` — Dependency & license notices (zero third-party deps in `src/`)

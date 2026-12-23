@@ -1,23 +1,10 @@
-using Aegis.Capture;
-using Aegis.Inference;
+using Aegis.Desktop;
 
-namespace Aegis.Desktop;
+var baseDir = Path.Combine(
+    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+    "AegisWindows");
+var configPath = Path.Combine(baseDir, "config.json");
+var auditPath = Path.Combine(baseDir, "audit.jsonl");
 
-/// <summary>
-/// Minimal desktop/tray scaffold entrypoint.
-/// Cross-platform buildable on net8.0; interactive Windows tray/WGC UI wiring requires a live Windows session.
-/// </summary>
-public static class Program
-{
-    public static int Main(string[] args)
-    {
-        var capture = new WindowsGraphicsCaptureAdapterStub();
-        var classifier = new FailClosedUnverifiedClassifier();
-
-        Console.WriteLine("Aegis-Windows Desktop Scaffold (fail-closed planning/foundation build)");
-        Console.WriteLine($"Whole-desktop capture fallback enabled: {capture.AllowWholeDesktopFallback}");
-        Console.WriteLine($"Approved local model ready: {classifier.IsModelReady}");
-        Console.WriteLine("Status: DegradedFailClosed (no verified local ONNX model configured; no enforcement active).");
-        return 0;
-    }
-}
+var runner = new CliRunner(configPath, auditPath);
+return await runner.RunAsync(args);
