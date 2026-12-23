@@ -8,6 +8,7 @@ namespace Aegis.Inference;
 
 /// <summary>
 /// On-device ONNX Runtime CPU classifier with strict fail-closed manifest &amp; SHA-256 verification.
+/// Supports configurable normalization (ZeroToOne / MinusOneToOne) and numerically stable Softmax.
 /// Never downloads model weights, never writes frames to disk, and always zeroes/disposes buffers.
 /// </summary>
 public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
@@ -17,6 +18,8 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
     private readonly bool _isBgra;
     private readonly int _positiveClassIndex;
     private readonly TensorLayout _layout;
+    private readonly NormalizationMode _normalization;
+    private readonly bool _applySoftmax;
     private readonly object _gate = new();
 
     private InferenceSession? _session;
@@ -37,8 +40,10 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
         _manifest = manifest;
         _cpuThreadLimit = Math.Max(1, cpuThreadLimit);
         _isBgra = isBgra;
-        _positiveClassIndex = Math.Max(0, positiveClassIndex);
-        _layout = layout;
+        _positiveClassIndex = manifest is not null ? Math.Max(0, manifest.PositiveLabelIndex) : Math.Max(0, positiveClassIndex);
+        _layout = ParseLayout(manifest?.Layout, layout);
+        _normalization = ParseNormalization(manifest?.Normalization);
+        _applySoftmax = manifest?.ApplySoftmax ?? false;
 
         Verification = ModelManifestVerifier.Verify(manifest);
         if (Verification.IsVerified && manifest is not null)
@@ -66,6 +71,49 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
             return new OnnxContentClassifier(null, cpuThreadLimit);
         }
     }
+
+    /// <summary>
+    /// Numerically stable Softmax over raw logits (subtracts max before exponentiation to prevent overflow).
+    /// </summary>
+    public static float[] Softmax(ReadOnlySpan<float> logits)
+    {
+        if (logits.Length == 0)
+            return Array.Empty<float>();
+
+        var maxLogit = logits[0];
+        for (var i = 1; i < logits.Length; i++)
+        {
+            if (logits[i] > maxLogit)
+                maxLogit = logits[i];
+        }
+
+        var exps = new float[logits.Length];
+        var sum = 0.0;
+        for (var i = 0; i < logits.Length; i++)
+        {
+            var e = Math.Exp(logits[i] - maxLogit);
+            exps[i] = (float)e;
+            sum += e;
+        }
+
+        if (sum <= 0.0 || !double.IsFinite(sum))
+            return new float[logits.Length];
+
+        for (var i = 0; i < exps.Length; i++)
+            exps[i] = (float)(exps[i] / sum);
+
+        return exps;
+    }
+
+    private static TensorLayout ParseLayout(string? layout, TensorLayout fallback) =>
+        string.Equals(layout, "Nhwc", StringComparison.OrdinalIgnoreCase) ? TensorLayout.Nhwc :
+        string.Equals(layout, "Nchw", StringComparison.OrdinalIgnoreCase) ? TensorLayout.Nchw :
+        fallback;
+
+    private static NormalizationMode ParseNormalization(string? normalization) =>
+        string.Equals(normalization, "MinusOneToOne", StringComparison.OrdinalIgnoreCase)
+            ? NormalizationMode.MinusOneToOne
+            : NormalizationMode.ZeroToOne;
 
     private void TryInitializeSession(ModelManifest manifest)
     {
@@ -120,7 +168,8 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
                 _manifest.InputWidth,
                 _manifest.InputHeight,
                 _isBgra,
-                _layout);
+                _layout,
+                _normalization);
 
             var shape = _layout == TensorLayout.Nchw
                 ? new[] { 1, 3, _manifest.InputHeight, _manifest.InputWidth }
@@ -148,9 +197,10 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
                 outputs = results.First().AsEnumerable<float>().ToArray();
             }
 
-            var rawScore = outputs.Length == 0
+            var scores = _applySoftmax ? Softmax(outputs) : outputs;
+            var rawScore = scores.Length == 0
                 ? 0.0
-                : outputs[Math.Min(_positiveClassIndex, outputs.Length - 1)];
+                : scores[Math.Min(_positiveClassIndex, scores.Length - 1)];
 
             var clamped = double.IsFinite(rawScore) ? Math.Clamp(rawScore, 0.0, 1.0) : 0.0;
 

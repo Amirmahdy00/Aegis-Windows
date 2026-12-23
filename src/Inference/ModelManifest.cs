@@ -14,7 +14,12 @@ public sealed record ModelManifest(
     IReadOnlyList<string> Labels,
     string License,
     string Provenance,
-    bool IsApproved);
+    bool IsApproved,
+    string Normalization = "ZeroToOne",
+    string Layout = "Nchw",
+    bool ApplySoftmax = false,
+    int PositiveLabelIndex = 1,
+    string? DownloadUrl = null);
 
 public sealed record ModelVerificationResult(
     bool IsVerified,

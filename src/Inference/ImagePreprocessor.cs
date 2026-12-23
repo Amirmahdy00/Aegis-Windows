@@ -6,8 +6,17 @@ public enum TensorLayout
     Nhwc = 1
 }
 
+public enum NormalizationMode
+{
+    /// <summary>Scales uint8 RGB [0, 255] to float32 [0.0, 1.0].</summary>
+    ZeroToOne = 0,
+
+    /// <summary>Scales uint8 RGB [0, 255] to [0.0, 1.0] then normalizes (x - 0.5) / 0.5 to [-1.0, 1.0] (Falconsai ViT).</summary>
+    MinusOneToOne = 1
+}
+
 /// <summary>
-/// Pure in-memory BGRA/RGBA resize and [0, 1] RGB normalization into float tensor arrays.
+/// Pure in-memory BGRA/RGBA resize and RGB normalization into float tensor arrays.
 /// Zero disk writes and zero third-party imaging dependencies.
 /// </summary>
 public static class ImagePreprocessor
@@ -19,7 +28,8 @@ public static class ImagePreprocessor
         int dstWidth,
         int dstHeight,
         bool isBgra = true,
-        TensorLayout layout = TensorLayout.Nchw)
+        TensorLayout layout = TensorLayout.Nchw,
+        NormalizationMode normalization = NormalizationMode.ZeroToOne)
     {
         if (srcWidth <= 0 || srcHeight <= 0)
             throw new ArgumentOutOfRangeException(nameof(srcWidth), "Source dimensions must be positive.");
@@ -48,9 +58,9 @@ public static class ImagePreprocessor
                 var c1 = sourcePixels[srcIndex + 1];
                 var c2 = sourcePixels[srcIndex + 2];
 
-                var r = (isBgra ? c2 : c0) / 255.0f;
-                var g = c1 / 255.0f;
-                var b = (isBgra ? c0 : c2) / 255.0f;
+                var r = NormalizeChannel(isBgra ? c2 : c0, normalization);
+                var g = NormalizeChannel(c1, normalization);
+                var b = NormalizeChannel(isBgra ? c0 : c2, normalization);
 
                 var pixelOffset = y * dstWidth + x;
                 if (layout == TensorLayout.Nchw)
@@ -70,6 +80,14 @@ public static class ImagePreprocessor
         }
 
         return tensor;
+    }
+
+    private static float NormalizeChannel(byte value, NormalizationMode mode)
+    {
+        var scaled = value / 255.0f;
+        return mode == NormalizationMode.MinusOneToOne
+            ? (scaled - 0.5f) / 0.5f
+            : scaled;
     }
 
     public static void ClearTensor(float[]? tensor)

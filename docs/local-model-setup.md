@@ -1,23 +1,16 @@
 # Local ONNX Model Setup
 
-Aegis-Windows intentionally ships **no** model weights and never downloads models automatically. Until an approved, permissively licensed local ONNX model is configured and verified, `FailClosedUnverifiedClassifier` remains active and no enforcement action is triggered.
+Aegis-Windows keeps the Git repository clean and commits **no** `.onnx` model weights. The selected model is **`Falconsai/nsfw_image_detection`** exported as **`onnx-community/nsfw_image_detection-ONNX`** (`onnx/model_int8.onnx`, Apache-2.0, ~83.3 MB).
 
-## Verification Requirements (`ModelManifestVerifier`)
-Before any local model can be marked verified, its `ModelManifest` must satisfy **all** of the following checks:
-1. `IsApproved == true`
-2. Non-empty `License` (permissive & reviewed) and `Provenance`
-3. Valid input dimensions (`InputWidth > 0`, `InputHeight > 0`) and non-empty `Labels`
-4. `ModelPath` exists on the local disk
-5. Computed **SHA-256** digest matches `ExpectedSha256` exactly
+## One-Command Setup (Windows)
+Run from the repository root:
+```powershell
+.\packaging\download-model.ps1 -UpdateConfig
+```
+This script:
+1. Downloads `onnx/model_int8.onnx` into `%LOCALAPPDATA%\AegisWindows\models\falconsai-nsfw-int8.onnx`.
+2. Computes its exact SHA-256 digest via `Get-FileHash -Algorithm SHA256`.
+3. Writes `%LOCALAPPDATA%\AegisWindows\models\model-manifest.json` with the pinned hash and prompts you before setting `isApproved: true`.
+4. Updates `ModelManifestPath` in `%LOCALAPPDATA%\AegisWindows\config.json` (when `-UpdateConfig` is supplied).
 
-Any failure returns `IsVerified = false` and keeps the system in **DegradedFailClosed** mode.
-
-## Steps to Plug In an Approved Model Later
-1. Choose a permissively licensed, locally vetted ONNX classification model and document it in `docs/model-card.md` and `third_party/NOTICES.md`.
-2. Compute its SHA-256 digest on Windows:
-   ```powershell
-   Get-FileHash .\path\to\model.onnx -Algorithm SHA256
-   ```
-3. Store the `.onnx` file outside the public repo in a local read-only directory.
-4. Populate `ModelManifest` with the exact path, hash, dimensions, labels, license, and provenance, then verify with `ModelManifestVerifier.Verify(manifest)`.
-5. Calibrate threshold/confirmation placeholders in the **Settings** tab using synthetic test fixtures before enabling live enforcement.
+The template manifest `config/model-manifest.falconsai-int8.json` intentionally keeps `expectedSha256: "COMPUTE_AND_PIN_AFTER_DOWNLOAD"` and `isApproved: false` so fail-closed verification is never bypassed.

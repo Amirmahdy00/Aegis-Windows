@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text.Json;
 using Aegis.Capture;
 using Aegis.Inference;
 using Aegis.SharedContracts;
@@ -56,5 +57,50 @@ public sealed class OnnxContentClassifierTests
         {
             if (File.Exists(tempModel)) File.Delete(tempModel);
         }
+    }
+
+    [Fact]
+    public void Softmax_EqualLogits_ReturnsHalf_AndHandlesLargeLogitsWithoutOverflow()
+    {
+        var equal = OnnxContentClassifier.Softmax([2.0f, 2.0f]);
+        Assert.Equal(0.5f, equal[0], 4);
+        Assert.Equal(0.5f, equal[1], 4);
+
+        var large = OnnxContentClassifier.Softmax([1000.0f, 1002.0f]);
+        Assert.True(float.IsFinite(large[0]) && float.IsFinite(large[1]));
+        Assert.True(large[1] > large[0]);
+        Assert.Equal(1.0f, large[0] + large[1], 4);
+    }
+
+    [Fact]
+    public void FalconsaiTemplateManifest_DeserializesCleanly_AndFailsClosedWhileUnpinned()
+    {
+        var json = """
+        {
+          "modelPath": "falconsai-nsfw-int8.onnx",
+          "expectedSha256": "COMPUTE_AND_PIN_AFTER_DOWNLOAD",
+          "inputWidth": 224,
+          "inputHeight": 224,
+          "labels": ["normal", "nsfw"],
+          "license": "Apache-2.0",
+          "provenance": "Falconsai/nsfw_image_detection exported via onnx-community/nsfw_image_detection-ONNX (onnx/model_int8.onnx)",
+          "isApproved": false,
+          "normalization": "MinusOneToOne",
+          "layout": "Nchw",
+          "applySoftmax": true,
+          "positiveLabelIndex": 1
+        }
+        """;
+
+        var manifest = JsonSerializer.Deserialize<ModelManifest>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+        Assert.NotNull(manifest);
+        Assert.Equal("MinusOneToOne", manifest!.Normalization);
+        Assert.True(manifest.ApplySoftmax);
+        Assert.Equal(1, manifest.PositiveLabelIndex);
+        Assert.False(manifest.IsApproved);
+
+        var verification = ModelManifestVerifier.Verify(manifest);
+        Assert.False(verification.IsVerified);
+        Assert.Equal("model_not_approved_fail_closed", verification.ReasonCode);
     }
 }

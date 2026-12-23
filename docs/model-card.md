@@ -1,29 +1,22 @@
-# Model Card (Template — Blocked / Unverified)
+# Model Card — Falconsai NSFW Image Detection (ONNX INT8)
 
-> **Status:** **BLOCKED — No verified, permissively licensed local ONNX model selected yet.**  
-> Until every required field below is completed and verified, `FailClosedUnverifiedClassifier` remains active and returns `ClassifierStatus.ModelUnavailable`.
+> **Status:** Selected for local download via `packaging/download-model.ps1` (weights are **not** committed to Git; `config/model-manifest.falconsai-int8.json` remains `isApproved: false` with a placeholder hash until pinned locally).
 
-## Provenance & Integrity
-- **Model Name / Version:** `TBD (none approved)`
-- **Upstream Source / Repository:** `TBD`
-- **License:** `TBD (must be permissive & verified before shipping or downloading)`
-- **SHA-256 Digest:** `TBD`
-- **Format:** Local ONNX only (no remote inference endpoints)
+## Provenance & License
+- **Base Model:** `Falconsai/nsfw_image_detection` (ViT-base, `224×224`)
+- **ONNX Export:** `onnx-community/nsfw_image_detection-ONNX`, file `onnx/model_int8.onnx` (~83.3 MB)
+- **Download URL:** `https://huggingface.co/onnx-community/nsfw_image_detection-ONNX/resolve/main/onnx/model_int8.onnx`
+- **License:** **Apache-2.0**
+- **SHA-256 Digest:** Computed and pinned locally during download (`Get-FileHash -Algorithm SHA256`).
 
-## Input / Output Specification
-- **Input Format:** Transient volatile RAM image tensor only (no disk paths, no persisted frames)
-- **Expected Dimensions / Normalization:** `TBD`
-- **Output Labels:** Numeric confidence score `[0.0, 1.0]` mapped to policy thresholds in `DecisionEngine`
-- **Prohibited Outputs:** No stored embeddings, thumbnails, OCR dumps, or raw pixel artifacts
+## Preprocessing & Output Contract
+- **Input Tensor:** `NCHW` `float32` `[1, 3, 224, 224]`
+- **Color Order:** RGB (converted from BGRA/RGBA strictly in memory)
+- **Normalization:** `MinusOneToOne` — divide by `255.0`, then `(x - 0.5) / 0.5` (mean `0.5`, std `0.5`, range `[-1.0, 1.0]`)
+- **Output Tensor:** Raw `logits` `[1, 2]` → numerically stable **Softmax**
+- **Labels:** `{ 0: "normal", 1: "nsfw" }` (`positiveLabelIndex: 1`)
 
-## Limitations & Failure Modes
-- Must fail closed on missing model, checksum mismatch, corrupt tensor, or runtime error.
-- Single-frame false positives must be mitigated by distinct-frame confirmation + grace period (not model confidence alone).
-- Protected/occluded/minimized surfaces cannot be inspected and report `NotInspectable*`.
-
-## Verification Gate
-- [ ] License reviewed and recorded in `third_party/NOTICES.md`
-- [ ] SHA-256 digest pinned and verified prior to load
-- [ ] Offline execution verified (V1)
-- [ ] Zero frame persistence verified (V4)
-- [ ] Synthetic false-positive / false-negative baseline recorded (V2)
+## Limitations & Safety Mitigations
+- INT8 quantization can introduce small score variance relative to FP32; single-frame false positives (e.g., art, medical/swimwear, warm lighting) remain possible.
+- Mitigated via multi-frame confirmation (`ConfirmationCountPlaceholder`), `MaxFrameAge`, and `GracePeriod` in `DecisionEngine`.
+- Missing file, unapproved manifest, or SHA-256 mismatch strictly **fails closed** (`ClassifierStatus.ModelUnavailable`).
