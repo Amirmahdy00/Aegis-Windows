@@ -1,0 +1,41 @@
+{
+  "_comment": "CONSERVATIVE PLACEHOLDER DEFAULTS ONLY — Not tuned against verified production model weights. All enforcement fails closed until an approved local model is configured.",
+  "schemaVersion": 1,
+  "isPlaceholder": true,
+  "capture": {
+    "cadenceMs_placeholder": 1500,
+    "allowWholeDesktopFallback": false,
+    "persistFramesToDisk": false
+  },
+  "inference": {
+    "queueCapacity_placeholder": 4,
+    "backpressurePolicy": "DropOldest",
+    "cpuThreadLimit_placeholder": 2,
+    "maxFrameAgeMs_placeholder": 5000,
+    "approvedModelPath_placeholder": null,
+    "failClosedWhenModelMissing": true
+  },
+  "decision": {
+    "positiveThreshold_v4_placeholder": 0.85,
+    "confirmationCount_v5_placeholder": 3,
+    "gracePeriodMs_placeholder": 3000,
+    "resetOnInstanceChange": true,
+    "resetOnScheduleInactive": true
+  },
+  "processControl": {
+    "requireExactInstanceMatch": true,
+    "allowRecursiveTreeKill": false,
+    "preferGracefulClose": true,
+    "gracefulCloseTimeoutMs_placeholder": 2500
+  },
+  "audit": {
+    "format": "jsonl-metadata-only",
+    "retentionDays_placeholder": 14,
+    "maxEntries_placeholder": 10000,
+    "includeFrames": false,
+    "includeWindowTitles": false,
+    "includeUrls": false,
+    "includeThumbnails": false,
+    "includeEmbeddings": false
+  }
+}
