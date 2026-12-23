@@ -9,6 +9,19 @@ public sealed class JsonConfigStoreTests
     private static string NewTempPath() => Path.Combine(Path.GetTempPath(), $"aegis-cfg-{Guid.NewGuid():N}.json");
 
     [Fact]
+    public void FirstRun_MissingConfig_ReturnsValidConservativeDefaults()
+    {
+        var path = NewTempPath();
+        var loaded = new JsonConfigStore(path).Load();
+
+        Assert.True(loaded.IsValid);
+        Assert.NotNull(loaded.Config);
+        Assert.Equal("defaults_created_in_memory", loaded.ReasonCode);
+        Assert.Empty(loaded.Config!.Targets);
+        Assert.Empty(loaded.Config.ScheduleWindows);
+    }
+
+    [Fact]
     public void SaveAndLoad_RoundTripsTargetsAndWindows()
     {
         var path = NewTempPath();
@@ -29,6 +42,33 @@ public sealed class JsonConfigStoreTests
             Assert.Single(loaded.Config!.Targets);
             Assert.Single(loaded.Config.ScheduleWindows);
             Assert.Equal("09:00", loaded.Config.ScheduleWindows[0].StartLocal);
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void AddAndRemove_TargetAndWindow_PersistCleanly()
+    {
+        var path = NewTempPath();
+        try
+        {
+            var store = new JsonConfigStore(path);
+            var cfg = AegisUserConfig.CreateConservativeDefaults();
+
+            cfg = store.AddOrUpdateTarget(cfg, new TargetPolicy("t1", "App", @"c:/app/test.exe"));
+            Assert.Single(cfg.Targets);
+            Assert.Equal(@"C:\APP\TEST.EXE", cfg.Targets[0].NormalizedExecutablePath);
+
+            cfg = store.AddOrUpdateWindow(cfg, new ScheduleWindowConfig("w1", "08:00", "12:00", [DayOfWeek.Monday], "UTC"));
+            Assert.Single(cfg.ScheduleWindows);
+
+            cfg = store.RemoveTarget(cfg, "t1");
+            cfg = store.RemoveWindow(cfg, "w1");
+            Assert.Empty(cfg.Targets);
+            Assert.Empty(cfg.ScheduleWindows);
         }
         finally
         {

@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <RootNamespace>Aegis.DesktopGui</RootNamespace>
+    <AssemblyName>Aegis.DesktopGui</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\SharedContracts\Aegis.SharedContracts.csproj" />
+    <ProjectReference Include="..\Policy\Aegis.Policy.csproj" />
+    <ProjectReference Include="..\Storage\Aegis.Storage.csproj" />
+    <ProjectReference Include="..\Capture\Aegis.Capture.csproj" />
+    <ProjectReference Include="..\Inference\Aegis.Inference.csproj" />
+    <ProjectReference Include="..\ProcessControl\Aegis.ProcessControl.csproj" />
+    <ProjectReference Include="..\SessionAgent\Aegis.SessionAgent.csproj" />
+  </ItemGroup>
+</Project>

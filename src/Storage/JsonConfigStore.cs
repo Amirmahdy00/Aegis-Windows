@@ -132,6 +132,13 @@ public sealed class JsonConfigStore
         }
     }
 
+    public void EnsureDirectoryExists()
+    {
+        var dir = Path.GetDirectoryName(_filePath);
+        if (!string.IsNullOrWhiteSpace(dir))
+            Directory.CreateDirectory(dir);
+    }
+
     public void Save(AegisUserConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
@@ -139,14 +146,67 @@ public sealed class JsonConfigStore
         if (error is not null)
             throw new InvalidOperationException($"Refusing to save invalid config: {error}");
 
-        var dir = Path.GetDirectoryName(_filePath);
-        if (!string.IsNullOrWhiteSpace(dir))
-            Directory.CreateDirectory(dir);
+        EnsureDirectoryExists();
 
         var tempPath = _filePath + ".tmp";
         var json = JsonSerializer.Serialize(config, SerializerOptions);
         File.WriteAllText(tempPath, json);
         File.Move(tempPath, _filePath, overwrite: true);
+    }
+
+    public AegisUserConfig AddOrUpdateTarget(AegisUserConfig current, TargetPolicy target)
+    {
+        ArgumentNullException.ThrowIfNull(current);
+        ArgumentNullException.ThrowIfNull(target);
+
+        var normalized = target.NormalizedExecutablePath.Trim().Replace('/', '\\').TrimEnd('\\').ToUpperInvariant();
+        var updated = current.Targets
+            .Where(t => !string.Equals(t.PolicyId, target.PolicyId, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        updated.Add(target with { NormalizedExecutablePath = normalized });
+
+        var next = current with { Targets = updated };
+        Save(next);
+        return next;
+    }
+
+    public AegisUserConfig RemoveTarget(AegisUserConfig current, string policyId)
+    {
+        ArgumentNullException.ThrowIfNull(current);
+        var updated = current.Targets
+            .Where(t => !string.Equals(t.PolicyId, policyId, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        var next = current with { Targets = updated };
+        Save(next);
+        return next;
+    }
+
+    public AegisUserConfig AddOrUpdateWindow(AegisUserConfig current, ScheduleWindowConfig window)
+    {
+        ArgumentNullException.ThrowIfNull(current);
+        ArgumentNullException.ThrowIfNull(window);
+
+        var updated = current.ScheduleWindows
+            .Where(w => !string.Equals(w.WindowId, window.WindowId, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        updated.Add(window);
+
+        var next = current with { ScheduleWindows = updated };
+        Save(next);
+        return next;
+    }
+
+    public AegisUserConfig RemoveWindow(AegisUserConfig current, string windowId)
+    {
+        ArgumentNullException.ThrowIfNull(current);
+        var updated = current.ScheduleWindows
+            .Where(w => !string.Equals(w.WindowId, windowId, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        var next = current with { ScheduleWindows = updated };
+        Save(next);
+        return next;
     }
 
     public static string? Validate(AegisUserConfig config)
