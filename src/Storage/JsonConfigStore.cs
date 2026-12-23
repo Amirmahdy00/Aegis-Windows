@@ -17,7 +17,8 @@ public sealed record AegisUserConfig(
     List<TargetPolicy> Targets,
     List<ScheduleWindowConfig> ScheduleWindows,
     string? ModelManifestPath = null,
-    int CpuThreadLimitPlaceholder = 2)
+    int CpuThreadLimitPlaceholder = 2,
+    bool StartWithWindows = false)
 {
     public static AegisUserConfig CreateConservativeDefaults() => new(
         SchemaVersion: 1,
@@ -32,12 +33,10 @@ public sealed record AegisUserConfig(
         Targets: new List<TargetPolicy>(),
         ScheduleWindows: new List<ScheduleWindowConfig>(),
         ModelManifestPath: null,
-        CpuThreadLimitPlaceholder: 2);
+        CpuThreadLimitPlaceholder: 2,
+        StartWithWindows: false);
 }
 
-/// <summary>
-/// Serializable schedule window config using string times ("HH:mm") for clean cross-platform JSON round-trips.
-/// </summary>
 public sealed record ScheduleWindowConfig(
     string WindowId,
     string StartLocal,
@@ -71,9 +70,6 @@ public sealed record ConfigLoadResult(
     string ReasonCode,
     string? Detail = null);
 
-/// <summary>
-/// Zero-dependency JSON configuration store with fail-closed validation on malformed JSON.
-/// </summary>
 public sealed class JsonConfigStore
 {
     private static readonly JsonSerializerOptions SerializerOptions = new()

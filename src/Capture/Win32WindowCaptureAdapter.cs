@@ -87,7 +87,7 @@ public sealed class Win32WindowCaptureAdapter : IWindowCaptureAdapter
         IntPtr hbmp,
         uint uStartScan,
         uint cScanLines,
-        byte[] lpvBits,
+        [Out] byte[] lpvBits,
         ref BITMAPINFO lpbi,
         uint uUsage);
 

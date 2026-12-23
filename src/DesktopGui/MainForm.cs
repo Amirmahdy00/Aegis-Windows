@@ -15,9 +15,12 @@ public sealed class MainForm : Form
     private readonly JsonConfigStore _configStore;
     private readonly RunningProcessEnumerator _processEnumerator = new();
     private readonly Win32WindowDiscovery _windowDiscovery = new();
+    private readonly StartupRegistrationHelper _startupHelper = new();
     private readonly IWindowCaptureAdapter _captureAdapter;
 
     private readonly NotifyIcon _trayIcon;
+    private Icon? _currentTrayIcon;
+
     private readonly Label _lblScheduleState = new();
     private readonly Label _lblCaptureState = new();
     private readonly Label _lblModelState = new();
@@ -49,6 +52,7 @@ public sealed class MainForm : Form
     private readonly NumericUpDown _numMaxAuditEntries = new();
     private readonly TextBox _txtModelManifestPath = new();
     private readonly Label _lblModelVerifyStatus = new();
+    private readonly CheckBox _chkStartWithWindows = new();
 
     private readonly ListView _lvAudit = new();
 
@@ -68,7 +72,7 @@ public sealed class MainForm : Form
         _classifier = new OnnxContentClassifier(null);
 
         Text = "Aegis-Windows (Stage A v1 — Fail-Closed)";
-        Size = new Size(960, 690);
+        Size = new Size(960, 720);
         MinimumSize = new Size(820, 560);
         StartPosition = FormStartPosition.CenterScreen;
 
@@ -84,21 +88,31 @@ public sealed class MainForm : Form
         trayMenu.Items.Add("Open Aegis-Windows", null, (_, _) => ShowAndActivate());
         trayMenu.Items.Add("Exit", null, (_, _) => Close());
 
+        _currentTrayIcon = TrayIconFactory.CreateShieldIcon(TrayBadgeState.Inactive);
         _trayIcon = new NotifyIcon
         {
-            Icon = SystemIcons.Shield,
+            Icon = _currentTrayIcon,
             Text = "Aegis-Windows (Inactive — Fail-Closed)",
             ContextMenuStrip = trayMenu,
             Visible = true
         };
         _trayIcon.DoubleClick += (_, _) => ShowAndActivate();
 
-        FormClosing += async (_, _) =>
+        // Synchronously stop monitoring host inside a bounded timeout to avoid async void FormClosing races.
+        FormClosing += (_, _) =>
         {
             if (_monitoringHost is not null)
             {
-                await _monitoringHost.DisposeAsync();
+                var host = _monitoringHost;
                 _monitoringHost = null;
+                try
+                {
+                    Task.Run(() => host.DisposeAsync().AsTask()).Wait(TimeSpan.FromSeconds(3));
+                }
+                catch
+                {
+                    // Bounded shutdown; do not block exit indefinitely.
+                }
             }
             _classifier.Dispose();
         };
@@ -107,6 +121,8 @@ public sealed class MainForm : Form
         {
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
+            _currentTrayIcon?.Dispose();
+            _currentTrayIcon = null;
         };
 
         LoadConfigSafe();
@@ -117,6 +133,18 @@ public sealed class MainForm : Form
         RefreshTargetsList();
         RefreshWindowsList();
         RefreshAuditList();
+    }
+
+    private void UpdateTrayBadge(TrayBadgeState state, string text)
+    {
+        if (IsDisposed) return;
+
+        var nextIcon = TrayIconFactory.CreateShieldIcon(state);
+        var previous = _currentTrayIcon;
+        _currentTrayIcon = nextIcon;
+        _trayIcon.Icon = nextIcon;
+        _trayIcon.Text = text.Length <= 63 ? text : text[..63];
+        previous?.Dispose();
     }
 
     private void ReloadClassifier()
@@ -358,7 +386,7 @@ public sealed class MainForm : Form
     private TabPage BuildSettingsTab()
     {
         var page = new TabPage("Settings");
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14), ColumnCount = 2, RowCount = 12 };
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14), ColumnCount = 2, RowCount = 13 };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 290));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
@@ -423,9 +451,14 @@ public sealed class MainForm : Form
         layout.Controls.Add(new Label { Text = "Model Verification Status:", AutoSize = true, Anchor = AnchorStyles.Left, Padding = new Padding(0, 6, 0, 6) }, 0, 10);
         layout.Controls.Add(_lblModelVerifyStatus, 1, 10);
 
+        _chkStartWithWindows.Text = "Start with Windows (current user, opt-in HKCU Run entry)";
+        _chkStartWithWindows.AutoSize = true;
+        _chkStartWithWindows.Checked = false;
+        layout.Controls.Add(_chkStartWithWindows, 1, 11);
+
         var btnSave = new Button { Text = "Save Settings & Re-Verify Model", AutoSize = true };
         btnSave.Click += (_, _) => SaveSettings();
-        layout.Controls.Add(btnSave, 1, 11);
+        layout.Controls.Add(btnSave, 1, 12);
 
         page.Controls.Add(layout);
         return page;
@@ -447,9 +480,7 @@ public sealed class MainForm : Form
             CheckFileExists = true
         };
         if (dialog.ShowDialog(this) == DialogResult.OK)
-        {
             _txtModelManifestPath.Text = dialog.FileName;
-        }
     }
 
     private void ChooseAppExecutable()
@@ -499,6 +530,7 @@ public sealed class MainForm : Form
         _numRetentionDays.Value = Math.Clamp(_config.AuditRetentionDaysPlaceholder, (int)_numRetentionDays.Minimum, (int)_numRetentionDays.Maximum);
         _numMaxAuditEntries.Value = Math.Clamp(_config.AuditMaxEntriesPlaceholder, (int)_numMaxAuditEntries.Minimum, (int)_numMaxAuditEntries.Maximum);
         _txtModelManifestPath.Text = _config.ModelManifestPath ?? string.Empty;
+        _chkStartWithWindows.Checked = _config.StartWithWindows;
     }
 
     private void SaveSettings()
@@ -514,7 +546,8 @@ public sealed class MainForm : Form
             CpuThreadLimitPlaceholder = (int)_numCpuThreads.Value,
             AuditRetentionDaysPlaceholder = (int)_numRetentionDays.Value,
             AuditMaxEntriesPlaceholder = (int)_numMaxAuditEntries.Value,
-            ModelManifestPath = manifestPath
+            ModelManifestPath = manifestPath,
+            StartWithWindows = _chkStartWithWindows.Checked
         };
 
         var error = JsonConfigStore.Validate(updated);
@@ -527,6 +560,13 @@ public sealed class MainForm : Form
         _configStore.Save(updated);
         _config = updated;
         ReloadClassifier();
+
+        if (_startupHelper.IsSupported)
+        {
+            var exePath = Environment.ProcessPath ?? Application.ExecutablePath;
+            _startupHelper.SetEnabled(StartupRegistrationHelper.DefaultEntryName, exePath, updated.StartWithWindows);
+        }
+
         RefreshStatus();
         MessageBox.Show("Settings saved and model verification updated.", "Aegis-Windows", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
@@ -600,8 +640,11 @@ public sealed class MainForm : Form
 
         _btnStart.Enabled = false;
         _btnPause.Enabled = true;
-        _lblMonitoringState.Text = _classifier.IsModelReady ? "Monitoring Loop: Active" : "Monitoring Loop: Active (Fail-Closed)";
-        _trayIcon.Text = _classifier.IsModelReady ? "Aegis-Windows (Active)" : "Aegis-Windows (Active — Fail-Closed)";
+
+        var state = _classifier.IsModelReady ? TrayBadgeState.ActiveHealthy : TrayBadgeState.DegradedFailClosed;
+        var label = _classifier.IsModelReady ? "Active" : "Active (Fail-Closed)";
+        _lblMonitoringState.Text = $"Monitoring Loop: {label}";
+        UpdateTrayBadge(state, $"Aegis-Windows ({label})");
     }
 
     private async Task PauseMonitoringAsync()
@@ -615,7 +658,7 @@ public sealed class MainForm : Form
         _btnStart.Enabled = true;
         _btnPause.Enabled = false;
         _lblMonitoringState.Text = "Monitoring Loop: Inactive";
-        _trayIcon.Text = "Aegis-Windows (Inactive — Fail-Closed)";
+        UpdateTrayBadge(TrayBadgeState.Inactive, "Aegis-Windows (Inactive — Fail-Closed)");
     }
 
     private void OnMonitoringSnapshot(MonitoringSnapshot snapshot)
@@ -623,27 +666,40 @@ public sealed class MainForm : Form
         if (IsDisposed || !IsHandleCreated)
             return;
 
-        BeginInvoke(() =>
+        try
         {
-            var statusLabel = snapshot.IsRunning ? $"Active-{snapshot.Health.Overall}" : "Inactive";
-            _lblMonitoringState.Text = $"Monitoring Loop: {statusLabel} (Ticks: {snapshot.TickCount})";
-            _trayIcon.Text = $"Aegis-Windows ({statusLabel})".Length <= 63
-                ? $"Aegis-Windows ({statusLabel})"
-                : "Aegis-Windows (Active-Degraded)";
-
-            if (snapshot.LastDecision is not null)
+            BeginInvoke(() =>
             {
-                _txtRunOutput.Text =
-                    $"Last tick: {snapshot.LastTickUtc:O}\r\n" +
-                    $"Action: {snapshot.LastDecision.Action}\r\n" +
-                    $"Reason: {snapshot.LastDecision.ReasonCode}\r\n" +
-                    $"FailClosed: {snapshot.LastDecision.FailClosed}\r\n" +
-                    $"Health: {snapshot.Health.Overall} ({snapshot.Health.StatusCode})";
-            }
+                if (IsDisposed) return;
 
-            RefreshStatus();
-            RefreshAuditList();
-        });
+                var badgeState = !snapshot.IsRunning
+                    ? TrayBadgeState.Inactive
+                    : snapshot.Health.Overall == ComponentHealth.Healthy
+                        ? TrayBadgeState.ActiveHealthy
+                        : TrayBadgeState.DegradedFailClosed;
+
+                var statusLabel = snapshot.IsRunning ? $"Active-{snapshot.Health.Overall}" : "Inactive";
+                _lblMonitoringState.Text = $"Monitoring Loop: {statusLabel} (Ticks: {snapshot.TickCount})";
+                UpdateTrayBadge(badgeState, $"Aegis-Windows ({statusLabel})");
+
+                if (snapshot.LastDecision is not null)
+                {
+                    _txtRunOutput.Text =
+                        $"Last tick: {snapshot.LastTickUtc:O}\r\n" +
+                        $"Action: {snapshot.LastDecision.Action}\r\n" +
+                        $"Reason: {snapshot.LastDecision.ReasonCode}\r\n" +
+                        $"FailClosed: {snapshot.LastDecision.FailClosed}\r\n" +
+                        $"Health: {snapshot.Health.Overall} ({snapshot.Health.StatusCode})";
+                }
+
+                RefreshStatus();
+                RefreshAuditList();
+            });
+        }
+        catch (ObjectDisposedException)
+        {
+            // Form closed while background tick completed.
+        }
     }
 
     private void RefreshStatus()
