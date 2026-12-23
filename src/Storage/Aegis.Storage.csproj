@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Aegis.Storage</RootNamespace>
+    <AssemblyName>Aegis.Storage</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\SharedContracts\Aegis.SharedContracts.csproj" />
+  </ItemGroup>
+</Project>

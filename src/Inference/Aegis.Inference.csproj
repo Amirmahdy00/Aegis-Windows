@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Aegis.Inference</RootNamespace>
+    <AssemblyName>Aegis.Inference</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\SharedContracts\Aegis.SharedContracts.csproj" />
+    <ProjectReference Include="..\Capture\Aegis.Capture.csproj" />
+  </ItemGroup>
+</Project>

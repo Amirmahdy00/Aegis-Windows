@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Aegis.Capture</RootNamespace>
+    <AssemblyName>Aegis.Capture</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\SharedContracts\Aegis.SharedContracts.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>Aegis.Desktop</RootNamespace>
+    <AssemblyName>Aegis.Desktop</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\SharedContracts\Aegis.SharedContracts.csproj" />
+    <ProjectReference Include="..\Policy\Aegis.Policy.csproj" />
+    <ProjectReference Include="..\Storage\Aegis.Storage.csproj" />
+    <ProjectReference Include="..\Capture\Aegis.Capture.csproj" />
+    <ProjectReference Include="..\Inference\Aegis.Inference.csproj" />
+    <ProjectReference Include="..\ProcessControl\Aegis.ProcessControl.csproj" />
+    <ProjectReference Include="..\SessionAgent\Aegis.SessionAgent.csproj" />
+  </ItemGroup>
+</Project>
