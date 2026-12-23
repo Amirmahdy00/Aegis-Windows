@@ -1,8 +1,12 @@
 # Third-Party Notices
 
 ## Production Code (`src/*`)
-- **Zero third-party NuGet dependencies.** All production modules rely solely on the .NET 8 Base Class Library (BCL), including `System.Text.Json` in `Aegis.Storage`.
-- **No model weights bundled.** No third-party ML model artifacts are committed or downloaded.
+
+| Project | Package | Version | License | Provenance |
+| --- | --- | --- | --- | --- |
+| `Aegis.Inference` | `Microsoft.ML.OnnxRuntime` | `1.19.2` | MIT | Microsoft / NuGet.org (CPU execution provider only; no model weights bundled) |
+
+All other production modules (`SharedContracts`, `Policy`, `Storage`, `Capture`, `ProcessControl`, `SessionAgent`, `PolicyService`, `Desktop`, `DesktopGui`) have **zero** third-party NuGet dependencies and rely solely on the .NET 8 BCL.
 
 ## Test Dependencies (`tests/Unit/Aegis.UnitTests.csproj`)
 

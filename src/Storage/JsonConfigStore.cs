@@ -15,7 +15,9 @@ public sealed record AegisUserConfig(
     int AuditRetentionDaysPlaceholder,
     int AuditMaxEntriesPlaceholder,
     List<TargetPolicy> Targets,
-    List<ScheduleWindowConfig> ScheduleWindows)
+    List<ScheduleWindowConfig> ScheduleWindows,
+    string? ModelManifestPath = null,
+    int CpuThreadLimitPlaceholder = 2)
 {
     public static AegisUserConfig CreateConservativeDefaults() => new(
         SchemaVersion: 1,
@@ -28,7 +30,9 @@ public sealed record AegisUserConfig(
         AuditRetentionDaysPlaceholder: 14,
         AuditMaxEntriesPlaceholder: 10000,
         Targets: new List<TargetPolicy>(),
-        ScheduleWindows: new List<ScheduleWindowConfig>());
+        ScheduleWindows: new List<ScheduleWindowConfig>(),
+        ModelManifestPath: null,
+        CpuThreadLimitPlaceholder: 2);
 }
 
 /// <summary>
@@ -104,21 +108,15 @@ public sealed class JsonConfigStore
         {
             var json = File.ReadAllText(_filePath);
             if (string.IsNullOrWhiteSpace(json))
-            {
                 return new ConfigLoadResult(false, null, "config_empty_fail_closed", "Configuration file is empty.");
-            }
 
             var config = JsonSerializer.Deserialize<AegisUserConfig>(json, SerializerOptions);
             if (config is null)
-            {
                 return new ConfigLoadResult(false, null, "config_null_fail_closed", "Deserialized configuration was null.");
-            }
 
             var validationError = Validate(config);
             if (validationError is not null)
-            {
                 return new ConfigLoadResult(false, null, "config_validation_failed", validationError);
-            }
 
             return new ConfigLoadResult(true, config, "config_loaded");
         }
@@ -227,6 +225,8 @@ public sealed class JsonConfigStore
             return "AuditRetentionDaysPlaceholder must be positive.";
         if (config.AuditMaxEntriesPlaceholder <= 0)
             return "AuditMaxEntriesPlaceholder must be positive.";
+        if (config.CpuThreadLimitPlaceholder <= 0)
+            return "CpuThreadLimitPlaceholder must be positive.";
 
         foreach (var target in config.Targets)
         {
