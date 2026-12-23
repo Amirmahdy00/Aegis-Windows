@@ -4,7 +4,7 @@ using Aegis.SharedContracts;
 namespace Aegis.Capture;
 
 /// <summary>
-/// Per-HWND Windows capture adapter using PrintWindow (PW_RENDERFULLCONTENT) strictly on a single verified target window.
+/// Per-HWND Windows capture adapter using PrintWindow strictly on a single verified target window.
 /// Invariants:
 /// - NO GetDesktopWindow()
 /// - NO whole-desktop BitBlt fallback
@@ -173,7 +173,10 @@ public sealed class Win32WindowCaptureAdapter : IWindowCaptureAdapter
                 return Task.FromResult(new CaptureResult(CaptureSurfaceState.NotInspectableUnavailable, null, "create_compatible_bitmap_failed"));
 
             oldBitmap = SelectObject(memDc, bitmap);
-            if (!PrintWindow(hWnd, memDc, PwRenderFullContent))
+            // Try PW_RENDERFULLCONTENT first (best for DWM/hardware-accelerated windows),
+            // then fall back strictly on the SAME target hWnd with flags=0 (never desktop capture).
+            var printOk = PrintWindow(hWnd, memDc, PwRenderFullContent) || PrintWindow(hWnd, memDc, 0);
+            if (!printOk)
             {
                 return Task.FromResult(new CaptureResult(CaptureSurfaceState.NotInspectableProtected, null, "print_window_failed_or_protected"));
             }
@@ -185,18 +188,19 @@ public sealed class Win32WindowCaptureAdapter : IWindowCaptureAdapter
                 {
                     biSize = (uint)Marshal.SizeOf<BITMAPINFOHEADER>(),
                     biWidth = width,
-                    biHeight = -height, // Top-down BGRA32
+                    biHeight = -height, // Top-down BGRA32 (matches ImagePreprocessor isBgra=true)
                     biPlanes = 1,
                     biBitCount = 32,
-                    biCompression = 0 // BI_RGB
+                    biCompression = 0, // BI_RGB
+                    biSizeImage = (uint)buffer.Length
                 }
             };
 
             var scanLines = GetDIBits(memDc, bitmap, 0, (uint)height, buffer, ref bmi, DibRgbColors);
-            if (scanLines == 0)
+            if (scanLines != height)
             {
                 Array.Clear(buffer, 0, buffer.Length);
-                return Task.FromResult(new CaptureResult(CaptureSurfaceState.NotInspectableUnavailable, null, "get_dibits_failed"));
+                return Task.FromResult(new CaptureResult(CaptureSurfaceState.NotInspectableUnavailable, null, $"get_dibits_incomplete_{scanLines}_of_{height}"));
             }
 
             var seq = Interlocked.Increment(ref _sequence);

@@ -24,7 +24,15 @@ public sealed class TargetRegistry
             throw new ArgumentException("NormalizedExecutablePath is required.", nameof(policy));
 
         var normalized = NormalizePath(policy.NormalizedExecutablePath);
-        _policiesById[policy.PolicyId] = policy with { NormalizedExecutablePath = normalized };
+        var normalizedSigner = string.IsNullOrWhiteSpace(policy.RequiredSignerThumbprint)
+            ? null
+            : policy.RequiredSignerThumbprint.Trim();
+
+        _policiesById[policy.PolicyId] = policy with
+        {
+            NormalizedExecutablePath = normalized,
+            RequiredSignerThumbprint = normalizedSigner
+        };
     }
 
     public IReadOnlyCollection<TargetPolicy> GetAll() => _policiesById.Values.ToArray();
@@ -56,21 +64,30 @@ public sealed class TargetRegistry
         if (pathMatches.Length == 0)
             return new TargetMatchResult(false, null, "path_not_in_policy");
 
+        string? lastFailureReason = null;
         foreach (var policy in pathMatches)
         {
-            if (!string.IsNullOrWhiteSpace(policy.RequiredSignerThumbprint))
+            var requiredSigner = policy.RequiredSignerThumbprint?.Trim();
+            if (!string.IsNullOrWhiteSpace(requiredSigner))
             {
-                if (string.IsNullOrWhiteSpace(candidate.SignerThumbprint))
-                    return new TargetMatchResult(false, null, "signer_missing");
+                var actualSigner = candidate.SignerThumbprint?.Trim();
+                if (string.IsNullOrWhiteSpace(actualSigner))
+                {
+                    lastFailureReason = "signer_missing";
+                    continue;
+                }
 
-                if (!string.Equals(policy.RequiredSignerThumbprint, candidate.SignerThumbprint, StringComparison.OrdinalIgnoreCase))
-                    return new TargetMatchResult(false, null, "signer_mismatch");
+                if (!string.Equals(requiredSigner, actualSigner, StringComparison.OrdinalIgnoreCase))
+                {
+                    lastFailureReason = "signer_mismatch";
+                    continue;
+                }
             }
 
             return new TargetMatchResult(true, policy, "exact_policy_match");
         }
 
-        return new TargetMatchResult(false, null, "policy_mismatch");
+        return new TargetMatchResult(false, null, lastFailureReason ?? "policy_mismatch");
     }
 
     public static string NormalizePath(string path)

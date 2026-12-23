@@ -9,7 +9,7 @@ namespace Aegis.Inference;
 /// <summary>
 /// On-device ONNX Runtime CPU classifier with strict fail-closed manifest &amp; SHA-256 verification.
 /// Supports relative model paths resolved against the manifest directory, configurable normalization
-/// (ZeroToOne / MinusOneToOne), and numerically stable Softmax.
+/// (ZeroToOne / MinusOneToOne), numerically stable Softmax, and explicit session-init error reporting.
 /// </summary>
 public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
 {
@@ -28,6 +28,21 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
 
     public ModelVerificationResult Verification { get; }
 
+    /// <summary>
+    /// Populated when manifest verification succeeded (or manifest parsing failed)
+    /// but the ONNX InferenceSession could not be initialized.
+    /// </summary>
+    public string? SessionError { get; private set; }
+
+    /// <summary>
+    /// Human-readable diagnostic combining verification and session initialization status.
+    /// </summary>
+    public string StatusReason => IsModelReady
+        ? Verification.ReasonCode
+        : !string.IsNullOrWhiteSpace(SessionError)
+            ? SessionError!
+            : Verification.ReasonCode;
+
     public bool IsModelReady => !_disposed && Verification.IsVerified && _session is not null;
 
     public OnnxContentClassifier(
@@ -36,7 +51,8 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
         bool isBgra = true,
         int positiveClassIndex = 1,
         TensorLayout layout = TensorLayout.Nchw,
-        string? manifestDirectory = null)
+        string? manifestDirectory = null,
+        string? loadError = null)
     {
         _manifest = manifest;
         _cpuThreadLimit = Math.Max(1, cpuThreadLimit);
@@ -46,6 +62,7 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
         _normalization = ParseNormalization(manifest?.Normalization);
         _applySoftmax = manifest?.ApplySoftmax ?? false;
 
+        SessionError = loadError;
         Verification = ModelManifestVerifier.Verify(manifest, manifestDirectory);
         if (Verification.IsVerified && !string.IsNullOrWhiteSpace(Verification.ResolvedModelPath))
         {
@@ -55,12 +72,19 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
 
     public static OnnxContentClassifier FromManifestFile(string? manifestPath, int cpuThreadLimit = 2)
     {
-        if (string.IsNullOrWhiteSpace(manifestPath) || !File.Exists(manifestPath))
-            return new OnnxContentClassifier(null, cpuThreadLimit);
+        if (string.IsNullOrWhiteSpace(manifestPath))
+            return new OnnxContentClassifier(null, cpuThreadLimit, loadError: "manifest_path_not_configured");
+
+        if (!File.Exists(manifestPath))
+            return new OnnxContentClassifier(null, cpuThreadLimit, loadError: $"manifest_file_not_found: {manifestPath}");
 
         try
         {
             var json = File.ReadAllText(manifestPath);
+            // Strip leading UTF-8 BOM if present (e.g. written by Windows PowerShell 5.1 Set-Content -Encoding UTF8).
+            if (json.Length > 0 && json[0] == '\uFEFF')
+                json = json[1..];
+
             var manifest = JsonSerializer.Deserialize<ModelManifest>(json, new JsonSerializerOptions
             {
                 PropertyNameCaseInsensitive = true
@@ -70,7 +94,7 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
         }
         catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
         {
-            return new OnnxContentClassifier(null, cpuThreadLimit);
+            return new OnnxContentClassifier(null, cpuThreadLimit, loadError: $"manifest_load_error ({ex.GetType().Name}): {ex.Message}");
         }
     }
 
@@ -118,6 +142,7 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
     {
         try
         {
+            var fullModelPath = Path.GetFullPath(resolvedModelPath);
             var options = new SessionOptions
             {
                 IntraOpNumThreads = _cpuThreadLimit,
@@ -125,16 +150,24 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
                 ExecutionMode = ExecutionMode.ORT_SEQUENTIAL
             };
 
-            _session = new InferenceSession(resolvedModelPath, options);
+            _session = new InferenceSession(fullModelPath, options);
             _inputName = _session.InputMetadata.Keys.FirstOrDefault();
             if (string.IsNullOrWhiteSpace(_inputName))
             {
+                SessionError = "onnx_session_no_input_metadata";
                 _session.Dispose();
                 _session = null;
+                return;
             }
+
+            SessionError = null;
         }
-        catch
+        catch (Exception ex)
         {
+            var inner = ex.InnerException is not null
+                ? $" | Inner ({ex.InnerException.GetType().Name}): {ex.InnerException.Message}"
+                : string.Empty;
+            SessionError = $"onnx_init_failed ({ex.GetType().Name}): {ex.Message}{inner}";
             _session?.Dispose();
             _session = null;
         }
@@ -157,7 +190,7 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
                     nowUtc,
                     0.0,
                     ClassifierStatus.ModelUnavailable,
-                    Verification.ReasonCode));
+                    StatusReason));
             }
 
             tensorData = ImagePreprocessor.PreprocessToFloatTensor(
@@ -211,7 +244,7 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
                 clamped,
                 ClassifierStatus.Ok));
         }
-        catch
+        catch (Exception ex)
         {
             return Task.FromResult(new InferenceScore(
                 frame.Metadata.FrameId,
@@ -220,7 +253,7 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
                 nowUtc,
                 0.0,
                 ClassifierStatus.Error,
-                "onnx_inference_error_fail_closed"));
+                $"onnx_inference_error ({ex.GetType().Name}): {ex.Message}"));
         }
         finally
         {

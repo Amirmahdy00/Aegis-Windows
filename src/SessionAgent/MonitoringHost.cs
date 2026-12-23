@@ -8,10 +8,12 @@ public sealed record MonitoringSnapshot(
     DateTimeOffset LastTickUtc,
     EnforcementDecision? LastDecision,
     HealthState Health,
-    long TickCount);
+    long TickCount,
+    OrchestratorTelemetry? Telemetry = null);
 
 /// <summary>
 /// Cancellable background PeriodicTimer monitoring host wrapping SessionAgentOrchestrator.
+/// Selects processes matching registered target policies instead of blindly checking only candidates[0].
 /// Pauses capture promptly outside active schedule windows and stops cleanly on pause/exit.
 /// </summary>
 public sealed class MonitoringHost : IAsyncDisposable
@@ -106,7 +108,8 @@ public sealed class MonitoringHost : IAsyncDisposable
             LastTickUtc: _clock(),
             LastDecision: null,
             Health: _orchestrator.CurrentHealth,
-            TickCount: TickCount));
+            TickCount: TickCount,
+            Telemetry: _orchestrator.LastTelemetry));
     }
 
     public async Task<MonitoringSnapshot> RunTickOnceAsync(CancellationToken cancellationToken = default)
@@ -117,8 +120,25 @@ public sealed class MonitoringHost : IAsyncDisposable
 
         if (candidates.Count > 0)
         {
-            decision = await _orchestrator.TickAsync(candidates[0], nowUtc, _cadence, cancellationToken)
-                .ConfigureAwait(false);
+            var matched = _orchestrator.FindMatchingCandidates(candidates);
+            if (matched.Count > 0)
+            {
+                foreach (var target in matched)
+                {
+                    var d = await _orchestrator.TickAsync(target, nowUtc, _cadence, cancellationToken)
+                        .ConfigureAwait(false);
+                    decision = d;
+                    if (d.Action != EnforcementAction.None)
+                        break;
+                }
+            }
+            else
+            {
+                // No running process matched an enabled target policy; still tick once so schedule-inactive
+                // or target-not-matched status is surfaced accurately.
+                decision = await _orchestrator.TickAsync(candidates[0], nowUtc, _cadence, cancellationToken)
+                    .ConfigureAwait(false);
+            }
         }
 
         var count = Interlocked.Increment(ref _tickCount);
@@ -127,7 +147,8 @@ public sealed class MonitoringHost : IAsyncDisposable
             LastTickUtc: nowUtc,
             LastDecision: decision,
             Health: _orchestrator.CurrentHealth,
-            TickCount: count);
+            TickCount: count,
+            Telemetry: _orchestrator.LastTelemetry);
 
         SnapshotUpdated?.Invoke(snapshot);
         return snapshot;

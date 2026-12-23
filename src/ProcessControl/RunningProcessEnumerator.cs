@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Security.Cryptography.X509Certificates;
 using Aegis.SharedContracts;
 
 namespace Aegis.ProcessControl;
@@ -11,6 +12,7 @@ public interface IProcessEnumerator
 
 /// <summary>
 /// Read-only enumerator of running processes returning strong ProcessInstanceId metadata.
+/// Performs best-effort Authenticode signer thumbprint inspection on Windows.
 /// Gracefully skips elevated, protected, or exited processes without failing.
 /// </summary>
 public sealed class RunningProcessEnumerator : IProcessEnumerator
@@ -40,7 +42,8 @@ public sealed class RunningProcessEnumerator : IProcessEnumerator
                     continue;
 
                 var normalized = path.Trim().Replace('/', '\\').TrimEnd('\\').ToUpperInvariant();
-                results.Add(new ProcessInstanceId(pid, new DateTimeOffset(startTimeUtc, TimeSpan.Zero), normalized));
+                var signerThumbprint = TryReadSignerThumbprint(path);
+                results.Add(new ProcessInstanceId(pid, new DateTimeOffset(startTimeUtc, TimeSpan.Zero), normalized, signerThumbprint));
             }
             catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or UnauthorizedAccessException or NotSupportedException)
             {
@@ -53,5 +56,26 @@ public sealed class RunningProcessEnumerator : IProcessEnumerator
         }
 
         return results.OrderBy(p => p.ProcessId).ToList();
+    }
+
+    public static string? TryReadSignerThumbprint(string executablePath)
+    {
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(executablePath))
+            return null;
+
+        try
+        {
+#pragma warning disable SYSLIB0057
+            using var cert = X509Certificate.CreateFromSignedFile(executablePath);
+#pragma warning restore SYSLIB0057
+            using var cert2 = new X509Certificate2(cert);
+            return string.IsNullOrWhiteSpace(cert2.Thumbprint)
+                ? null
+                : cert2.Thumbprint.Trim().ToUpperInvariant();
+        }
+        catch
+        {
+            return null;
+        }
     }
 }

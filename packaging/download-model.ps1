@@ -19,8 +19,13 @@ New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 Write-Host "Downloading Falconsai/nsfw_image_detection ONNX INT8 (~83.3 MB, Apache-2.0) to $modelFile..."
 Invoke-WebRequest -Uri $modelUrl -OutFile $modelFile -UseBasicParsing
 
+$fileInfo = Get-Item -Path $modelFile
+if ($fileInfo.Length -lt 1000000) {
+    throw "Downloaded model file is unexpectedly small ($($fileInfo.Length) bytes): $modelFile"
+}
+
 $hash = (Get-FileHash -Path $modelFile -Algorithm SHA256).Hash
-Write-Host "Computed SHA-256: $hash"
+Write-Host "Computed SHA-256: $hash ($($fileInfo.Length) bytes)"
 
 $isApproved = $false
 if ($Approve) {
@@ -50,12 +55,16 @@ $manifest = [ordered]@{
     downloadUrl        = $modelUrl
 }
 
-$manifest | ConvertTo-Json -Depth 4 | Set-Content -Path $manifestFile -Encoding UTF8
-Write-Host "Wrote manifest: $manifestFile (modelPath=$manifestModelPath, isApproved=$isApproved)"
+# Write UTF-8 WITHOUT BOM so System.Text.Json works cleanly across Windows PowerShell 5.1 and pwsh 7+.
+$utf8NoBom = New-Object System.Text.UTF8Encoding $false
+$manifestJson = $manifest | ConvertTo-Json -Depth 4
+[System.IO.File]::WriteAllText($manifestFile, $manifestJson, $utf8NoBom)
+Write-Host "Wrote manifest (UTF-8 no BOM): $manifestFile (modelPath=$manifestModelPath, isApproved=$isApproved)"
 
 if ($UpdateConfig -and (Test-Path $configFile)) {
     $cfg = Get-Content -Path $configFile -Raw | ConvertFrom-Json
     $cfg | Add-Member -NotePropertyName ModelManifestPath -NotePropertyValue $manifestFile -Force
-    $cfg | ConvertTo-Json -Depth 6 | Set-Content -Path $configFile -Encoding UTF8
+    $cfgJson = $cfg | ConvertTo-Json -Depth 6
+    [System.IO.File]::WriteAllText($configFile, $cfgJson, $utf8NoBom)
     Write-Host "Updated ModelManifestPath in $configFile"
 }

@@ -164,12 +164,12 @@ public sealed class MainForm : Form
         if (_classifier.IsModelReady)
         {
             var sourceLabel = string.IsNullOrWhiteSpace(_config.ModelManifestPath) ? "bundled" : "configured";
-            _lblModelVerifyStatus.Text = $"Verified & Ready ({sourceLabel}: {_classifier.Verification.ReasonCode})";
+            _lblModelVerifyStatus.Text = $"Verified & Ready ({sourceLabel}: {_classifier.StatusReason})";
             _lblModelVerifyStatus.ForeColor = Color.DarkGreen;
         }
         else
         {
-            _lblModelVerifyStatus.Text = $"Fail-Closed / Unverified ({_classifier.Verification.ReasonCode})";
+            _lblModelVerifyStatus.Text = $"Fail-Closed / Unverified ({_classifier.StatusReason})";
             _lblModelVerifyStatus.ForeColor = Color.DarkRed;
         }
     }
@@ -204,8 +204,14 @@ public sealed class MainForm : Form
             Text = "Transparency & Safety Notice: Closing a target application may cause unsaved data loss. " +
                    "No cloud inference, no frame persistence, no whole-desktop fallback, and no recursive process-tree termination are enabled.",
             AutoSize = true,
+            Dock = DockStyle.Fill,
             ForeColor = Color.DarkRed,
             Padding = new Padding(0, 0, 0, 8)
+        };
+        layout.SizeChanged += (_, _) =>
+        {
+            var maxW = Math.Max(200, layout.ClientSize.Width - layout.Padding.Horizontal - 8);
+            banner.MaximumSize = new Size(maxW, 0);
         };
 
         _lblMonitoringState.AutoSize = true;
@@ -411,8 +417,14 @@ public sealed class MainForm : Form
         {
             Text = "Placeholder Defaults Notice: Thresholds and timings below are conservative untuned placeholders. Leave manifest path blank to auto-discover the bundled models\\model-manifest.json.",
             AutoSize = true,
+            Dock = DockStyle.Fill,
             ForeColor = Color.DarkOrange,
             Padding = new Padding(0, 0, 0, 10)
+        };
+        layout.SizeChanged += (_, _) =>
+        {
+            var maxW = Math.Max(200, layout.ClientSize.Width - layout.Padding.Horizontal - 8);
+            note.MaximumSize = new Size(maxW, 0);
         };
         layout.Controls.Add(note, 0, 0);
         layout.SetColumnSpan(note, 2);
@@ -640,7 +652,7 @@ public sealed class MainForm : Form
             _config.ConfirmationCountPlaceholder,
             TimeSpan.FromMilliseconds(_config.MaxFrameAgeMsPlaceholder),
             TimeSpan.FromMilliseconds(_config.GracePeriodMsPlaceholder)));
-        var controller = new ProcessController(new NoOpProcessInspector());
+        var controller = new ProcessController(new LiveProcessInspector());
 
         return new SessionAgentOrchestrator(
             schedule, registry, _captureAdapter, queue, _classifier, decisionEngine, controller, CreateAuditStore(), _windowDiscovery);
@@ -701,12 +713,7 @@ public sealed class MainForm : Form
 
                 if (snapshot.LastDecision is not null)
                 {
-                    _txtRunOutput.Text =
-                        $"Last tick: {snapshot.LastTickUtc:O}\r\n" +
-                        $"Action: {snapshot.LastDecision.Action}\r\n" +
-                        $"Reason: {snapshot.LastDecision.ReasonCode}\r\n" +
-                        $"FailClosed: {snapshot.LastDecision.FailClosed}\r\n" +
-                        $"Health: {snapshot.Health.Overall} ({snapshot.Health.StatusCode})";
+                    _txtRunOutput.Text = FormatCheckOutput("Last tick", snapshot.LastTickUtc, snapshot.LastDecision, snapshot.Health, snapshot.Telemetry);
                 }
 
                 RefreshStatus();
@@ -728,7 +735,7 @@ public sealed class MainForm : Form
         var captureName = _captureAdapter.GetType().Name;
         _lblScheduleState.Text = $"Schedule Active: {(eval.IsActive ? "YES" : "NO")} ({eval.ReasonCode}) — Window: {eval.ActiveWindowId ?? "none"}";
         _lblCaptureState.Text = $"Capture Adapter: {captureName} (Whole-desktop fallback: {_captureAdapter.AllowWholeDesktopFallback})";
-        _lblModelState.Text = $"ONNX Model Ready: {_classifier.IsModelReady} ({_classifier.Verification.ReasonCode})";
+        _lblModelState.Text = $"ONNX Model Ready: {_classifier.IsModelReady} ({_classifier.StatusReason})";
         _lblCounts.Text = $"Targets: {_config.Targets.Count} | Schedule Windows: {_config.ScheduleWindows.Count} | Config: {_configPath}";
     }
 
@@ -880,22 +887,56 @@ public sealed class MainForm : Form
             return;
         }
 
-        var last = await orchestrator.TickAsync(procs[0], nowUtc);
-        _txtRunOutput.Text =
-            $"Check completed at {nowUtc:O}\r\n" +
-            $"Action: {last.Action}\r\n" +
-            $"Reason: {last.ReasonCode}\r\n" +
-            $"FailClosed: {last.FailClosed}\r\n" +
-            $"Health: {orchestrator.CurrentHealth.Overall} ({orchestrator.CurrentHealth.StatusCode})";
+        var matched = orchestrator.FindMatchingCandidates(procs);
+        EnforcementDecision last;
+        if (matched.Count > 0)
+        {
+            last = await orchestrator.TickAsync(matched[0], nowUtc);
+            for (var i = 1; i < matched.Count && last.Action == EnforcementAction.None; i++)
+            {
+                last = await orchestrator.TickAsync(matched[i], nowUtc);
+            }
+        }
+        else
+        {
+            last = await orchestrator.TickAsync(procs[0], nowUtc);
+        }
+
+        _txtRunOutput.Text = FormatCheckOutput("Check completed at", nowUtc, last, orchestrator.CurrentHealth, orchestrator.LastTelemetry);
 
         RefreshStatus();
         RefreshAuditList();
     }
 
-    private sealed class NoOpProcessInspector : IProcessInspector
+    private static string FormatCheckOutput(
+        string prefix,
+        DateTimeOffset timestampUtc,
+        EnforcementDecision decision,
+        HealthState health,
+        OrchestratorTelemetry? telemetry)
     {
-        public ProcessInstanceId? InspectLiveInstance(int processId) => null;
-        public bool RequestGracefulClose(int processId) => false;
-        public bool TerminateSingleProcess(int processId) => false;
+        var scoreText = telemetry?.LastScore is double s
+            ? $"{s:F4} (threshold: {telemetry.Threshold:F2})"
+            : $"n/a (threshold: {telemetry?.Threshold.ToString("F2") ?? "n/a"})";
+        var confirmText = telemetry is not null
+            ? $"{telemetry.ConsecutivePositives}/{telemetry.ConfirmationCount}"
+            : "0/0";
+        var targetText = telemetry?.MatchedPolicyId is not null
+            ? $"{telemetry.MatchedPolicyId} (PID {telemetry.MatchedProcessId?.ToString() ?? "?"}) — {telemetry.EnforcementMode}"
+            : "none";
+        var captureText = telemetry?.CaptureStatus ?? "unknown";
+        var modelErrLine = !string.IsNullOrWhiteSpace(telemetry?.ClassifierError)
+            ? $"\r\nClassifier Detail: {telemetry.ClassifierError}"
+            : string.Empty;
+
+        return
+            $"{prefix} {timestampUtc:O}\r\n" +
+            $"Target: {targetText}\r\n" +
+            $"Capture: {captureText}\r\n" +
+            $"Score: {scoreText} | Confirmations: {confirmText}\r\n" +
+            $"Action: {decision.Action}\r\n" +
+            $"Reason: {telemetry?.DecisionReason ?? decision.ReasonCode}\r\n" +
+            $"FailClosed: {decision.FailClosed}\r\n" +
+            $"Health: {health.Overall} ({health.StatusCode}){modelErrLine}";
     }
 }

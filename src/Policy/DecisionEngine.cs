@@ -33,6 +33,9 @@ public sealed class DecisionEngine
 
     public ProcessInstanceId? BoundInstance => _boundInstance;
     public int ConsecutivePositives => _consecutivePositives;
+    public double PositiveThreshold => _config.PositiveThreshold;
+    public int ConfirmationCount => _config.ConfirmationCount;
+    public bool DefaultAllowSingleProcessTermination => _config.AllowSingleProcessTermination;
 
     public void Reset()
     {
@@ -46,7 +49,8 @@ public sealed class DecisionEngine
         InferenceScore score,
         bool scheduleActive,
         DateTimeOffset nowUtc,
-        bool requireSignerMatch = false)
+        bool requireSignerMatch = false,
+        bool? allowSingleProcessTerminationOverride = null)
     {
         ArgumentNullException.ThrowIfNull(score);
 
@@ -108,7 +112,8 @@ public sealed class DecisionEngine
             return new EnforcementDecision(EnforcementAction.None, _boundInstance, "grace_period_active", nowUtc);
         }
 
-        var action = _config.AllowSingleProcessTermination
+        var allowTerminate = allowSingleProcessTerminationOverride ?? _config.AllowSingleProcessTermination;
+        var action = allowTerminate
             ? EnforcementAction.TerminateSingleProcess
             : EnforcementAction.RequestGracefulClose;
 

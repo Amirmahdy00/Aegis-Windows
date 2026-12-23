@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Diagnostics;
 using Aegis.SharedContracts;
 
 namespace Aegis.ProcessControl;
@@ -21,6 +23,79 @@ public interface IProcessController
         EnforcementAction action,
         bool requireSignerMatch,
         bool allowSingleProcessTermination);
+}
+
+/// <summary>
+/// Live Windows process inspector enforcing strict single-process actions only.
+/// Never performs recursive process-tree termination.
+/// </summary>
+public sealed class LiveProcessInspector : IProcessInspector
+{
+    public ProcessInstanceId? InspectLiveInstance(int processId)
+    {
+        if (processId <= 0)
+            return null;
+
+        try
+        {
+            using var proc = Process.GetProcessById(processId);
+            if (proc.HasExited)
+                return null;
+
+            var startTimeUtc = proc.StartTime.ToUniversalTime();
+            var path = proc.MainModule?.FileName;
+            if (string.IsNullOrWhiteSpace(path))
+                return null;
+
+            var normalized = path.Trim().Replace('/', '\\').TrimEnd('\\').ToUpperInvariant();
+            var signerThumbprint = RunningProcessEnumerator.TryReadSignerThumbprint(path);
+            return new ProcessInstanceId(proc.Id, new DateTimeOffset(startTimeUtc, TimeSpan.Zero), normalized, signerThumbprint);
+        }
+        catch (Exception ex) when (ex is ArgumentException or Win32Exception or InvalidOperationException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return null;
+        }
+    }
+
+    public bool RequestGracefulClose(int processId)
+    {
+        if (processId <= 0)
+            return false;
+
+        try
+        {
+            using var proc = Process.GetProcessById(processId);
+            if (proc.HasExited)
+                return false;
+
+            return proc.CloseMainWindow();
+        }
+        catch (Exception ex) when (ex is ArgumentException or Win32Exception or InvalidOperationException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    public bool TerminateSingleProcess(int processId)
+    {
+        if (processId <= 0)
+            return false;
+
+        try
+        {
+            using var proc = Process.GetProcessById(processId);
+            if (proc.HasExited)
+                return false;
+
+            // Explicitly single-process only; recursive process-tree kill is prohibited by design.
+            proc.Kill(entireProcessTree: false);
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or Win32Exception or InvalidOperationException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
 }
 
 /// <summary>
