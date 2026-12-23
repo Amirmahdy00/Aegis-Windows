@@ -15,8 +15,7 @@ public sealed class MainForm : Form
     private readonly JsonConfigStore _configStore;
     private readonly RunningProcessEnumerator _processEnumerator = new();
     private readonly Win32WindowDiscovery _windowDiscovery = new();
-    private readonly WindowsGraphicsCaptureAdapterStub _captureStub = new();
-    private readonly FailClosedUnverifiedClassifier _classifier = new();
+    private readonly IWindowCaptureAdapter _captureAdapter;
 
     private readonly NotifyIcon _trayIcon;
     private readonly Label _lblScheduleState = new();
@@ -45,13 +44,17 @@ public sealed class MainForm : Form
     private readonly NumericUpDown _numGraceMs = new();
     private readonly NumericUpDown _numMaxFrameAgeMs = new();
     private readonly NumericUpDown _numQueueCapacity = new();
+    private readonly NumericUpDown _numCpuThreads = new();
     private readonly NumericUpDown _numRetentionDays = new();
     private readonly NumericUpDown _numMaxAuditEntries = new();
+    private readonly TextBox _txtModelManifestPath = new();
+    private readonly Label _lblModelVerifyStatus = new();
 
     private readonly ListView _lvAudit = new();
 
     private AegisUserConfig _config = AegisUserConfig.CreateConservativeDefaults();
     private IReadOnlyList<ProcessInstanceId> _lastRunning = Array.Empty<ProcessInstanceId>();
+    private OnnxContentClassifier _classifier;
     private MonitoringHost? _monitoringHost;
 
     public MainForm(string configPath, string auditPath)
@@ -59,10 +62,14 @@ public sealed class MainForm : Form
         _configPath = configPath;
         _auditPath = auditPath;
         _configStore = new JsonConfigStore(configPath);
+        _captureAdapter = OperatingSystem.IsWindows()
+            ? new Win32WindowCaptureAdapter(_windowDiscovery)
+            : new WindowsGraphicsCaptureAdapterStub();
+        _classifier = new OnnxContentClassifier(null);
 
         Text = "Aegis-Windows (Stage A v1 — Fail-Closed)";
-        Size = new Size(940, 660);
-        MinimumSize = new Size(800, 540);
+        Size = new Size(960, 690);
+        MinimumSize = new Size(820, 560);
         StartPosition = FormStartPosition.CenterScreen;
 
         var tabs = new TabControl { Dock = DockStyle.Fill };
@@ -93,6 +100,7 @@ public sealed class MainForm : Form
                 await _monitoringHost.DisposeAsync();
                 _monitoringHost = null;
             }
+            _classifier.Dispose();
         };
 
         FormClosed += (_, _) =>
@@ -102,12 +110,23 @@ public sealed class MainForm : Form
         };
 
         LoadConfigSafe();
+        ReloadClassifier();
         LoadSettingsControls();
         RefreshStatus();
         RefreshRunningProcesses();
         RefreshTargetsList();
         RefreshWindowsList();
         RefreshAuditList();
+    }
+
+    private void ReloadClassifier()
+    {
+        _classifier.Dispose();
+        _classifier = OnnxContentClassifier.FromManifestFile(_config.ModelManifestPath, _config.CpuThreadLimitPlaceholder);
+        _lblModelVerifyStatus.Text = _classifier.IsModelReady
+            ? $"Verified & Ready ({_classifier.Verification.ReasonCode})"
+            : $"Fail-Closed / Unverified ({_classifier.Verification.ReasonCode})";
+        _lblModelVerifyStatus.ForeColor = _classifier.IsModelReady ? Color.DarkGreen : Color.DarkRed;
     }
 
     private void ShowAndActivate()
@@ -137,9 +156,8 @@ public sealed class MainForm : Form
 
         var banner = new Label
         {
-            Text = "Transparency & Safety Notice: Aegis-Windows is in Stage A Fail-Closed mode. " +
-                   "Closing a target application may cause unsaved data loss. No cloud inference, no frame persistence, " +
-                   "no whole-desktop fallback, and no recursive process-tree termination are enabled.",
+            Text = "Transparency & Safety Notice: Closing a target application may cause unsaved data loss. " +
+                   "No cloud inference, no frame persistence, no whole-desktop fallback, and no recursive process-tree termination are enabled.",
             AutoSize = true,
             ForeColor = Color.DarkRed,
             Padding = new Padding(0, 0, 0, 8)
@@ -204,7 +222,7 @@ public sealed class MainForm : Form
         var split = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal, SplitterDistance = 260 };
 
         var topPanel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(8) };
-        var topHeader = new Label { Text = "Accessible Running Processes (Select one to add as an explicit target)", Dock = DockStyle.Top, Height = 22 };
+        var topHeader = new Label { Text = "Accessible Running Processes (or use 'Choose App (.exe)' for installed apps)", Dock = DockStyle.Top, Height = 22 };
 
         _lvRunning.Dock = DockStyle.Fill;
         _lvRunning.View = View.Details;
@@ -213,13 +231,17 @@ public sealed class MainForm : Form
         _lvRunning.Columns.Add("Created (UTC)", 190);
         _lvRunning.Columns.Add("Normalized Executable Path", 560);
 
-        var topControls = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 38, Padding = new Padding(0, 6, 0, 0) };
+        var topControls = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 40, Padding = new Padding(0, 6, 0, 0) };
         var btnRefreshProc = new Button { Text = "Refresh Processes", AutoSize = true };
         btnRefreshProc.Click += (_, _) => RefreshRunningProcesses();
 
+        var btnChooseExe = new Button { Text = "Choose App (.exe)...", AutoSize = true };
+        btnChooseExe.Click += (_, _) => ChooseAppExecutable();
+
         topControls.Controls.Add(btnRefreshProc);
-        topControls.Controls.Add(new Label { Text = "Optional Signer Thumbprint:", AutoSize = true, Padding = new Padding(10, 6, 0, 0) });
-        _txtSigner.Width = 170;
+        topControls.Controls.Add(btnChooseExe);
+        topControls.Controls.Add(new Label { Text = "Optional Signer:", AutoSize = true, Padding = new Padding(8, 6, 0, 0) });
+        _txtSigner.Width = 140;
         topControls.Controls.Add(_txtSigner);
 
         _chkAllowTerminate.Text = "Allow single-process terminate (opt-in)";
@@ -244,7 +266,7 @@ public sealed class MainForm : Form
         _lvTargets.FullRowSelect = true;
         _lvTargets.Columns.Add("Policy ID", 120);
         _lvTargets.Columns.Add("Label", 140);
-        _lvTargets.Columns.Add("Normalized Path", 360);
+        _lvTargets.Columns.Add("Normalized Path", 380);
         _lvTargets.Columns.Add("Signer", 120);
         _lvTargets.Columns.Add("Single-Terminate", 110);
 
@@ -336,7 +358,7 @@ public sealed class MainForm : Form
     private TabPage BuildSettingsTab()
     {
         var page = new TabPage("Settings");
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14), ColumnCount = 2, RowCount = 9 };
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14), ColumnCount = 2, RowCount = 12 };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 290));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
@@ -369,6 +391,9 @@ public sealed class MainForm : Form
         _numQueueCapacity.Minimum = 1;
         _numQueueCapacity.Maximum = 32;
 
+        _numCpuThreads.Minimum = 1;
+        _numCpuThreads.Maximum = 16;
+
         _numRetentionDays.Minimum = 1;
         _numRetentionDays.Maximum = 365;
 
@@ -381,12 +406,26 @@ public sealed class MainForm : Form
         AddSettingRow(layout, 3, "Grace Period (ms, placeholder):", _numGraceMs);
         AddSettingRow(layout, 4, "Max Frame Age (ms, placeholder):", _numMaxFrameAgeMs);
         AddSettingRow(layout, 5, "Bounded Queue Capacity (drop-oldest):", _numQueueCapacity);
-        AddSettingRow(layout, 6, "Audit Retention (days):", _numRetentionDays);
-        AddSettingRow(layout, 7, "Audit Max Entries:", _numMaxAuditEntries);
+        AddSettingRow(layout, 6, "ONNX CPU Thread Limit:", _numCpuThreads);
+        AddSettingRow(layout, 7, "Audit Retention (days):", _numRetentionDays);
+        AddSettingRow(layout, 8, "Audit Max Entries:", _numMaxAuditEntries);
 
-        var btnSave = new Button { Text = "Save Settings", AutoSize = true };
+        var manifestPanel = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight };
+        _txtModelManifestPath.Width = 340;
+        var btnBrowseManifest = new Button { Text = "Browse...", AutoSize = true };
+        btnBrowseManifest.Click += (_, _) => BrowseModelManifest();
+        manifestPanel.Controls.Add(_txtModelManifestPath);
+        manifestPanel.Controls.Add(btnBrowseManifest);
+        layout.Controls.Add(new Label { Text = "Local Model Manifest (.json):", AutoSize = true, Anchor = AnchorStyles.Left, Padding = new Padding(0, 6, 0, 6) }, 0, 9);
+        layout.Controls.Add(manifestPanel, 1, 9);
+
+        _lblModelVerifyStatus.AutoSize = true;
+        layout.Controls.Add(new Label { Text = "Model Verification Status:", AutoSize = true, Anchor = AnchorStyles.Left, Padding = new Padding(0, 6, 0, 6) }, 0, 10);
+        layout.Controls.Add(_lblModelVerifyStatus, 1, 10);
+
+        var btnSave = new Button { Text = "Save Settings & Re-Verify Model", AutoSize = true };
         btnSave.Click += (_, _) => SaveSettings();
-        layout.Controls.Add(btnSave, 1, 8);
+        layout.Controls.Add(btnSave, 1, 11);
 
         page.Controls.Add(layout);
         return page;
@@ -399,6 +438,56 @@ public sealed class MainForm : Form
         table.Controls.Add(input, 1, row);
     }
 
+    private void BrowseModelManifest()
+    {
+        using var dialog = new OpenFileDialog
+        {
+            Title = "Select Approved Local model-manifest.json",
+            Filter = "JSON Files (*.json)|*.json|All Files (*.*)|*.*",
+            CheckFileExists = true
+        };
+        if (dialog.ShowDialog(this) == DialogResult.OK)
+        {
+            _txtModelManifestPath.Text = dialog.FileName;
+        }
+    }
+
+    private void ChooseAppExecutable()
+    {
+        using var dialog = new OpenFileDialog
+        {
+            Title = "Choose Application Executable (.exe)",
+            Filter = "Executable Files (*.exe)|*.exe|All Files (*.*)|*.*",
+            CheckFileExists = true
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK || string.IsNullOrWhiteSpace(dialog.FileName))
+            return;
+
+        if (_chkAllowTerminate.Checked && !ConfirmSingleProcessTerminate())
+            return;
+
+        var normalized = TargetRegistry.NormalizePath(dialog.FileName);
+        var fileName = Path.GetFileNameWithoutExtension(normalized);
+        var id = $"{fileName.ToLowerInvariant()}-file";
+        var signer = string.IsNullOrWhiteSpace(_txtSigner.Text) ? null : _txtSigner.Text.Trim();
+        var policy = new TargetPolicy(id, fileName, normalized, signer, Enabled: true, AllowSingleProcessTermination: _chkAllowTerminate.Checked);
+
+        _config = _configStore.AddOrUpdateTarget(_config, policy);
+        RefreshTargetsList();
+        RefreshStatus();
+    }
+
+    private bool ConfirmSingleProcessTerminate()
+    {
+        var confirm = MessageBox.Show(
+            "Opting into single-process termination can cause unsaved data loss if enforcement triggers. " +
+            "Recursive process-tree kill is NEVER performed. Continue?",
+            "Confirm Single-Process Termination Opt-In",
+            MessageBoxButtons.YesNo,
+            MessageBoxIcon.Warning);
+        return confirm == DialogResult.Yes;
+    }
+
     private void LoadSettingsControls()
     {
         _numThreshold.Value = Math.Clamp((decimal)_config.PositiveThresholdPlaceholder, _numThreshold.Minimum, _numThreshold.Maximum);
@@ -406,12 +495,15 @@ public sealed class MainForm : Form
         _numGraceMs.Value = Math.Clamp(_config.GracePeriodMsPlaceholder, (int)_numGraceMs.Minimum, (int)_numGraceMs.Maximum);
         _numMaxFrameAgeMs.Value = Math.Clamp(_config.MaxFrameAgeMsPlaceholder, (int)_numMaxFrameAgeMs.Minimum, (int)_numMaxFrameAgeMs.Maximum);
         _numQueueCapacity.Value = Math.Clamp(_config.QueueCapacityPlaceholder, (int)_numQueueCapacity.Minimum, (int)_numQueueCapacity.Maximum);
+        _numCpuThreads.Value = Math.Clamp(_config.CpuThreadLimitPlaceholder, (int)_numCpuThreads.Minimum, (int)_numCpuThreads.Maximum);
         _numRetentionDays.Value = Math.Clamp(_config.AuditRetentionDaysPlaceholder, (int)_numRetentionDays.Minimum, (int)_numRetentionDays.Maximum);
         _numMaxAuditEntries.Value = Math.Clamp(_config.AuditMaxEntriesPlaceholder, (int)_numMaxAuditEntries.Minimum, (int)_numMaxAuditEntries.Maximum);
+        _txtModelManifestPath.Text = _config.ModelManifestPath ?? string.Empty;
     }
 
     private void SaveSettings()
     {
+        var manifestPath = string.IsNullOrWhiteSpace(_txtModelManifestPath.Text) ? null : _txtModelManifestPath.Text.Trim();
         var updated = _config with
         {
             PositiveThresholdPlaceholder = (double)_numThreshold.Value,
@@ -419,8 +511,10 @@ public sealed class MainForm : Form
             GracePeriodMsPlaceholder = (int)_numGraceMs.Value,
             MaxFrameAgeMsPlaceholder = (int)_numMaxFrameAgeMs.Value,
             QueueCapacityPlaceholder = (int)_numQueueCapacity.Value,
+            CpuThreadLimitPlaceholder = (int)_numCpuThreads.Value,
             AuditRetentionDaysPlaceholder = (int)_numRetentionDays.Value,
-            AuditMaxEntriesPlaceholder = (int)_numMaxAuditEntries.Value
+            AuditMaxEntriesPlaceholder = (int)_numMaxAuditEntries.Value,
+            ModelManifestPath = manifestPath
         };
 
         var error = JsonConfigStore.Validate(updated);
@@ -432,7 +526,9 @@ public sealed class MainForm : Form
 
         _configStore.Save(updated);
         _config = updated;
-        MessageBox.Show("Settings saved cleanly to config.json.", "Aegis-Windows", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        ReloadClassifier();
+        RefreshStatus();
+        MessageBox.Show("Settings saved and model verification updated.", "Aegis-Windows", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     private TabPage BuildAuditTab()
@@ -490,7 +586,7 @@ public sealed class MainForm : Form
         var controller = new ProcessController(new NoOpProcessInspector());
 
         return new SessionAgentOrchestrator(
-            schedule, registry, _captureStub, queue, _classifier, decisionEngine, controller, CreateAuditStore(), _windowDiscovery);
+            schedule, registry, _captureAdapter, queue, _classifier, decisionEngine, controller, CreateAuditStore(), _windowDiscovery);
     }
 
     private void StartMonitoring()
@@ -504,8 +600,8 @@ public sealed class MainForm : Form
 
         _btnStart.Enabled = false;
         _btnPause.Enabled = true;
-        _lblMonitoringState.Text = "Monitoring Loop: Active (Fail-Closed)";
-        _trayIcon.Text = "Aegis-Windows (Active — Fail-Closed)";
+        _lblMonitoringState.Text = _classifier.IsModelReady ? "Monitoring Loop: Active" : "Monitoring Loop: Active (Fail-Closed)";
+        _trayIcon.Text = _classifier.IsModelReady ? "Aegis-Windows (Active)" : "Aegis-Windows (Active — Fail-Closed)";
     }
 
     private async Task PauseMonitoringAsync()
@@ -529,9 +625,7 @@ public sealed class MainForm : Form
 
         BeginInvoke(() =>
         {
-            var statusLabel = snapshot.IsRunning
-                ? $"Active-{snapshot.Health.Overall}"
-                : "Inactive";
+            var statusLabel = snapshot.IsRunning ? $"Active-{snapshot.Health.Overall}" : "Inactive";
             _lblMonitoringState.Text = $"Monitoring Loop: {statusLabel} (Ticks: {snapshot.TickCount})";
             _trayIcon.Text = $"Aegis-Windows ({statusLabel})".Length <= 63
                 ? $"Aegis-Windows ({statusLabel})"
@@ -558,9 +652,10 @@ public sealed class MainForm : Form
         engine.SetWindows(_config.ScheduleWindows.Select(w => w.ToDomainWindow()));
         var eval = engine.Evaluate(DateTimeOffset.UtcNow);
 
+        var captureName = _captureAdapter.GetType().Name;
         _lblScheduleState.Text = $"Schedule Active: {(eval.IsActive ? "YES" : "NO")} ({eval.ReasonCode}) — Window: {eval.ActiveWindowId ?? "none"}";
-        _lblCaptureState.Text = $"Capture Adapter: WindowsGraphicsCaptureAdapterStub (Whole-desktop fallback: {_captureStub.AllowWholeDesktopFallback}) — Not yet validated on live WGC";
-        _lblModelState.Text = $"ONNX Model Ready: {_classifier.IsModelReady} (Fail-Closed: no verified local model configured)";
+        _lblCaptureState.Text = $"Capture Adapter: {captureName} (Whole-desktop fallback: {_captureAdapter.AllowWholeDesktopFallback})";
+        _lblModelState.Text = $"ONNX Model Ready: {_classifier.IsModelReady} ({_classifier.Verification.ReasonCode})";
         _lblCounts.Text = $"Targets: {_config.Targets.Count} | Schedule Windows: {_config.ScheduleWindows.Count} | Config: {_configPath}";
     }
 
@@ -605,17 +700,8 @@ public sealed class MainForm : Form
             return;
         }
 
-        if (_chkAllowTerminate.Checked)
-        {
-            var confirm = MessageBox.Show(
-                "Opting into single-process termination can cause unsaved data loss if enforcement triggers. " +
-                "Recursive process-tree kill is NEVER performed. Continue?",
-                "Confirm Single-Process Termination Opt-In",
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Warning);
-            if (confirm != DialogResult.Yes)
-                return;
-        }
+        if (_chkAllowTerminate.Checked && !ConfirmSingleProcessTerminate())
+            return;
 
         var fileName = Path.GetFileNameWithoutExtension(proc.NormalizedPath);
         var id = $"{fileName.ToLowerInvariant()}-{proc.ProcessId}";
