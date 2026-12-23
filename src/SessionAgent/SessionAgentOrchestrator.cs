@@ -9,8 +9,9 @@ namespace Aegis.SessionAgent;
 
 /// <summary>
 /// Per-user session orchestrator tying together schedule state, target validation,
-/// window-specific capture, bounded drop-oldest queue, fail-closed inference,
-/// stateful decision engine, handle-revalidated process control, and metadata-only audit logging.
+/// optional read-only window discovery, window-specific capture, bounded drop-oldest queue,
+/// fail-closed inference, stateful decision engine, handle-revalidated process control,
+/// and metadata-only audit logging.
 /// </summary>
 public sealed class SessionAgentOrchestrator
 {
@@ -22,6 +23,7 @@ public sealed class SessionAgentOrchestrator
     private readonly DecisionEngine _decisionEngine;
     private readonly IProcessController _processController;
     private readonly IAuditStore _auditStore;
+    private readonly IWindowDiscovery? _windowDiscovery;
 
     private bool _lastScheduleActive;
 
@@ -33,7 +35,8 @@ public sealed class SessionAgentOrchestrator
         IContentClassifier classifier,
         DecisionEngine decisionEngine,
         IProcessController processController,
-        IAuditStore auditStore)
+        IAuditStore auditStore,
+        IWindowDiscovery? windowDiscovery = null)
     {
         _scheduleEngine = scheduleEngine;
         _targetRegistry = targetRegistry;
@@ -43,6 +46,7 @@ public sealed class SessionAgentOrchestrator
         _decisionEngine = decisionEngine;
         _processController = processController;
         _auditStore = auditStore;
+        _windowDiscovery = windowDiscovery;
     }
 
     public HealthState CurrentHealth { get; private set; } = new(
@@ -94,6 +98,21 @@ public sealed class SessionAgentOrchestrator
         {
             _auditStore.Append(new AuditEvent(Guid.NewGuid(), nowUtc, AuditEventType.TargetRejected, match.ReasonCode, ProcessId: candidateInstance.ProcessId));
             return new EnforcementDecision(EnforcementAction.None, null, match.ReasonCode, nowUtc, FailClosed: true);
+        }
+
+        if (_windowDiscovery is not null)
+        {
+            var windows = _windowDiscovery.EnumerateWindowsForProcess(candidateInstance.ProcessId);
+            var hasInspectableWindow = windows.Any(w => w.IsVisible && !w.IsMinimized);
+            if (!hasInspectableWindow)
+            {
+                var reason = windows.Count == 0
+                    ? "not_inspectable_no_window"
+                    : "not_inspectable_minimized_or_hidden";
+                _auditStore.Append(new AuditEvent(Guid.NewGuid(), nowUtc, AuditEventType.CaptureNotInspectable, reason, match.MatchedPolicy.PolicyId, candidateInstance.ProcessId));
+                UpdateHealth(ComponentHealth.DegradedFailClosed, true, _classifier.IsModelReady, false, reason, nowUtc);
+                return new EnforcementDecision(EnforcementAction.None, null, reason, nowUtc, FailClosed: true);
+            }
         }
 
         if (!_classifier.IsModelReady)
@@ -154,6 +173,14 @@ public sealed class SessionAgentOrchestrator
 
         UpdateHealth(ComponentHealth.Healthy, true, true, true, decision.ReasonCode, nowUtc);
         return decision;
+    }
+
+    public void StopCapture()
+    {
+        _captureAdapter.Stop();
+        _queue.Clear();
+        _decisionEngine.Reset();
+        UpdateHealth(ComponentHealth.Stopped, false, _classifier.IsModelReady, false, "stopped", DateTimeOffset.UtcNow);
     }
 
     private void UpdateHealth(ComponentHealth overall, bool schedActive, bool modelReady, bool inspectable, string statusCode, DateTimeOffset nowUtc)

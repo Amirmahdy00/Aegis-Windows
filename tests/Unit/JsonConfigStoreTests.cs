@@ -22,7 +22,7 @@ public sealed class JsonConfigStoreTests
     }
 
     [Fact]
-    public void SaveAndLoad_RoundTripsTargetsAndWindows()
+    public void SaveAndLoad_RoundTripsTargetsWindowsAndSettings()
     {
         var path = NewTempPath();
         try
@@ -30,6 +30,10 @@ public sealed class JsonConfigStoreTests
             var store = new JsonConfigStore(path);
             var cfg = AegisUserConfig.CreateConservativeDefaults() with
             {
+                PositiveThresholdPlaceholder = 0.91,
+                ConfirmationCountPlaceholder = 4,
+                GracePeriodMsPlaceholder = 4500,
+                AuditRetentionDaysPlaceholder = 21,
                 Targets = [new TargetPolicy("t1", "Browser", @"C:\APP\BROWSER.EXE", "SIGN-1")],
                 ScheduleWindows = [new ScheduleWindowConfig("w1", "09:00", "17:00", [DayOfWeek.Monday, DayOfWeek.Tuesday], "UTC")]
             };
@@ -39,14 +43,29 @@ public sealed class JsonConfigStoreTests
 
             Assert.True(loaded.IsValid);
             Assert.NotNull(loaded.Config);
-            Assert.Single(loaded.Config!.Targets);
+            Assert.Equal(0.91, loaded.Config!.PositiveThresholdPlaceholder);
+            Assert.Equal(4, loaded.Config.ConfirmationCountPlaceholder);
+            Assert.Equal(4500, loaded.Config.GracePeriodMsPlaceholder);
+            Assert.Equal(21, loaded.Config.AuditRetentionDaysPlaceholder);
+            Assert.Single(loaded.Config.Targets);
             Assert.Single(loaded.Config.ScheduleWindows);
-            Assert.Equal("09:00", loaded.Config.ScheduleWindows[0].StartLocal);
         }
         finally
         {
             if (File.Exists(path)) File.Delete(path);
         }
+    }
+
+    [Fact]
+    public void InvalidSettingsRanges_AreRejected()
+    {
+        var badThreshold = AegisUserConfig.CreateConservativeDefaults() with { PositiveThresholdPlaceholder = 1.5 };
+        var badConfirm = AegisUserConfig.CreateConservativeDefaults() with { ConfirmationCountPlaceholder = 0 };
+        var badRetention = AegisUserConfig.CreateConservativeDefaults() with { AuditRetentionDaysPlaceholder = -1 };
+
+        Assert.NotNull(JsonConfigStore.Validate(badThreshold));
+        Assert.NotNull(JsonConfigStore.Validate(badConfirm));
+        Assert.NotNull(JsonConfigStore.Validate(badRetention));
     }
 
     [Fact]

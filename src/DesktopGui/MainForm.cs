@@ -14,6 +14,7 @@ public sealed class MainForm : Form
     private readonly string _auditPath;
     private readonly JsonConfigStore _configStore;
     private readonly RunningProcessEnumerator _processEnumerator = new();
+    private readonly Win32WindowDiscovery _windowDiscovery = new();
     private readonly WindowsGraphicsCaptureAdapterStub _captureStub = new();
     private readonly FailClosedUnverifiedClassifier _classifier = new();
 
@@ -22,6 +23,9 @@ public sealed class MainForm : Form
     private readonly Label _lblCaptureState = new();
     private readonly Label _lblModelState = new();
     private readonly Label _lblCounts = new();
+    private readonly Label _lblMonitoringState = new();
+    private readonly Button _btnStart = new();
+    private readonly Button _btnPause = new();
     private readonly TextBox _txtRunOutput = new();
 
     private readonly ListView _lvRunning = new();
@@ -36,10 +40,19 @@ public sealed class MainForm : Form
     private readonly TextBox _txtTimeZone = new();
     private readonly Dictionary<DayOfWeek, CheckBox> _dayCheckboxes = new();
 
+    private readonly NumericUpDown _numThreshold = new();
+    private readonly NumericUpDown _numConfirmCount = new();
+    private readonly NumericUpDown _numGraceMs = new();
+    private readonly NumericUpDown _numMaxFrameAgeMs = new();
+    private readonly NumericUpDown _numQueueCapacity = new();
+    private readonly NumericUpDown _numRetentionDays = new();
+    private readonly NumericUpDown _numMaxAuditEntries = new();
+
     private readonly ListView _lvAudit = new();
 
     private AegisUserConfig _config = AegisUserConfig.CreateConservativeDefaults();
     private IReadOnlyList<ProcessInstanceId> _lastRunning = Array.Empty<ProcessInstanceId>();
+    private MonitoringHost? _monitoringHost;
 
     public MainForm(string configPath, string auditPath)
     {
@@ -48,14 +61,15 @@ public sealed class MainForm : Form
         _configStore = new JsonConfigStore(configPath);
 
         Text = "Aegis-Windows (Stage A v1 — Fail-Closed)";
-        Size = new Size(920, 640);
-        MinimumSize = new Size(780, 520);
+        Size = new Size(940, 660);
+        MinimumSize = new Size(800, 540);
         StartPosition = FormStartPosition.CenterScreen;
 
         var tabs = new TabControl { Dock = DockStyle.Fill };
         tabs.TabPages.Add(BuildStatusTab());
         tabs.TabPages.Add(BuildTargetsTab());
         tabs.TabPages.Add(BuildScheduleTab());
+        tabs.TabPages.Add(BuildSettingsTab());
         tabs.TabPages.Add(BuildAuditTab());
         Controls.Add(tabs);
 
@@ -66,11 +80,20 @@ public sealed class MainForm : Form
         _trayIcon = new NotifyIcon
         {
             Icon = SystemIcons.Shield,
-            Text = "Aegis-Windows (Fail-Closed: model unverified)",
+            Text = "Aegis-Windows (Inactive — Fail-Closed)",
             ContextMenuStrip = trayMenu,
             Visible = true
         };
         _trayIcon.DoubleClick += (_, _) => ShowAndActivate();
+
+        FormClosing += async (_, _) =>
+        {
+            if (_monitoringHost is not null)
+            {
+                await _monitoringHost.DisposeAsync();
+                _monitoringHost = null;
+            }
+        };
 
         FormClosed += (_, _) =>
         {
@@ -79,6 +102,7 @@ public sealed class MainForm : Form
         };
 
         LoadConfigSafe();
+        LoadSettingsControls();
         RefreshStatus();
         RefreshRunningProcesses();
         RefreshTargetsList();
@@ -109,31 +133,46 @@ public sealed class MainForm : Form
     private TabPage BuildStatusTab()
     {
         var page = new TabPage("Status & Health");
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(12), RowCount = 7, ColumnCount = 1 };
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(12), RowCount = 8, ColumnCount = 1 };
 
         var banner = new Label
         {
-            Text = "Transparency & Safety Notice: Aegis-Windows is currently in Stage A Fail-Closed mode. " +
+            Text = "Transparency & Safety Notice: Aegis-Windows is in Stage A Fail-Closed mode. " +
                    "Closing a target application may cause unsaved data loss. No cloud inference, no frame persistence, " +
                    "no whole-desktop fallback, and no recursive process-tree termination are enabled.",
             AutoSize = true,
             ForeColor = Color.DarkRed,
-            Padding = new Padding(0, 0, 0, 10)
+            Padding = new Padding(0, 0, 0, 8)
         };
 
+        _lblMonitoringState.AutoSize = true;
+        _lblMonitoringState.Font = new Font(Font, FontStyle.Bold);
+        _lblMonitoringState.Text = "Monitoring Loop: Inactive";
+
         _lblScheduleState.AutoSize = true;
-        _lblScheduleState.Font = new Font(Font, FontStyle.Bold);
         _lblCaptureState.AutoSize = true;
         _lblModelState.AutoSize = true;
         _lblCounts.AutoSize = true;
 
         var btnPanel = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight, Padding = new Padding(0, 8, 0, 8) };
+
+        _btnStart.Text = "Start Monitoring";
+        _btnStart.AutoSize = true;
+        _btnStart.Click += (_, _) => StartMonitoring();
+
+        _btnPause.Text = "Pause Monitoring";
+        _btnPause.AutoSize = true;
+        _btnPause.Enabled = false;
+        _btnPause.Click += async (_, _) => await PauseMonitoringAsync();
+
         var btnRefresh = new Button { Text = "Refresh Status", AutoSize = true };
         btnRefresh.Click += (_, _) => RefreshStatus();
 
         var btnRun = new Button { Text = "Run Single Check", AutoSize = true };
         btnRun.Click += async (_, _) => await RunSingleCheckAsync();
 
+        btnPanel.Controls.Add(_btnStart);
+        btnPanel.Controls.Add(_btnPause);
         btnPanel.Controls.Add(btnRefresh);
         btnPanel.Controls.Add(btnRun);
 
@@ -143,18 +182,16 @@ public sealed class MainForm : Form
         _txtRunOutput.Dock = DockStyle.Fill;
 
         layout.Controls.Add(banner, 0, 0);
-        layout.Controls.Add(_lblScheduleState, 0, 1);
-        layout.Controls.Add(_lblCaptureState, 0, 2);
-        layout.Controls.Add(_lblModelState, 0, 3);
-        layout.Controls.Add(_lblCounts, 0, 4);
-        layout.Controls.Add(btnPanel, 0, 5);
-        layout.Controls.Add(_txtRunOutput, 0, 6);
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.Controls.Add(_lblMonitoringState, 0, 1);
+        layout.Controls.Add(_lblScheduleState, 0, 2);
+        layout.Controls.Add(_lblCaptureState, 0, 3);
+        layout.Controls.Add(_lblModelState, 0, 4);
+        layout.Controls.Add(_lblCounts, 0, 5);
+        layout.Controls.Add(btnPanel, 0, 6);
+        layout.Controls.Add(_txtRunOutput, 0, 7);
+
+        for (var i = 0; i < 7; i++)
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
         page.Controls.Add(layout);
@@ -166,7 +203,6 @@ public sealed class MainForm : Form
         var page = new TabPage("Targets");
         var split = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal, SplitterDistance = 260 };
 
-        // Top: Live running processes
         var topPanel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(8) };
         var topHeader = new Label { Text = "Accessible Running Processes (Select one to add as an explicit target)", Dock = DockStyle.Top, Height = 22 };
 
@@ -200,7 +236,6 @@ public sealed class MainForm : Form
         topPanel.Controls.Add(topHeader);
         split.Panel1.Controls.Add(topPanel);
 
-        // Bottom: Saved targets
         var botPanel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(8) };
         var botHeader = new Label { Text = "Saved Target Policies (Exact identity match required; never PID-only)", Dock = DockStyle.Top, Height = 22 };
 
@@ -298,6 +333,108 @@ public sealed class MainForm : Form
         return page;
     }
 
+    private TabPage BuildSettingsTab()
+    {
+        var page = new TabPage("Settings");
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14), ColumnCount = 2, RowCount = 9 };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 290));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+        var note = new Label
+        {
+            Text = "Placeholder Defaults Notice: Thresholds and timings below are conservative untuned placeholders until a verified local ONNX model is calibrated.",
+            AutoSize = true,
+            ForeColor = Color.DarkOrange,
+            Padding = new Padding(0, 0, 0, 10)
+        };
+        layout.Controls.Add(note, 0, 0);
+        layout.SetColumnSpan(note, 2);
+
+        _numThreshold.DecimalPlaces = 2;
+        _numThreshold.Increment = 0.01M;
+        _numThreshold.Minimum = 0.05M;
+        _numThreshold.Maximum = 1.00M;
+
+        _numConfirmCount.Minimum = 1;
+        _numConfirmCount.Maximum = 20;
+
+        _numGraceMs.Minimum = 0;
+        _numGraceMs.Maximum = 60000;
+        _numGraceMs.Increment = 500;
+
+        _numMaxFrameAgeMs.Minimum = 500;
+        _numMaxFrameAgeMs.Maximum = 60000;
+        _numMaxFrameAgeMs.Increment = 500;
+
+        _numQueueCapacity.Minimum = 1;
+        _numQueueCapacity.Maximum = 32;
+
+        _numRetentionDays.Minimum = 1;
+        _numRetentionDays.Maximum = 365;
+
+        _numMaxAuditEntries.Minimum = 100;
+        _numMaxAuditEntries.Maximum = 100000;
+        _numMaxAuditEntries.Increment = 500;
+
+        AddSettingRow(layout, 1, "Positive Threshold (placeholder):", _numThreshold);
+        AddSettingRow(layout, 2, "Confirmation Count (distinct frames):", _numConfirmCount);
+        AddSettingRow(layout, 3, "Grace Period (ms, placeholder):", _numGraceMs);
+        AddSettingRow(layout, 4, "Max Frame Age (ms, placeholder):", _numMaxFrameAgeMs);
+        AddSettingRow(layout, 5, "Bounded Queue Capacity (drop-oldest):", _numQueueCapacity);
+        AddSettingRow(layout, 6, "Audit Retention (days):", _numRetentionDays);
+        AddSettingRow(layout, 7, "Audit Max Entries:", _numMaxAuditEntries);
+
+        var btnSave = new Button { Text = "Save Settings", AutoSize = true };
+        btnSave.Click += (_, _) => SaveSettings();
+        layout.Controls.Add(btnSave, 1, 8);
+
+        page.Controls.Add(layout);
+        return page;
+    }
+
+    private static void AddSettingRow(TableLayoutPanel table, int row, string labelText, Control input)
+    {
+        table.Controls.Add(new Label { Text = labelText, AutoSize = true, Anchor = AnchorStyles.Left, Padding = new Padding(0, 6, 0, 6) }, 0, row);
+        input.Width = 140;
+        table.Controls.Add(input, 1, row);
+    }
+
+    private void LoadSettingsControls()
+    {
+        _numThreshold.Value = Math.Clamp((decimal)_config.PositiveThresholdPlaceholder, _numThreshold.Minimum, _numThreshold.Maximum);
+        _numConfirmCount.Value = Math.Clamp(_config.ConfirmationCountPlaceholder, (int)_numConfirmCount.Minimum, (int)_numConfirmCount.Maximum);
+        _numGraceMs.Value = Math.Clamp(_config.GracePeriodMsPlaceholder, (int)_numGraceMs.Minimum, (int)_numGraceMs.Maximum);
+        _numMaxFrameAgeMs.Value = Math.Clamp(_config.MaxFrameAgeMsPlaceholder, (int)_numMaxFrameAgeMs.Minimum, (int)_numMaxFrameAgeMs.Maximum);
+        _numQueueCapacity.Value = Math.Clamp(_config.QueueCapacityPlaceholder, (int)_numQueueCapacity.Minimum, (int)_numQueueCapacity.Maximum);
+        _numRetentionDays.Value = Math.Clamp(_config.AuditRetentionDaysPlaceholder, (int)_numRetentionDays.Minimum, (int)_numRetentionDays.Maximum);
+        _numMaxAuditEntries.Value = Math.Clamp(_config.AuditMaxEntriesPlaceholder, (int)_numMaxAuditEntries.Minimum, (int)_numMaxAuditEntries.Maximum);
+    }
+
+    private void SaveSettings()
+    {
+        var updated = _config with
+        {
+            PositiveThresholdPlaceholder = (double)_numThreshold.Value,
+            ConfirmationCountPlaceholder = (int)_numConfirmCount.Value,
+            GracePeriodMsPlaceholder = (int)_numGraceMs.Value,
+            MaxFrameAgeMsPlaceholder = (int)_numMaxFrameAgeMs.Value,
+            QueueCapacityPlaceholder = (int)_numQueueCapacity.Value,
+            AuditRetentionDaysPlaceholder = (int)_numRetentionDays.Value,
+            AuditMaxEntriesPlaceholder = (int)_numMaxAuditEntries.Value
+        };
+
+        var error = JsonConfigStore.Validate(updated);
+        if (error is not null)
+        {
+            MessageBox.Show(error, "Invalid Settings", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        _configStore.Save(updated);
+        _config = updated;
+        MessageBox.Show("Settings saved cleanly to config.json.", "Aegis-Windows", MessageBoxButtons.OK, MessageBoxIcon.Information);
+    }
+
     private TabPage BuildAuditTab()
     {
         var page = new TabPage("Audit & Privacy");
@@ -333,6 +470,86 @@ public sealed class MainForm : Form
         layout.Controls.Add(privacyNote);
         page.Controls.Add(layout);
         return page;
+    }
+
+    private SessionAgentOrchestrator CreateOrchestrator()
+    {
+        var schedule = new ScheduleEngine();
+        schedule.SetWindows(_config.ScheduleWindows.Select(w => w.ToDomainWindow()));
+
+        var registry = new TargetRegistry();
+        foreach (var t in _config.Targets)
+            registry.Register(t);
+
+        var queue = new BoundedDropOldestQueue<CapturedFrame>(_config.QueueCapacityPlaceholder);
+        var decisionEngine = new DecisionEngine(new DecisionConfig(
+            _config.PositiveThresholdPlaceholder,
+            _config.ConfirmationCountPlaceholder,
+            TimeSpan.FromMilliseconds(_config.MaxFrameAgeMsPlaceholder),
+            TimeSpan.FromMilliseconds(_config.GracePeriodMsPlaceholder)));
+        var controller = new ProcessController(new NoOpProcessInspector());
+
+        return new SessionAgentOrchestrator(
+            schedule, registry, _captureStub, queue, _classifier, decisionEngine, controller, CreateAuditStore(), _windowDiscovery);
+    }
+
+    private void StartMonitoring()
+    {
+        if (_monitoringHost is { IsRunning: true })
+            return;
+
+        _monitoringHost = new MonitoringHost(CreateOrchestrator(), _processEnumerator, TimeSpan.FromSeconds(2));
+        _monitoringHost.SnapshotUpdated += OnMonitoringSnapshot;
+        _monitoringHost.Start();
+
+        _btnStart.Enabled = false;
+        _btnPause.Enabled = true;
+        _lblMonitoringState.Text = "Monitoring Loop: Active (Fail-Closed)";
+        _trayIcon.Text = "Aegis-Windows (Active — Fail-Closed)";
+    }
+
+    private async Task PauseMonitoringAsync()
+    {
+        if (_monitoringHost is not null)
+        {
+            await _monitoringHost.StopAsync();
+            _monitoringHost = null;
+        }
+
+        _btnStart.Enabled = true;
+        _btnPause.Enabled = false;
+        _lblMonitoringState.Text = "Monitoring Loop: Inactive";
+        _trayIcon.Text = "Aegis-Windows (Inactive — Fail-Closed)";
+    }
+
+    private void OnMonitoringSnapshot(MonitoringSnapshot snapshot)
+    {
+        if (IsDisposed || !IsHandleCreated)
+            return;
+
+        BeginInvoke(() =>
+        {
+            var statusLabel = snapshot.IsRunning
+                ? $"Active-{snapshot.Health.Overall}"
+                : "Inactive";
+            _lblMonitoringState.Text = $"Monitoring Loop: {statusLabel} (Ticks: {snapshot.TickCount})";
+            _trayIcon.Text = $"Aegis-Windows ({statusLabel})".Length <= 63
+                ? $"Aegis-Windows ({statusLabel})"
+                : "Aegis-Windows (Active-Degraded)";
+
+            if (snapshot.LastDecision is not null)
+            {
+                _txtRunOutput.Text =
+                    $"Last tick: {snapshot.LastTickUtc:O}\r\n" +
+                    $"Action: {snapshot.LastDecision.Action}\r\n" +
+                    $"Reason: {snapshot.LastDecision.ReasonCode}\r\n" +
+                    $"FailClosed: {snapshot.LastDecision.FailClosed}\r\n" +
+                    $"Health: {snapshot.Health.Overall} ({snapshot.Health.StatusCode})";
+            }
+
+            RefreshStatus();
+            RefreshAuditList();
+        });
     }
 
     private void RefreshStatus()
@@ -380,6 +597,24 @@ public sealed class MainForm : Form
         {
             MessageBox.Show("Select a running process from the list first.", "Aegis-Windows", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
+        }
+
+        if (string.IsNullOrWhiteSpace(proc.NormalizedPath))
+        {
+            MessageBox.Show("Selected process has no readable executable path and cannot be targeted safely.", "Aegis-Windows", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        if (_chkAllowTerminate.Checked)
+        {
+            var confirm = MessageBox.Show(
+                "Opting into single-process termination can cause unsaved data loss if enforcement triggers. " +
+                "Recursive process-tree kill is NEVER performed. Continue?",
+                "Confirm Single-Process Termination Opt-In",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning);
+            if (confirm != DialogResult.Yes)
+                return;
         }
 
         var fileName = Path.GetFileNameWithoutExtension(proc.NormalizedPath);
@@ -478,25 +713,7 @@ public sealed class MainForm : Form
     private async Task RunSingleCheckAsync()
     {
         var nowUtc = DateTimeOffset.UtcNow;
-        var schedule = new ScheduleEngine();
-        schedule.SetWindows(_config.ScheduleWindows.Select(w => w.ToDomainWindow()));
-
-        var registry = new TargetRegistry();
-        foreach (var t in _config.Targets)
-            registry.Register(t);
-
-        var queue = new BoundedDropOldestQueue<CapturedFrame>(_config.QueueCapacityPlaceholder);
-        var decisionEngine = new DecisionEngine(new DecisionConfig(
-            _config.PositiveThresholdPlaceholder,
-            _config.ConfirmationCountPlaceholder,
-            TimeSpan.FromMilliseconds(_config.MaxFrameAgeMsPlaceholder),
-            TimeSpan.FromMilliseconds(_config.GracePeriodMsPlaceholder)));
-        var controller = new ProcessController(new NoOpProcessInspector());
-        var audit = CreateAuditStore();
-
-        var orchestrator = new SessionAgentOrchestrator(
-            schedule, registry, _captureStub, queue, _classifier, decisionEngine, controller, audit);
-
+        var orchestrator = CreateOrchestrator();
         var procs = _processEnumerator.EnumerateAccessibleProcesses();
         if (procs.Count == 0)
         {
