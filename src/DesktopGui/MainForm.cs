@@ -32,6 +32,8 @@ public sealed class MainForm : Form
 
     private readonly ListView _lvRunning = new();
     private readonly ListView _lvTargets = new();
+    private readonly RadioButton _rbRunningApps = new();
+    private readonly RadioButton _rbInstalledApps = new();
     private readonly CheckBox _chkOnlyWithWindows = new();
     private readonly TextBox _txtSigner = new();
     private readonly CheckBox _chkAllowTerminate = new();
@@ -129,7 +131,7 @@ public sealed class MainForm : Form
         ReloadClassifier();
         LoadSettingsControls();
         RefreshStatus();
-        RefreshRunningProcesses();
+        RefreshTargetsSource();
         RefreshTargetsList();
         RefreshWindowsList();
         RefreshAuditList();
@@ -271,10 +273,10 @@ public sealed class MainForm : Form
     private TabPage BuildTargetsTab()
     {
         var page = new TabPage("Targets");
-        var split = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal, SplitterDistance = 260 };
+        var split = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal, SplitterDistance = 280 };
 
         var topPanel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(8) };
-        var topHeader = new Label { Text = "Running Apps (deduplicated by executable path — or use 'Choose App (.exe)' for installed apps)", Dock = DockStyle.Top, Height = 22 };
+        var topHeader = new Label { Text = "Select from Running Apps or Installed Apps (or click 'Choose App (.exe)...')", Dock = DockStyle.Top, Height = 22 };
 
         _lvRunning.Dock = DockStyle.Fill;
         _lvRunning.View = View.Details;
@@ -284,8 +286,34 @@ public sealed class MainForm : Form
         _lvRunning.Columns.Add("Executable Path", 500);
 
         var topControls = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, WrapContents = true, Padding = new Padding(0, 6, 0, 0) };
+
+        _rbRunningApps.Text = "Running Apps";
+        _rbRunningApps.AutoSize = true;
+        _rbRunningApps.Checked = true;
+        _rbRunningApps.Padding = new Padding(0, 3, 6, 0);
+        _rbRunningApps.CheckedChanged += (_, _) =>
+        {
+            if (_rbRunningApps.Checked)
+            {
+                _chkOnlyWithWindows.Visible = true;
+                RefreshTargetsSource();
+            }
+        };
+
+        _rbInstalledApps.Text = "Installed Apps";
+        _rbInstalledApps.AutoSize = true;
+        _rbInstalledApps.Padding = new Padding(0, 3, 8, 0);
+        _rbInstalledApps.CheckedChanged += (_, _) =>
+        {
+            if (_rbInstalledApps.Checked)
+            {
+                _chkOnlyWithWindows.Visible = false;
+                RefreshTargetsSource();
+            }
+        };
+
         var btnRefreshProc = new Button { Text = "Refresh Apps", AutoSize = true };
-        btnRefreshProc.Click += (_, _) => RefreshRunningProcesses();
+        btnRefreshProc.Click += (_, _) => RefreshTargetsSource();
 
         var btnChooseExe = new Button { Text = "Choose App (.exe)...", AutoSize = true };
         btnChooseExe.Click += (_, _) => ChooseAppExecutable();
@@ -294,8 +322,10 @@ public sealed class MainForm : Form
         _chkOnlyWithWindows.AutoSize = true;
         _chkOnlyWithWindows.Checked = true;
         _chkOnlyWithWindows.Padding = new Padding(8, 3, 4, 0);
-        _chkOnlyWithWindows.CheckedChanged += (_, _) => RefreshRunningProcesses();
+        _chkOnlyWithWindows.CheckedChanged += (_, _) => RefreshTargetsSource();
 
+        topControls.Controls.Add(_rbRunningApps);
+        topControls.Controls.Add(_rbInstalledApps);
         topControls.Controls.Add(btnRefreshProc);
         topControls.Controls.Add(btnChooseExe);
         topControls.Controls.Add(_chkOnlyWithWindows);
@@ -747,6 +777,31 @@ public sealed class MainForm : Form
         _lblCounts.Text = $"Targets: {_config.Targets.Count} | Schedule Windows: {_config.ScheduleWindows.Count} | Config: {_configPath}";
     }
 
+    private void RefreshTargetsSource()
+    {
+        if (_rbInstalledApps.Checked)
+        {
+            RefreshInstalledApps();
+        }
+        else
+        {
+            RefreshRunningProcesses();
+        }
+    }
+
+    private void RefreshInstalledApps()
+    {
+        _lvRunning.Items.Clear();
+        var installed = InstalledAppsEnumerator.EnumerateInstalledApps();
+        foreach (var app in installed)
+        {
+            var item = new ListViewItem(app.DisplayName) { Tag = app };
+            item.SubItems.Add("—");
+            item.SubItems.Add(app.NormalizedExecutablePath);
+            _lvRunning.Items.Add(item);
+        }
+    }
+
     private void RefreshRunningProcesses()
     {
         _lastRunning = _processEnumerator.EnumerateAccessibleProcesses();
@@ -762,7 +817,8 @@ public sealed class MainForm : Form
                     {
                         Instance = p,
                         VisibleWindows = _windowDiscovery.EnumerateWindowsForProcess(p.ProcessId)
-                            .Count(w => w.IsVisible && !w.IsMinimized)
+                            .Count(w => w.IsVisible && !w.IsMinimized &&
+                                        ((w.Width == 0 && w.Height == 0) || (w.Width >= 100 && w.Height >= 100)))
                     })
                     .OrderByDescending(x => x.VisibleWindows)
                     .ThenBy(x => x.Instance.ProcessId)
@@ -816,25 +872,43 @@ public sealed class MainForm : Form
 
     private void AddSelectedTarget()
     {
-        if (_lvRunning.SelectedItems.Count == 0 || _lvRunning.SelectedItems[0].Tag is not ProcessInstanceId proc)
+        if (_lvRunning.SelectedItems.Count == 0)
         {
-            MessageBox.Show("Select a running process from the list first.", "Aegis-Windows", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show("Select an app from the list first.", "Aegis-Windows", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
 
-        if (string.IsNullOrWhiteSpace(proc.NormalizedPath))
+        string normalizedPath;
+        string displayLabel;
+        string id;
+
+        if (_lvRunning.SelectedItems[0].Tag is ProcessInstanceId proc)
         {
-            MessageBox.Show("Selected process has no readable executable path and cannot be targeted safely.", "Aegis-Windows", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            if (string.IsNullOrWhiteSpace(proc.NormalizedPath))
+            {
+                MessageBox.Show("Selected process has no readable executable path and cannot be targeted safely.", "Aegis-Windows", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            normalizedPath = proc.NormalizedPath;
+            displayLabel = RunningProcessEnumerator.GetFriendlyDisplayName(normalizedPath);
+            id = $"{Path.GetFileNameWithoutExtension(normalizedPath).ToLowerInvariant()}-{proc.ProcessId}";
+        }
+        else if (_lvRunning.SelectedItems[0].Tag is InstalledAppEntry app)
+        {
+            normalizedPath = app.NormalizedExecutablePath;
+            displayLabel = app.DisplayName;
+            id = $"{Path.GetFileNameWithoutExtension(normalizedPath).ToLowerInvariant()}-app";
+        }
+        else
+        {
             return;
         }
 
         if (_chkAllowTerminate.Checked && !ConfirmSingleProcessTerminate())
             return;
 
-        var fileName = Path.GetFileNameWithoutExtension(proc.NormalizedPath);
-        var id = $"{fileName.ToLowerInvariant()}-{proc.ProcessId}";
         var signer = string.IsNullOrWhiteSpace(_txtSigner.Text) ? null : _txtSigner.Text.Trim();
-        var policy = new TargetPolicy(id, fileName, proc.NormalizedPath, signer, Enabled: true, AllowSingleProcessTermination: _chkAllowTerminate.Checked);
+        var policy = new TargetPolicy(id, displayLabel, normalizedPath, signer, Enabled: true, AllowSingleProcessTermination: _chkAllowTerminate.Checked);
 
         _config = _configStore.AddOrUpdateTarget(_config, policy);
         RefreshTargetsList();
@@ -972,7 +1046,9 @@ public sealed class MainForm : Form
         var targetText = telemetry?.MatchedPolicyId is not null
             ? $"{telemetry.MatchedPolicyId} (PID {telemetry.MatchedProcessId?.ToString() ?? "?"}) — {telemetry.EnforcementMode}"
             : "none";
-        var captureText = telemetry?.CaptureStatus ?? "unknown";
+        var captureText = telemetry is not null && telemetry.InspectedWindowCount > 0
+            ? $"{telemetry.CaptureStatus} ({telemetry.InspectedWindowCount} window{(telemetry.InspectedWindowCount == 1 ? "" : "s")} inspected)"
+            : telemetry?.CaptureStatus ?? "unknown";
         var modelErrLine = !string.IsNullOrWhiteSpace(telemetry?.ClassifierError)
             ? $"\r\nClassifier Detail: {telemetry.ClassifierError}"
             : string.Empty;

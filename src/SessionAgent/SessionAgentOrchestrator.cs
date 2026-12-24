@@ -21,16 +21,20 @@ public sealed record OrchestratorTelemetry(
     int ConsecutivePositives,
     int ConfirmationCount,
     string? ClassifierError,
-    string DecisionReason);
+    string DecisionReason,
+    int InspectedWindowCount = 0);
 
 /// <summary>
 /// Per-user session orchestrator tying together schedule state, target validation,
-/// optional read-only window discovery, window-specific capture, bounded drop-oldest queue,
+/// optional read-only window discovery (inspecting ALL eligible visible windows of the target PID,
+/// largest first — including popup/media viewers), window-specific capture, bounded drop-oldest queue,
 /// fail-closed inference, stateful decision engine, handle-revalidated process control,
 /// and metadata-only audit logging.
 /// </summary>
 public sealed class SessionAgentOrchestrator
 {
+    private const int MinInspectableDimension = 100;
+
     private readonly ScheduleEngine _scheduleEngine;
     private readonly TargetRegistry _targetRegistry;
     private readonly IWindowCaptureAdapter _captureAdapter;
@@ -124,7 +128,7 @@ public sealed class SessionAgentOrchestrator
             _queue.Clear();
             _decisionEngine.Reset();
             UpdateHealth(ComponentHealth.Healthy, false, _classifier.IsModelReady, false, "schedule_inactive", nowUtc);
-            UpdateTelemetry(null, null, "n/a", "stopped", null, null, "schedule_inactive");
+            UpdateTelemetry(null, null, "n/a", "stopped", null, null, "schedule_inactive", 0);
             return new EnforcementDecision(EnforcementAction.None, null, "schedule_inactive", nowUtc, FailClosed: true);
         }
 
@@ -132,25 +136,32 @@ public sealed class SessionAgentOrchestrator
         if (!match.IsMatch || match.MatchedPolicy is null)
         {
             _auditStore.Append(new AuditEvent(Guid.NewGuid(), nowUtc, AuditEventType.TargetRejected, match.ReasonCode, ProcessId: candidateInstance.ProcessId));
-            UpdateTelemetry(null, candidateInstance.ProcessId, "none", "skipped", null, null, match.ReasonCode);
+            UpdateTelemetry(null, candidateInstance.ProcessId, "none", "skipped", null, null, match.ReasonCode, 0);
             return new EnforcementDecision(EnforcementAction.None, null, match.ReasonCode, nowUtc, FailClosed: true);
         }
 
         var policy = match.MatchedPolicy;
         var enforcementMode = policy.AllowSingleProcessTermination ? "Single-Process Terminate (Opt-In)" : "Graceful Close Only";
 
+        IReadOnlyList<DiscoveredWindow> eligibleWindows = Array.Empty<DiscoveredWindow>();
         if (_windowDiscovery is not null)
         {
             var windows = _windowDiscovery.EnumerateWindowsForProcess(candidateInstance.ProcessId);
-            var hasInspectableWindow = windows.Any(w => w.IsVisible && !w.IsMinimized);
-            if (!hasInspectableWindow)
+            eligibleWindows = windows
+                .Where(w => w.IsVisible && !w.IsMinimized &&
+                            ((w.Width == 0 && w.Height == 0) ||
+                             (w.Width >= MinInspectableDimension && w.Height >= MinInspectableDimension)))
+                .OrderByDescending(w => w.Area)
+                .ToList();
+
+            if (eligibleWindows.Count == 0)
             {
                 var reason = windows.Count == 0
                     ? "not_inspectable_no_window"
                     : "not_inspectable_minimized_or_hidden";
                 _auditStore.Append(new AuditEvent(Guid.NewGuid(), nowUtc, AuditEventType.CaptureNotInspectable, reason, policy.PolicyId, candidateInstance.ProcessId));
                 UpdateHealth(ComponentHealth.DegradedFailClosed, true, _classifier.IsModelReady, false, reason, nowUtc);
-                UpdateTelemetry(policy.PolicyId, candidateInstance.ProcessId, enforcementMode, reason, null, null, reason);
+                UpdateTelemetry(policy.PolicyId, candidateInstance.ProcessId, enforcementMode, reason, null, null, reason, 0);
                 return new EnforcementDecision(EnforcementAction.None, null, reason, nowUtc, FailClosed: true);
             }
         }
@@ -163,35 +174,90 @@ public sealed class SessionAgentOrchestrator
             var modelError = _classifier is OnnxContentClassifier onnx ? onnx.StatusReason : "model_missing_fail_closed";
             _auditStore.Append(new AuditEvent(Guid.NewGuid(), nowUtc, AuditEventType.ModelUnavailable, "model_missing_fail_closed", policy.PolicyId));
             UpdateHealth(ComponentHealth.DegradedFailClosed, true, false, false, "model_unavailable", nowUtc);
-            UpdateTelemetry(policy.PolicyId, candidateInstance.ProcessId, enforcementMode, "skipped", null, modelError, "model_unavailable_fail_closed");
+            UpdateTelemetry(policy.PolicyId, candidateInstance.ProcessId, enforcementMode, "skipped", null, modelError, "model_unavailable_fail_closed", eligibleWindows.Count);
             return new EnforcementDecision(EnforcementAction.None, null, "model_unavailable_fail_closed", nowUtc, FailClosed: true);
         }
 
-        var capture = await _captureAdapter.CaptureTargetWindowAsync(candidateInstance, cancellationToken);
-        if (capture.SurfaceState != CaptureSurfaceState.Inspectable || capture.Frame is null)
+        InferenceScore? bestScore = null;
+        string lastCaptureStatus = "not_inspectable_minimized_or_hidden";
+        var inspectedCount = 0;
+
+        if (_captureAdapter is Win32WindowCaptureAdapter win32Adapter && eligibleWindows.Count > 0)
         {
-            _auditStore.Append(new AuditEvent(Guid.NewGuid(), nowUtc, AuditEventType.CaptureNotInspectable, capture.ReasonCode, policy.PolicyId, candidateInstance.ProcessId));
-            UpdateHealth(ComponentHealth.DegradedFailClosed, true, true, false, capture.ReasonCode, nowUtc);
-            UpdateTelemetry(policy.PolicyId, candidateInstance.ProcessId, enforcementMode, capture.ReasonCode, null, null, capture.ReasonCode);
-            return new EnforcementDecision(EnforcementAction.None, null, capture.ReasonCode, nowUtc, FailClosed: true);
+            foreach (var win in eligibleWindows)
+            {
+                var capture = await win32Adapter.CaptureWindowHandleAsync(candidateInstance, win.Handle, cancellationToken)
+                    .ConfigureAwait(false);
+                lastCaptureStatus = capture.ReasonCode;
+
+                if (capture.SurfaceState != CaptureSurfaceState.Inspectable || capture.Frame is null)
+                    continue;
+
+                if (_queue.Enqueue(capture.Frame))
+                {
+                    _auditStore.Append(new AuditEvent(Guid.NewGuid(), nowUtc, AuditEventType.QueueDroppedOldest, "drop_oldest_backpressure"));
+                }
+
+                if (!_queue.TryDequeue(out var nextFrame) || nextFrame is null)
+                    continue;
+
+                var winScore = await _classifier.ClassifyAsync(nextFrame, nowUtc, cancellationToken)
+                    .ConfigureAwait(false);
+                inspectedCount++;
+
+                if (bestScore is null)
+                {
+                    bestScore = winScore;
+                }
+                else if (winScore.Status == ClassifierStatus.Ok &&
+                         (bestScore.Status != ClassifierStatus.Ok || winScore.ConfidenceScore > bestScore.ConfidenceScore))
+                {
+                    bestScore = winScore;
+                }
+            }
+        }
+        else
+        {
+            var capture = await _captureAdapter.CaptureTargetWindowAsync(candidateInstance, cancellationToken)
+                .ConfigureAwait(false);
+            lastCaptureStatus = capture.ReasonCode;
+
+            if (capture.SurfaceState != CaptureSurfaceState.Inspectable || capture.Frame is null)
+            {
+                _auditStore.Append(new AuditEvent(Guid.NewGuid(), nowUtc, AuditEventType.CaptureNotInspectable, capture.ReasonCode, policy.PolicyId, candidateInstance.ProcessId));
+                UpdateHealth(ComponentHealth.DegradedFailClosed, true, true, false, capture.ReasonCode, nowUtc);
+                UpdateTelemetry(policy.PolicyId, candidateInstance.ProcessId, enforcementMode, capture.ReasonCode, null, null, capture.ReasonCode, 0);
+                return new EnforcementDecision(EnforcementAction.None, null, capture.ReasonCode, nowUtc, FailClosed: true);
+            }
+
+            if (_queue.Enqueue(capture.Frame))
+            {
+                _auditStore.Append(new AuditEvent(Guid.NewGuid(), nowUtc, AuditEventType.QueueDroppedOldest, "drop_oldest_backpressure"));
+            }
+
+            if (!_queue.TryDequeue(out var nextFrame) || nextFrame is null)
+            {
+                UpdateHealth(ComponentHealth.Healthy, true, true, true, "queue_empty", nowUtc);
+                UpdateTelemetry(policy.PolicyId, candidateInstance.ProcessId, enforcementMode, capture.ReasonCode, null, null, "queue_empty", 0);
+                return new EnforcementDecision(EnforcementAction.None, null, "queue_empty", nowUtc);
+            }
+
+            bestScore = await _classifier.ClassifyAsync(nextFrame, nowUtc, cancellationToken)
+                .ConfigureAwait(false);
+            inspectedCount = 1;
         }
 
-        if (_queue.Enqueue(capture.Frame))
+        if (bestScore is null)
         {
-            _auditStore.Append(new AuditEvent(Guid.NewGuid(), nowUtc, AuditEventType.QueueDroppedOldest, "drop_oldest_backpressure"));
+            _auditStore.Append(new AuditEvent(Guid.NewGuid(), nowUtc, AuditEventType.CaptureNotInspectable, lastCaptureStatus, policy.PolicyId, candidateInstance.ProcessId));
+            UpdateHealth(ComponentHealth.DegradedFailClosed, true, true, false, lastCaptureStatus, nowUtc);
+            UpdateTelemetry(policy.PolicyId, candidateInstance.ProcessId, enforcementMode, lastCaptureStatus, null, null, lastCaptureStatus, 0);
+            return new EnforcementDecision(EnforcementAction.None, null, lastCaptureStatus, nowUtc, FailClosed: true);
         }
 
-        if (!_queue.TryDequeue(out var nextFrame) || nextFrame is null)
-        {
-            UpdateHealth(ComponentHealth.Healthy, true, true, true, "queue_empty", nowUtc);
-            UpdateTelemetry(policy.PolicyId, candidateInstance.ProcessId, enforcementMode, capture.ReasonCode, null, null, "queue_empty");
-            return new EnforcementDecision(EnforcementAction.None, null, "queue_empty", nowUtc);
-        }
-
-        var score = await _classifier.ClassifyAsync(nextFrame, nowUtc, cancellationToken);
         var requireSigner = !string.IsNullOrWhiteSpace(policy.RequiredSignerThumbprint);
         var decision = _decisionEngine.Evaluate(
-            score,
+            bestScore,
             sched.IsActive,
             nowUtc,
             requireSigner,
@@ -226,10 +292,11 @@ public sealed class SessionAgentOrchestrator
             policy.PolicyId,
             candidateInstance.ProcessId,
             enforcementMode,
-            capture.ReasonCode,
-            score.Status == ClassifierStatus.Ok ? score.ConfidenceScore : null,
-            score.OpaqueErrorCode,
-            finalReason);
+            lastCaptureStatus,
+            bestScore.Status == ClassifierStatus.Ok ? bestScore.ConfidenceScore : null,
+            bestScore.OpaqueErrorCode,
+            finalReason,
+            inspectedCount);
 
         UpdateHealth(ComponentHealth.Healthy, true, true, true, decision.ReasonCode, nowUtc);
         return decision;
@@ -255,7 +322,8 @@ public sealed class SessionAgentOrchestrator
         string captureStatus,
         double? score,
         string? classifierError,
-        string decisionReason)
+        string decisionReason,
+        int inspectedWindowCount)
     {
         LastTelemetry = new OrchestratorTelemetry(
             policyId,
@@ -267,6 +335,7 @@ public sealed class SessionAgentOrchestrator
             _decisionEngine.ConsecutivePositives,
             _decisionEngine.ConfirmationCount,
             classifierError,
-            decisionReason);
+            decisionReason,
+            inspectedWindowCount);
     }
 }

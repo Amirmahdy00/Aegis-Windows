@@ -58,6 +58,9 @@ public sealed class Win32WindowCaptureAdapter : IWindowCaptureAdapter
     private static extern bool IsIconic(IntPtr hWnd);
 
     [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll")]
     private static extern IntPtr GetWindowDC(IntPtr hWnd);
 
     [DllImport("user32.dll")]
@@ -102,7 +105,52 @@ public sealed class Win32WindowCaptureAdapter : IWindowCaptureAdapter
         _windowDiscovery = windowDiscovery ?? new Win32WindowDiscovery();
     }
 
-    public Task<CaptureResult> CaptureTargetWindowAsync(ProcessInstanceId targetInstance, CancellationToken cancellationToken)
+    public async Task<CaptureResult> CaptureTargetWindowAsync(ProcessInstanceId targetInstance, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(targetInstance);
+        cancellationToken.ThrowIfCancellationRequested();
+        IsStopped = false;
+
+        if (!OperatingSystem.IsWindows())
+        {
+            return new CaptureResult(
+                CaptureSurfaceState.NotInspectableUnavailable,
+                null,
+                "capture_requires_windows_os");
+        }
+
+        var windows = _windowDiscovery.EnumerateWindowsForProcess(targetInstance.ProcessId);
+        var eligible = windows
+            .Where(w => w.IsVisible && !w.IsMinimized && ((w.Width == 0 && w.Height == 0) || (w.Width >= 100 && w.Height >= 100)))
+            .OrderByDescending(w => w.Area)
+            .ToList();
+
+        if (eligible.Count == 0)
+        {
+            return new CaptureResult(
+                windows.Count == 0 ? CaptureSurfaceState.NotInspectableUnavailable : CaptureSurfaceState.NotInspectableMinimized,
+                null,
+                windows.Count == 0 ? "not_inspectable_no_window" : "not_inspectable_minimized_or_hidden");
+        }
+
+        CaptureResult? lastFailure = null;
+        foreach (var candidate in eligible)
+        {
+            var result = await CaptureWindowHandleAsync(targetInstance, candidate.Handle, cancellationToken)
+                .ConfigureAwait(false);
+            if (result.SurfaceState == CaptureSurfaceState.Inspectable && result.Frame is not null)
+                return result;
+
+            lastFailure = result;
+        }
+
+        return lastFailure ?? new CaptureResult(
+            CaptureSurfaceState.NotInspectableMinimized,
+            null,
+            "not_inspectable_minimized_or_hidden");
+    }
+
+    public Task<CaptureResult> CaptureWindowHandleAsync(ProcessInstanceId targetInstance, IntPtr hWnd, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(targetInstance);
         cancellationToken.ThrowIfCancellationRequested();
@@ -116,17 +164,24 @@ public sealed class Win32WindowCaptureAdapter : IWindowCaptureAdapter
                 "capture_requires_windows_os"));
         }
 
-        var windows = _windowDiscovery.EnumerateWindowsForProcess(targetInstance.ProcessId);
-        var candidate = windows.FirstOrDefault(w => w.IsVisible && !w.IsMinimized);
-        if (candidate is null)
+        if (hWnd == IntPtr.Zero)
         {
             return Task.FromResult(new CaptureResult(
-                windows.Count == 0 ? CaptureSurfaceState.NotInspectableUnavailable : CaptureSurfaceState.NotInspectableMinimized,
+                CaptureSurfaceState.NotInspectableUnavailable,
                 null,
-                windows.Count == 0 ? "not_inspectable_no_window" : "not_inspectable_minimized_or_hidden"));
+                "window_handle_invalid"));
         }
 
-        var hWnd = candidate.Handle;
+        // Strict target-PID ownership check: never capture an unrelated window or desktop.
+        GetWindowThreadProcessId(hWnd, out var ownerPid);
+        if (ownerPid != (uint)targetInstance.ProcessId)
+        {
+            return Task.FromResult(new CaptureResult(
+                CaptureSurfaceState.NotInspectableUnavailable,
+                null,
+                "window_owner_pid_mismatch"));
+        }
+
         if (!IsWindowVisible(hWnd) || IsIconic(hWnd))
         {
             return Task.FromResult(new CaptureResult(
