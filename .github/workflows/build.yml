@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -22,8 +25,25 @@ jobs:
         run: |
           ./packaging/publish-win-x64.ps1 -BundleModel:$true -OutputDir artifacts/win-x64
 
+      - name: Zip build output
+        shell: pwsh
+        run: |
+          Compress-Archive -Path artifacts/win-x64/* -DestinationPath app-windows-x64.zip -Force
+
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: app-windows-x64
-          path: artifacts/win-x64/**
+          path: app-windows-x64.zip
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          body: |
+            Built from commit ${{ github.sha }}
+            Run number: ${{ github.run_number }}
+          files: app-windows-x64.zip
+          draft: false
+          prerelease: false
