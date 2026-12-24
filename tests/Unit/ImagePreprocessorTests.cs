@@ -9,22 +9,19 @@ public sealed class ImagePreprocessorTests
     [Fact]
     public void PreprocessToFloatTensor_ResizesAndNormalizesBgraToNchw()
     {
-        // 2x2 BGRA image: all pure red (B=0, G=0, R=255, A=255)
+        // 2x2 BGRA image: top-left red (B=0,G=0,R=255,A=255), others black.
         byte[] pixels =
         [
-            0, 0, 255, 255,  0, 0, 255, 255,
-            0, 0, 255, 255,  0, 0, 255, 255
+            0, 0, 255, 255,   0, 0, 0, 255,
+            0, 0, 0, 255,     0, 0, 0, 255
         ];
 
-        var tensor = ImagePreprocessor.PreprocessToFloatTensor(pixels, 2, 2, 4, 4, isBgra: true, TensorLayout.Nchw);
+        var tensor = ImagePreprocessor.PreprocessToFloatTensor(pixels, 2, 2, 2, 2, isBgra: true, TensorLayout.Nchw);
 
-        Assert.Equal(3 * 4 * 4, tensor.Length);
-        for (var i = 0; i < 16; i++)
-        {
-            Assert.Equal(1.0f, tensor[i], 3);       // R plane
-            Assert.Equal(0.0f, tensor[16 + i], 3);  // G plane
-            Assert.Equal(0.0f, tensor[32 + i], 3);  // B plane
-        }
+        Assert.Equal(3 * 2 * 2, tensor.Length);
+        Assert.Equal(1.0f, tensor[0], 3); // R plane top-left
+        Assert.Equal(0.0f, tensor[4], 3); // G plane top-left
+        Assert.Equal(0.0f, tensor[8], 3); // B plane top-left
 
         ImagePreprocessor.ClearTensor(tensor);
         Assert.All(tensor, v => Assert.Equal(0.0f, v));
@@ -43,9 +40,9 @@ public sealed class ImagePreprocessorTests
             NormalizationMode.MinusOneToOne);
 
         Assert.Equal(3, tensor.Length);
-        Assert.Equal(1.0f, tensor[0], 3);   // R = 255 -> +1.0
-        Assert.InRange(tensor[1], -0.01f, 0.01f); // G = 128 -> ~0.0
-        Assert.Equal(-1.0f, tensor[2], 3);  // B = 0 -> -1.0
+        Assert.Equal(1.0f, tensor[0], 3);          // R = 255 -> +1.0
+        Assert.InRange(tensor[1], -0.01f, 0.01f);  // G = 128 -> ~0.0
+        Assert.Equal(-1.0f, tensor[2], 3);         // B = 0 -> -1.0
     }
 
     [Fact]
@@ -99,6 +96,60 @@ public sealed class ImagePreprocessorTests
             Assert.Equal(255.0f - ImagePreprocessor.CaffeMeanB, tensor[i * 3], 2);
             Assert.Equal(255.0f - ImagePreprocessor.CaffeMeanG, tensor[i * 3 + 1], 2);
             Assert.Equal(255.0f - ImagePreprocessor.CaffeMeanR, tensor[i * 3 + 2], 2);
+        }
+    }
+
+    [Fact]
+    public void PreprocessToFloatTensor_Letterbox_PreservesAspectRatio_AndPadsWithGray114()
+    {
+        // 4x2 pure red BGRA image (2:1 aspect ratio) letterboxed into 4x4 destination:
+        // scaled size should be 4x2, centered with 1-row gray (114) padding top and bottom.
+        var pixels = new byte[4 * 2 * 4];
+        for (var i = 0; i < pixels.Length; i += 4)
+        {
+            pixels[i] = 0;     // B
+            pixels[i + 1] = 0; // G
+            pixels[i + 2] = 255; // R
+            pixels[i + 3] = 255; // A
+        }
+
+        var tensor = ImagePreprocessor.PreprocessToFloatTensor(
+            pixels, 4, 2, 4, 4,
+            isBgra: true,
+            TensorLayout.Nchw,
+            NormalizationMode.ZeroToOne,
+            resizeMode: ResizeMode.Letterbox);
+
+        var expectedPad = 114.0f / 255.0f;
+        var planeSize = 16;
+
+        // Top row (y=0) must be gray (114/255) across R, G, B planes.
+        for (var x = 0; x < 4; x++)
+        {
+            Assert.Equal(expectedPad, tensor[x], 4);
+            Assert.Equal(expectedPad, tensor[planeSize + x], 4);
+            Assert.Equal(expectedPad, tensor[2 * planeSize + x], 4);
+        }
+
+        // Center rows (y=1, y=2) must be pure red (R=1, G=0, B=0).
+        for (var y = 1; y <= 2; y++)
+        {
+            for (var x = 0; x < 4; x++)
+            {
+                var idx = y * 4 + x;
+                Assert.Equal(1.0f, tensor[idx], 4);
+                Assert.Equal(0.0f, tensor[planeSize + idx], 4);
+                Assert.Equal(0.0f, tensor[2 * planeSize + idx], 4);
+            }
+        }
+
+        // Bottom row (y=3) must be gray (114/255) across R, G, B planes.
+        for (var x = 0; x < 4; x++)
+        {
+            var idx = 3 * 4 + x;
+            Assert.Equal(expectedPad, tensor[idx], 4);
+            Assert.Equal(expectedPad, tensor[planeSize + idx], 4);
+            Assert.Equal(expectedPad, tensor[2 * planeSize + idx], 4);
         }
     }
 

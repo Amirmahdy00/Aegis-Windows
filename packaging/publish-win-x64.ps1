@@ -7,10 +7,11 @@ param(
 $ErrorActionPreference = "Stop"
 
 $publishArgs = @(
-    "publish", "src\DesktopGui\Aegis.DesktopGui.csproj",
+    "publish",
+    "src\DesktopGui\Aegis.DesktopGui.csproj",
     "-c", "Release",
     "-r", "win-x64",
-    "--self-contained", $(if ($SelfContained) { "true" } else { "false" }),
+    "--self-contained", ($SelfContained.IsPresent.ToString().ToLowerInvariant()),
     "-o", $OutputDir
 )
 
@@ -29,12 +30,12 @@ New-Item -ItemType Directory -Force -Path (Join-Path $OutputDir "config") | Out-
 New-Item -ItemType Directory -Force -Path (Join-Path $OutputDir "docs") | Out-Null
 
 Copy-Item "config\defaults.json" -Destination (Join-Path $OutputDir "config\defaults.json") -Force
-Copy-Item "config\model-manifest.open-nsfw-lite.json" -Destination (Join-Path $OutputDir "config\model-manifest.open-nsfw-lite.json") -Force
-Copy-Item "README.md", "SECURITY.md", "docs\local-model-setup.md", "docs\model-card.md", "third_party\NOTICES.md" -Destination (Join-Path $OutputDir "docs") -Force
+Copy-Item "config\model-manifest.nudenet-320n-lite.json" -Destination (Join-Path $OutputDir "config\model-manifest.nudenet-320n-lite.json") -Force
+Copy-Item "README.md", "SECURITY.md", "docs\local-model-setup.md", "docs\model-card.md", "third_party\NOTICES.md" -Destination (Join-Path $OutputDir "docs\") -Force
 
 if ($BundleModel) {
     $modelsOut = Join-Path $OutputDir "models"
-    Write-Host "Bundling Yahoo Open-NSFW ONNX Lite model into $modelsOut (SHA-256 pinned, relative manifest path)..."
+    Write-Host "Bundling NudeNet v3 320n.onnx model into $modelsOut (SHA-256 pinned, relative manifest path)..."
     & (Join-Path $PSScriptRoot "download-model.ps1") -OutputDir $modelsOut -Approve -UseRelativeModelPath
 }
 

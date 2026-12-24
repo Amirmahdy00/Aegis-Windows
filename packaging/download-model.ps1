@@ -7,28 +7,33 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-# Lightweight Yahoo Open-NSFW ONNX model (~22.7 MiB / 23,792,792 bytes).
-# Weights license: BSD-2-Clause (Yahoo Inc., 2016); packaging repo license: MIT.
-# Pinned to verified commit 835f53e93d178e4f4434700073306602d318ffac.
-$modelUrl = "https://raw.githubusercontent.com/Robinbinu/yahoo-open-nsfw-onnx/835f53e93d178e4f4434700073306602d318ffac/src/yahoo_open_nsfw_onnx/open_nsfw.onnx"
+# Lightweight NudeNet v3 YOLOv8n ONNX detector (12,150,158 bytes / ~11.6 MiB).
+# Upstream license: AGPL-3.0 (notAI-tech/NudeNet LICENSE; note PyPI metadata lists MIT).
+# Pinned to verified upstream commit 6ccc81c6c305cccfd46d92b414f8a5c0a816574d.
+$modelUrl = "https://raw.githubusercontent.com/notAI-tech/NudeNet/6ccc81c6c305cccfd46d92b414f8a5c0a816574d/nudenet/320n.onnx"
+$expectedBytes = 12150158
+$referenceSha256 = "776773DD37D99AA2FFE63BEC9F92A835D82F3E40D627FFB47D9C3455AEC600AA"
 $baseDir = Join-Path $env:LOCALAPPDATA "AegisWindowsLite"
-$modelFileName = "open_nsfw.onnx"
+$modelFileName = "320n.onnx"
 $modelFile = Join-Path $OutputDir $modelFileName
 $manifestFile = Join-Path $OutputDir "model-manifest.json"
 $configFile = Join-Path $baseDir "config.json"
 
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 
-Write-Host "Downloading Yahoo Open-NSFW ONNX Lite (~22.7 MiB, BSD-2-Clause weights) to $modelFile..."
+Write-Host "Downloading NudeNet v3 320n.onnx (YOLOv8n, ~11.6 MiB, AGPL-3.0) to $modelFile..."
 Invoke-WebRequest -Uri $modelUrl -OutFile $modelFile -UseBasicParsing
 
 $fileInfo = Get-Item -Path $modelFile
-if ($fileInfo.Length -lt 1000000) {
-    throw "Downloaded model file is unexpectedly small ($($fileInfo.Length) bytes): $modelFile"
+if ($fileInfo.Length -ne $expectedBytes) {
+    throw "Downloaded model size mismatch: got $($fileInfo.Length) bytes, expected $expectedBytes bytes ($modelFile)."
 }
 
 $hash = (Get-FileHash -Path $modelFile -Algorithm SHA256).Hash
 Write-Host "Computed SHA-256: $hash ($($fileInfo.Length) bytes)"
+if ($hash -ne $referenceSha256) {
+    Write-Warning "SHA-256 ($hash) differs from reference LFS digest ($referenceSha256). Verify upstream commit before approving."
+}
 
 $isApproved = $false
 if ($Approve) {
@@ -42,21 +47,46 @@ if ($Approve) {
 
 $manifestModelPath = if ($UseRelativeModelPath) { $modelFileName } else { $modelFile }
 
+$labels = @(
+    "FEMALE_GENITALIA_COVERED",
+    "FACE_FEMALE",
+    "BUTTOCKS_EXPOSED",
+    "FEMALE_BREAST_EXPOSED",
+    "FEMALE_GENITALIA_EXPOSED",
+    "MALE_BREAST_EXPOSED",
+    "ANUS_EXPOSED",
+    "FEET_EXPOSED",
+    "BELLY_COVERED",
+    "FEET_COVERED",
+    "ARMPITS_COVERED",
+    "ARMPITS_EXPOSED",
+    "FACE_MALE",
+    "BELLY_EXPOSED",
+    "MALE_GENITALIA_EXPOSED",
+    "ANUS_COVERED",
+    "FEMALE_BREAST_COVERED",
+    "BUTTOCKS_COVERED"
+)
+
 $manifest = [ordered]@{
-    modelPath            = $manifestModelPath
-    expectedSha256       = $hash
-    inputWidth           = 224
-    inputHeight          = 224
-    labels               = @("sfw", "nsfw")
-    license              = "BSD-2-Clause (model weights, Yahoo Inc. 2016); MIT (ONNX packaging)"
-    provenance           = "Yahoo Open-NSFW (yahoo/open_nsfw) via bhky/opennsfw2 Keras port, ONNX export from Robinbinu/yahoo-open-nsfw-onnx (commit 835f53e93d178e4f4434700073306602d318ffac)"
-    isApproved           = $isApproved
-    normalization        = "CaffeBgrMean"
-    layout               = "Nhwc"
-    applySoftmax         = $false
-    positiveLabelIndex   = 1
-    downloadUrl          = $modelUrl
-    resizeBeforeCropSize = 256
+    modelPath                    = $manifestModelPath
+    expectedSha256               = $hash
+    inputWidth                   = 320
+    inputHeight                  = 320
+    labels                       = $labels
+    targetLabelIndices           = @(2, 3, 4, 6, 14)
+    detectionConfidenceThreshold = 0.25
+    nmsIouThreshold              = 0.45
+    license                      = "AGPL-3.0 (notAI-tech/NudeNet LICENSE; note PyPI metadata discrepancy listing MIT)"
+    provenance                   = "notAI-tech/NudeNet v3 YOLOv8n (nudenet/320n.onnx, commit 6ccc81c6c305cccfd46d92b414f8a5c0a816574d, 12150158 bytes)"
+    isApproved                   = $isApproved
+    normalization                = "ZeroToOne"
+    layout                       = "Nchw"
+    resizeMode                   = "Letterbox"
+    outputFormat                 = "YoloV8"
+    applySoftmax                 = $false
+    positiveLabelIndex           = 4
+    downloadUrl                  = $modelUrl
 }
 
 # Write UTF-8 WITHOUT BOM so System.Text.Json works cleanly across Windows PowerShell 5.1 and pwsh 7+.

@@ -7,10 +7,11 @@ using Microsoft.ML.OnnxRuntime.Tensors;
 namespace Aegis.Inference;
 
 /// <summary>
-/// On-device ONNX Runtime CPU classifier with strict fail-closed manifest &amp; SHA-256 verification.
+/// On-device ONNX Runtime CPU classifier/detector with strict fail-closed manifest &amp; SHA-256 verification.
 /// Supports relative model paths resolved against the manifest directory, configurable normalization
-/// (ZeroToOne / MinusOneToOne / CaffeBgrMean), optional resize-before-center-crop (e.g. 256 -&gt; 224
-/// for Yahoo Open-NSFW), numerically stable Softmax, and explicit session-init error reporting.
+/// (ZeroToOne / MinusOneToOne / CaffeBgrMean), Stretch or Letterbox (gray 114 pad) resizing,
+/// optional resize-before-center-crop, classification Softmax, YOLOv8 object-detection post-processing
+/// (NudeNet v3 320n.onnx), and explicit session-init error reporting.
 /// </summary>
 public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
 {
@@ -20,7 +21,12 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
     private readonly int _positiveClassIndex;
     private readonly TensorLayout _layout;
     private readonly NormalizationMode _normalization;
+    private readonly ResizeMode _resizeMode;
     private readonly bool _applySoftmax;
+    private readonly bool _isYoloV8;
+    private readonly HashSet<int> _targetLabelIndices;
+    private readonly float _detectionConfidenceThreshold;
+    private readonly float _nmsIouThreshold;
     private readonly object _gate = new();
 
     private InferenceSession? _session;
@@ -61,7 +67,18 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
         _positiveClassIndex = manifest is not null ? Math.Max(0, manifest.PositiveLabelIndex) : Math.Max(0, positiveClassIndex);
         _layout = ParseLayout(manifest?.Layout, layout);
         _normalization = ParseNormalization(manifest?.Normalization);
+        _resizeMode = ParseResizeMode(manifest?.ResizeMode);
         _applySoftmax = manifest?.ApplySoftmax ?? false;
+        _isYoloV8 = string.Equals(manifest?.OutputFormat, "YoloV8", StringComparison.OrdinalIgnoreCase);
+        _targetLabelIndices = manifest?.TargetLabelIndices is { Length: > 0 } configured
+            ? configured.Where(i => i >= 0).ToHashSet()
+            : YoloV8PostProcessor.DefaultExposedTargetIndices.ToHashSet();
+        _detectionConfidenceThreshold = manifest is not null && float.IsFinite(manifest.DetectionConfidenceThreshold)
+            ? Math.Clamp(manifest.DetectionConfidenceThreshold, 0.0f, 1.0f)
+            : 0.25f;
+        _nmsIouThreshold = manifest is not null && float.IsFinite(manifest.NmsIouThreshold)
+            ? Math.Clamp(manifest.NmsIouThreshold, 0.05f, 0.95f)
+            : 0.45f;
 
         SessionError = loadError;
         Verification = ModelManifestVerifier.Verify(manifest, manifestDirectory);
@@ -141,6 +158,11 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
                 ? NormalizationMode.MinusOneToOne
                 : NormalizationMode.ZeroToOne;
 
+    private static ResizeMode ParseResizeMode(string? resizeMode) =>
+        string.Equals(resizeMode, "Letterbox", StringComparison.OrdinalIgnoreCase)
+            ? ResizeMode.Letterbox
+            : ResizeMode.Stretch;
+
     private void TryInitializeSession(string resolvedModelPath)
     {
         try
@@ -206,7 +228,8 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
                 _isBgra,
                 _layout,
                 _normalization,
-                _manifest.ResizeBeforeCropSize);
+                _manifest.ResizeBeforeCropSize,
+                _resizeMode);
 
             var shape = _layout == TensorLayout.Nchw
                 ? new[] { 1, 3, _manifest.InputHeight, _manifest.InputWidth }
@@ -216,6 +239,7 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
             var input = NamedOnnxValue.CreateFromTensor(_inputName, dense);
 
             float[] outputs;
+            int[] outputDims;
             lock (_gate)
             {
                 if (_disposed || _session is null)
@@ -231,15 +255,35 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
                 }
 
                 using var results = _session.Run(new[] { input });
-                outputs = results.First().AsEnumerable<float>().ToArray();
+                var outputTensor = results.First().AsTensor<float>();
+                outputDims = outputTensor.Dimensions.ToArray();
+                outputs = outputTensor.ToArray();
             }
 
-            var scores = _applySoftmax ? Softmax(outputs) : outputs;
-            var rawScore = scores.Length == 0
-                ? 0.0
-                : scores[Math.Min(_positiveClassIndex, scores.Length - 1)];
+            double clamped;
+            if (_isYoloV8)
+            {
+                var numClasses = _manifest.Labels.Count > 0
+                    ? _manifest.Labels.Count
+                    : YoloV8PostProcessor.NudeNetV3Labels.Length;
 
-            var clamped = double.IsFinite(rawScore) ? Math.Clamp(rawScore, 0.0, 1.0) : 0.0;
+                clamped = YoloV8PostProcessor.ComputeMaxTargetScore(
+                    outputs,
+                    outputDims,
+                    numClasses,
+                    _targetLabelIndices,
+                    _detectionConfidenceThreshold,
+                    _nmsIouThreshold);
+            }
+            else
+            {
+                var scores = _applySoftmax ? Softmax(outputs) : outputs;
+                var rawScore = scores.Length == 0
+                    ? 0.0
+                    : scores[Math.Min(_positiveClassIndex, scores.Length - 1)];
+
+                clamped = double.IsFinite(rawScore) ? Math.Clamp(rawScore, 0.0, 1.0) : 0.0;
+            }
 
             return Task.FromResult(new InferenceScore(
                 frame.Metadata.FrameId,
