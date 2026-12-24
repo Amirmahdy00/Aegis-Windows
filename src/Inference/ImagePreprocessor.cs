@@ -12,16 +12,27 @@ public enum NormalizationMode
     ZeroToOne = 0,
 
     /// <summary>Scales uint8 RGB [0, 255] to [0.0, 1.0] then normalizes (x - 0.5) / 0.5 to [-1.0, 1.0] (Falconsai ViT).</summary>
-    MinusOneToOne = 1
+    MinusOneToOne = 1,
+
+    /// <summary>
+    /// Caffe/VGG BGR channel order with per-channel mean subtraction [104, 117, 123] and no 1/255 scaling
+    /// (Yahoo Open-NSFW / opennsfw2).
+    /// </summary>
+    CaffeBgrMean = 2
 }
 
 /// <summary>
-/// Pure in-memory BGRA/RGBA bilinear resize and RGB normalization into float tensor arrays.
-/// Matches Falconsai/nsfw_image_detection ViTImageProcessor (resample: 2 / bilinear).
-/// Zero disk writes and zero third-party imaging dependencies.
+/// Pure in-memory BGRA/RGBA bilinear resize, optional resize-then-center-crop, and normalization
+/// into float tensor arrays. Supports both RGB ([0,1] / [-1,1]) and Caffe BGR mean-subtracted
+/// Open-NSFW preprocessing. Zero disk writes and zero third-party imaging dependencies.
 /// </summary>
 public static class ImagePreprocessor
 {
+    // Training-set channel means in BGR order used by Yahoo Open-NSFW (Caffe / opennsfw2).
+    public const float CaffeMeanB = 104.0f;
+    public const float CaffeMeanG = 117.0f;
+    public const float CaffeMeanR = 123.0f;
+
     public static float[] PreprocessToFloatTensor(
         ReadOnlySpan<byte> sourcePixels,
         int srcWidth,
@@ -30,7 +41,8 @@ public static class ImagePreprocessor
         int dstHeight,
         bool isBgra = true,
         TensorLayout layout = TensorLayout.Nchw,
-        NormalizationMode normalization = NormalizationMode.ZeroToOne)
+        NormalizationMode normalization = NormalizationMode.ZeroToOne,
+        int? resizeBeforeCropSize = null)
     {
         if (srcWidth <= 0 || srcHeight <= 0)
             throw new ArgumentOutOfRangeException(nameof(srcWidth), "Source dimensions must be positive.");
@@ -41,6 +53,29 @@ public static class ImagePreprocessor
         if (sourcePixels.Length < requiredBytes)
             throw new ArgumentException($"Source buffer length {sourcePixels.Length} is smaller than required {requiredBytes} bytes.", nameof(sourcePixels));
 
+        // When resizeBeforeCropSize is specified (e.g. 256 -> center-crop 224 for Open-NSFW),
+        // sample coordinates directly against the resized virtual grid to avoid allocating an
+        // intermediate full image buffer.
+        var virtualWidth = dstWidth;
+        var virtualHeight = dstHeight;
+        var cropOffsetX = 0;
+        var cropOffsetY = 0;
+
+        if (resizeBeforeCropSize is int preSize)
+        {
+            if (preSize < dstWidth || preSize < dstHeight)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(resizeBeforeCropSize),
+                    $"resizeBeforeCropSize ({preSize}) must be >= destination dimensions ({dstWidth}x{dstHeight}).");
+            }
+
+            virtualWidth = preSize;
+            virtualHeight = preSize;
+            cropOffsetX = (preSize - dstWidth) / 2;
+            cropOffsetY = (preSize - dstHeight) / 2;
+        }
+
         var tensor = new float[checked(3 * dstWidth * dstHeight)];
         var planeSize = dstWidth * dstHeight;
         var rIdxOffset = isBgra ? 2 : 0;
@@ -50,7 +85,8 @@ public static class ImagePreprocessor
 
         for (var y = 0; y < dstHeight; y++)
         {
-            var srcYf = ((y + 0.5f) * srcHeight / dstHeight) - 0.5f;
+            var vy = y + cropOffsetY;
+            var srcYf = ((vy + 0.5f) * srcHeight / virtualHeight) - 0.5f;
             if (srcYf < 0f) srcYf = 0f;
             else if (srcYf > maxSrcY) srcYf = maxSrcY;
 
@@ -64,7 +100,8 @@ public static class ImagePreprocessor
 
             for (var x = 0; x < dstWidth; x++)
             {
-                var srcXf = ((x + 0.5f) * srcWidth / dstWidth) - 0.5f;
+                var vx = x + cropOffsetX;
+                var srcXf = ((vx + 0.5f) * srcWidth / virtualWidth) - 0.5f;
                 if (srcXf < 0f) srcXf = 0f;
                 else if (srcXf > maxSrcX) srcXf = maxSrcX;
 
@@ -98,23 +135,37 @@ public static class ImagePreprocessor
                            w10 * sourcePixels[i10 + bIdxOffset] +
                            w11 * sourcePixels[i11 + bIdxOffset];
 
-                var r = NormalizeChannel(rVal, normalization);
-                var g = NormalizeChannel(gVal, normalization);
-                var b = NormalizeChannel(bVal, normalization);
+                float c0;
+                float c1;
+                float c2;
+
+                if (normalization == NormalizationMode.CaffeBgrMean)
+                {
+                    // Open-NSFW expects BGR order with training mean subtracted and no 1/255 scaling.
+                    c0 = bVal - CaffeMeanB;
+                    c1 = gVal - CaffeMeanG;
+                    c2 = rVal - CaffeMeanR;
+                }
+                else
+                {
+                    c0 = NormalizeChannel(rVal, normalization);
+                    c1 = NormalizeChannel(gVal, normalization);
+                    c2 = NormalizeChannel(bVal, normalization);
+                }
 
                 var pixelOffset = y * dstWidth + x;
                 if (layout == TensorLayout.Nchw)
                 {
-                    tensor[pixelOffset] = r;
-                    tensor[planeSize + pixelOffset] = g;
-                    tensor[2 * planeSize + pixelOffset] = b;
+                    tensor[pixelOffset] = c0;
+                    tensor[planeSize + pixelOffset] = c1;
+                    tensor[2 * planeSize + pixelOffset] = c2;
                 }
                 else
                 {
                     var dstIndex = pixelOffset * 3;
-                    tensor[dstIndex] = r;
-                    tensor[dstIndex + 1] = g;
-                    tensor[dstIndex + 2] = b;
+                    tensor[dstIndex] = c0;
+                    tensor[dstIndex + 1] = c1;
+                    tensor[dstIndex + 2] = c2;
                 }
             }
         }

@@ -49,6 +49,60 @@ public sealed class ImagePreprocessorTests
     }
 
     [Fact]
+    public void PreprocessToFloatTensor_CaffeBgrMean_OutputsBgrMinusTrainingMeans_InNhwc()
+    {
+        // 1x1 BGRA pixel: B=204, G=117, R=23, A=255
+        byte[] pixel = [204, 117, 23, 255];
+
+        var tensor = ImagePreprocessor.PreprocessToFloatTensor(
+            pixel, 1, 1, 1, 1,
+            isBgra: true,
+            TensorLayout.Nhwc,
+            NormalizationMode.CaffeBgrMean);
+
+        Assert.Equal(3, tensor.Length);
+        Assert.Equal(100.0f, tensor[0], 3);   // B: 204 - 104 = +100
+        Assert.Equal(0.0f, tensor[1], 3);     // G: 117 - 117 = 0
+        Assert.Equal(-100.0f, tensor[2], 3);  // R: 23 - 123 = -100
+    }
+
+    [Fact]
+    public void PreprocessToFloatTensor_ResizeBeforeCenterCrop_SamplesCenterRegionOnly()
+    {
+        // 4x4 BGRA image with black border and white 2x2 center
+        var pixels = new byte[4 * 4 * 4];
+        for (var y = 0; y < 4; y++)
+        {
+            for (var x = 0; x < 4; x++)
+            {
+                var isCenter = x is 1 or 2 && y is 1 or 2;
+                var val = isCenter ? (byte)255 : (byte)0;
+                var offset = (y * 4 + x) * 4;
+                pixels[offset] = val;
+                pixels[offset + 1] = val;
+                pixels[offset + 2] = val;
+                pixels[offset + 3] = 255;
+            }
+        }
+
+        // Virtual 4x4 resize -> center crop 2x2 should yield pure white pixels (255 - Caffe mean)
+        var tensor = ImagePreprocessor.PreprocessToFloatTensor(
+            pixels, 4, 4, 2, 2,
+            isBgra: true,
+            TensorLayout.Nhwc,
+            NormalizationMode.CaffeBgrMean,
+            resizeBeforeCropSize: 4);
+
+        Assert.Equal(3 * 2 * 2, tensor.Length);
+        for (var i = 0; i < 4; i++)
+        {
+            Assert.Equal(255.0f - ImagePreprocessor.CaffeMeanB, tensor[i * 3], 2);
+            Assert.Equal(255.0f - ImagePreprocessor.CaffeMeanG, tensor[i * 3 + 1], 2);
+            Assert.Equal(255.0f - ImagePreprocessor.CaffeMeanR, tensor[i * 3 + 2], 2);
+        }
+    }
+
+    [Fact]
     public void PreprocessToFloatTensor_BilinearResize_ProducesIntermediateValues()
     {
         // 2x1 BGRA gradient: left pixel black, right pixel white

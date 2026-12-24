@@ -73,6 +73,41 @@ public sealed class OnnxContentClassifierTests
     }
 
     [Fact]
+    public void OpenNsfwLiteTemplateManifest_DeserializesCleanly_AndFailsClosedWhileUnpinned()
+    {
+        var json = """
+        {
+          "modelPath": "open_nsfw.onnx",
+          "expectedSha256": "COMPUTE_AND_PIN_AFTER_DOWNLOAD",
+          "inputWidth": 224,
+          "inputHeight": 224,
+          "labels": ["sfw", "nsfw"],
+          "license": "BSD-2-Clause (model weights, Yahoo Inc. 2016); MIT (ONNX packaging)",
+          "provenance": "Yahoo Open-NSFW via bhky/opennsfw2 / Robinbinu/yahoo-open-nsfw-onnx",
+          "isApproved": false,
+          "normalization": "CaffeBgrMean",
+          "layout": "Nhwc",
+          "applySoftmax": false,
+          "positiveLabelIndex": 1,
+          "resizeBeforeCropSize": 256
+        }
+        """;
+
+        var manifest = JsonSerializer.Deserialize<ModelManifest>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+        Assert.NotNull(manifest);
+        Assert.Equal("CaffeBgrMean", manifest!.Normalization);
+        Assert.Equal("Nhwc", manifest.Layout);
+        Assert.False(manifest.ApplySoftmax);
+        Assert.Equal(1, manifest.PositiveLabelIndex);
+        Assert.Equal(256, manifest.ResizeBeforeCropSize);
+        Assert.False(manifest.IsApproved);
+
+        var verification = ModelManifestVerifier.Verify(manifest);
+        Assert.False(verification.IsVerified);
+        Assert.Equal("model_not_approved_fail_closed", verification.ReasonCode);
+    }
+
+    [Fact]
     public void FalconsaiTemplateManifest_DeserializesCleanly_AndFailsClosedWhileUnpinned()
     {
         var json = """

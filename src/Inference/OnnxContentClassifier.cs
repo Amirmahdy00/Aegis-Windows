@@ -9,7 +9,8 @@ namespace Aegis.Inference;
 /// <summary>
 /// On-device ONNX Runtime CPU classifier with strict fail-closed manifest &amp; SHA-256 verification.
 /// Supports relative model paths resolved against the manifest directory, configurable normalization
-/// (ZeroToOne / MinusOneToOne), numerically stable Softmax, and explicit session-init error reporting.
+/// (ZeroToOne / MinusOneToOne / CaffeBgrMean), optional resize-before-center-crop (e.g. 256 -&gt; 224
+/// for Yahoo Open-NSFW), numerically stable Softmax, and explicit session-init error reporting.
 /// </summary>
 public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
 {
@@ -134,9 +135,11 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
         fallback;
 
     private static NormalizationMode ParseNormalization(string? normalization) =>
-        string.Equals(normalization, "MinusOneToOne", StringComparison.OrdinalIgnoreCase)
-            ? NormalizationMode.MinusOneToOne
-            : NormalizationMode.ZeroToOne;
+        string.Equals(normalization, "CaffeBgrMean", StringComparison.OrdinalIgnoreCase)
+            ? NormalizationMode.CaffeBgrMean
+            : string.Equals(normalization, "MinusOneToOne", StringComparison.OrdinalIgnoreCase)
+                ? NormalizationMode.MinusOneToOne
+                : NormalizationMode.ZeroToOne;
 
     private void TryInitializeSession(string resolvedModelPath)
     {
@@ -202,7 +205,8 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
                 _manifest.InputHeight,
                 _isBgra,
                 _layout,
-                _normalization);
+                _normalization,
+                _manifest.ResizeBeforeCropSize);
 
             var shape = _layout == TensorLayout.Nchw
                 ? new[] { 1, 3, _manifest.InputHeight, _manifest.InputWidth }

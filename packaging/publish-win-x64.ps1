@@ -1,7 +1,7 @@
 param(
     [switch]$SelfContained = $false,
     [bool]$BundleModel = $true,
-    [string]$OutputDir = "artifacts\win-x64"
+    [string]$OutputDir = "artifacts\win-x64-lite"
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,7 +14,7 @@ $publishArgs = @(
     "-o", $OutputDir
 )
 
-Write-Host "Publishing Aegis.DesktopGui to $OutputDir..."
+Write-Host "Publishing Aegis.DesktopGui (Lite) to $OutputDir..."
 dotnet @publishArgs
 
 # Verify native ONNX Runtime library is present in the published output.
@@ -29,13 +29,13 @@ New-Item -ItemType Directory -Force -Path (Join-Path $OutputDir "config") | Out-
 New-Item -ItemType Directory -Force -Path (Join-Path $OutputDir "docs") | Out-Null
 
 Copy-Item "config\defaults.json" -Destination (Join-Path $OutputDir "config\defaults.json") -Force
-Copy-Item "config\model-manifest.falconsai-uint8.json" -Destination (Join-Path $OutputDir "config\model-manifest.falconsai-uint8.json") -Force
+Copy-Item "config\model-manifest.open-nsfw-lite.json" -Destination (Join-Path $OutputDir "config\model-manifest.open-nsfw-lite.json") -Force
 Copy-Item "README.md", "SECURITY.md", "docs\local-model-setup.md", "docs\model-card.md", "third_party\NOTICES.md" -Destination (Join-Path $OutputDir "docs") -Force
 
 if ($BundleModel) {
     $modelsOut = Join-Path $OutputDir "models"
-    Write-Host "Bundling Falconsai ONNX UINT8/QUInt8 model into $modelsOut (SHA-256 pinned, relative manifest path)..."
+    Write-Host "Bundling Yahoo Open-NSFW ONNX Lite model into $modelsOut (SHA-256 pinned, relative manifest path)..."
     & (Join-Path $PSScriptRoot "download-model.ps1") -OutputDir $modelsOut -Approve -UseRelativeModelPath
 }
 
-Write-Host "Publish complete. No system services were installed."
+Write-Host "Lite publish complete. No system services were installed."

@@ -1,5 +1,5 @@
 param(
-    [string]$OutputDir = (Join-Path (Join-Path $env:LOCALAPPDATA "AegisWindows") "models"),
+    [string]$OutputDir = (Join-Path (Join-Path $env:LOCALAPPDATA "AegisWindowsLite") "models"),
     [switch]$Approve,
     [switch]$UseRelativeModelPath,
     [switch]$UpdateConfig
@@ -7,18 +7,19 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-# Use QUInt8 (model_uint8.onnx) instead of signed INT8 (model_int8.onnx) to avoid
-# ONNX Runtime 1.19.2 CPU NotImplemented error for ConvInteger(10).
-$modelUrl = "https://huggingface.co/onnx-community/nsfw_image_detection-ONNX/resolve/main/onnx/model_uint8.onnx"
-$baseDir = Join-Path $env:LOCALAPPDATA "AegisWindows"
-$modelFileName = "falconsai-nsfw-uint8.onnx"
+# Lightweight Yahoo Open-NSFW ONNX model (~22.7 MiB / 23,792,792 bytes).
+# Weights license: BSD-2-Clause (Yahoo Inc., 2016); packaging repo license: MIT.
+# Pinned to verified commit 835f53e93d178e4f4434700073306602d318ffac.
+$modelUrl = "https://raw.githubusercontent.com/Robinbinu/yahoo-open-nsfw-onnx/835f53e93d178e4f4434700073306602d318ffac/src/yahoo_open_nsfw_onnx/open_nsfw.onnx"
+$baseDir = Join-Path $env:LOCALAPPDATA "AegisWindowsLite"
+$modelFileName = "open_nsfw.onnx"
 $modelFile = Join-Path $OutputDir $modelFileName
 $manifestFile = Join-Path $OutputDir "model-manifest.json"
 $configFile = Join-Path $baseDir "config.json"
 
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 
-Write-Host "Downloading Falconsai/nsfw_image_detection ONNX UINT8/QUInt8 (~83.3 MB, Apache-2.0) to $modelFile..."
+Write-Host "Downloading Yahoo Open-NSFW ONNX Lite (~22.7 MiB, BSD-2-Clause weights) to $modelFile..."
 Invoke-WebRequest -Uri $modelUrl -OutFile $modelFile -UseBasicParsing
 
 $fileInfo = Get-Item -Path $modelFile
@@ -42,19 +43,20 @@ if ($Approve) {
 $manifestModelPath = if ($UseRelativeModelPath) { $modelFileName } else { $modelFile }
 
 $manifest = [ordered]@{
-    modelPath          = $manifestModelPath
-    expectedSha256     = $hash
-    inputWidth         = 224
-    inputHeight        = 224
-    labels             = @("normal", "nsfw")
-    license            = "Apache-2.0"
-    provenance         = "Falconsai/nsfw_image_detection exported via onnx-community/nsfw_image_detection-ONNX (onnx/model_uint8.onnx)"
-    isApproved         = $isApproved
-    normalization      = "MinusOneToOne"
-    layout             = "Nchw"
-    applySoftmax       = $true
-    positiveLabelIndex = 1
-    downloadUrl        = $modelUrl
+    modelPath            = $manifestModelPath
+    expectedSha256       = $hash
+    inputWidth           = 224
+    inputHeight          = 224
+    labels               = @("sfw", "nsfw")
+    license              = "BSD-2-Clause (model weights, Yahoo Inc. 2016); MIT (ONNX packaging)"
+    provenance           = "Yahoo Open-NSFW (yahoo/open_nsfw) via bhky/opennsfw2 Keras port, ONNX export from Robinbinu/yahoo-open-nsfw-onnx (commit 835f53e93d178e4f4434700073306602d318ffac)"
+    isApproved           = $isApproved
+    normalization        = "CaffeBgrMean"
+    layout               = "Nhwc"
+    applySoftmax         = $false
+    positiveLabelIndex   = 1
+    downloadUrl          = $modelUrl
+    resizeBeforeCropSize = 256
 }
 
 # Write UTF-8 WITHOUT BOM so System.Text.Json works cleanly across Windows PowerShell 5.1 and pwsh 7+.
