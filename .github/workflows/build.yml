@@ -1,8 +1,8 @@
-name: Build Windows x64
+name: Build Windows x64 Lite
 
 on:
   push:
-    branches: [ main ]
+    branches: [ lite ]
   workflow_dispatch:
 
 permissions:
@@ -20,30 +20,30 @@ jobs:
         with:
           dotnet-version: "8.0.x"
 
-      - name: Publish Windows x64 (with bundled INT8 model)
+      - name: Publish Windows x64 Lite (with bundled Open-NSFW model)
         shell: pwsh
         run: |
-          ./packaging/publish-win-x64.ps1 -BundleModel:$true -OutputDir artifacts/win-x64
+          ./packaging/publish-win-x64.ps1 -BundleModel:$true -OutputDir artifacts/win-x64-lite
 
       - name: Zip build output
         shell: pwsh
         run: |
-          Compress-Archive -Path artifacts/win-x64/* -DestinationPath app-windows-x64.zip -Force
+          Compress-Archive -Path artifacts/win-x64-lite/* -DestinationPath app-windows-x64-lite.zip -Force
 
-      - name: Upload Windows artifact
+      - name: Upload Windows Lite artifact
         uses: actions/upload-artifact@v4
         with:
-          name: app-windows-x64
-          path: app-windows-x64.zip
+          name: app-windows-x64-lite
+          path: app-windows-x64-lite.zip
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: build-${{ github.run_number }}
-          name: Build ${{ github.run_number }}
+          tag_name: lite-build-${{ github.run_number }}
+          name: Lite Build ${{ github.run_number }}
           body: |
-            Built from commit ${{ github.sha }}
+            Lite build (open_nsfw.onnx) from commit ${{ github.sha }}
             Run number: ${{ github.run_number }}
-          files: app-windows-x64.zip
+          files: app-windows-x64-lite.zip
           draft: false
           prerelease: false
