@@ -101,7 +101,7 @@ public sealed class ModelManifestVerifierTests
         Directory.CreateDirectory(tempDir);
         try
         {
-            var fileName = "falconsai-nsfw-int8.onnx";
+            var fileName = "falconsai-nsfw-uint8.onnx";
             byte[] bytes = [5, 6, 7, 8];
             var fullPath = Path.Combine(tempDir, fileName);
             File.WriteAllBytes(fullPath, bytes);

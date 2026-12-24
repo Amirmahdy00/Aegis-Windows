@@ -77,13 +77,13 @@ public sealed class OnnxContentClassifierTests
     {
         var json = """
         {
-          "modelPath": "falconsai-nsfw-int8.onnx",
+          "modelPath": "falconsai-nsfw-uint8.onnx",
           "expectedSha256": "COMPUTE_AND_PIN_AFTER_DOWNLOAD",
           "inputWidth": 224,
           "inputHeight": 224,
           "labels": ["normal", "nsfw"],
           "license": "Apache-2.0",
-          "provenance": "Falconsai/nsfw_image_detection exported via onnx-community/nsfw_image_detection-ONNX (onnx/model_int8.onnx)",
+          "provenance": "Falconsai/nsfw_image_detection exported via onnx-community/nsfw_image_detection-ONNX (onnx/model_uint8.onnx)",
           "isApproved": false,
           "normalization": "MinusOneToOne",
           "layout": "Nchw",

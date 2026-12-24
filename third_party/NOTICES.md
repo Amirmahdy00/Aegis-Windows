@@ -12,7 +12,7 @@ All other production modules (`SharedContracts`, `Policy`, `Storage`, `Capture`,
 
 | Model | Export | License | Provenance |
 | --- | --- | --- | --- |
-| `Falconsai/nsfw_image_detection` | `onnx-community/nsfw_image_detection-ONNX` (`onnx/model_int8.onnx`) | Apache-2.0 | Hugging Face (pinned locally via SHA-256 in `packaging/download-model.ps1`) |
+| `Falconsai/nsfw_image_detection` | `onnx-community/nsfw_image_detection-ONNX` (`onnx/model_uint8.onnx`) | Apache-2.0 | Hugging Face (pinned locally via SHA-256 in `packaging/download-model.ps1`) |
 
 ## Test Dependencies (`tests/Unit/Aegis.UnitTests.csproj`)
 

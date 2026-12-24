@@ -12,7 +12,7 @@ public interface IProcessEnumerator
 
 /// <summary>
 /// Read-only enumerator of running processes returning strong ProcessInstanceId metadata.
-/// Performs best-effort Authenticode signer thumbprint inspection on Windows.
+/// Performs best-effort Authenticode signer thumbprint inspection and friendly name lookup on Windows.
 /// Gracefully skips elevated, protected, or exited processes without failing.
 /// </summary>
 public sealed class RunningProcessEnumerator : IProcessEnumerator
@@ -56,6 +56,31 @@ public sealed class RunningProcessEnumerator : IProcessEnumerator
         }
 
         return results.OrderBy(p => p.ProcessId).ToList();
+    }
+
+    public static string GetFriendlyDisplayName(string executablePath)
+    {
+        if (string.IsNullOrWhiteSpace(executablePath))
+            return "Unknown";
+
+        var fallback = Path.GetFileNameWithoutExtension(executablePath);
+        if (!OperatingSystem.IsWindows())
+            return fallback;
+
+        try
+        {
+            var info = FileVersionInfo.GetVersionInfo(executablePath);
+            if (!string.IsNullOrWhiteSpace(info.FileDescription))
+                return info.FileDescription.Trim();
+            if (!string.IsNullOrWhiteSpace(info.ProductName))
+                return info.ProductName.Trim();
+        }
+        catch
+        {
+            // Fall back to executable filename without extension.
+        }
+
+        return fallback;
     }
 
     public static string? TryReadSignerThumbprint(string executablePath)

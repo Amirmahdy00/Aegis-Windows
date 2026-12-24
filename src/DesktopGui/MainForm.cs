@@ -32,6 +32,7 @@ public sealed class MainForm : Form
 
     private readonly ListView _lvRunning = new();
     private readonly ListView _lvTargets = new();
+    private readonly CheckBox _chkOnlyWithWindows = new();
     private readonly TextBox _txtSigner = new();
     private readonly CheckBox _chkAllowTerminate = new();
 
@@ -273,24 +274,31 @@ public sealed class MainForm : Form
         var split = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal, SplitterDistance = 260 };
 
         var topPanel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(8) };
-        var topHeader = new Label { Text = "Accessible Running Processes (or use 'Choose App (.exe)' for installed apps)", Dock = DockStyle.Top, Height = 22 };
+        var topHeader = new Label { Text = "Running Apps (deduplicated by executable path — or use 'Choose App (.exe)' for installed apps)", Dock = DockStyle.Top, Height = 22 };
 
         _lvRunning.Dock = DockStyle.Fill;
         _lvRunning.View = View.Details;
         _lvRunning.FullRowSelect = true;
+        _lvRunning.Columns.Add("App", 310);
         _lvRunning.Columns.Add("PID", 70);
-        _lvRunning.Columns.Add("Created (UTC)", 190);
-        _lvRunning.Columns.Add("Normalized Executable Path", 560);
+        _lvRunning.Columns.Add("Executable Path", 500);
 
-        var topControls = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 40, Padding = new Padding(0, 6, 0, 0) };
-        var btnRefreshProc = new Button { Text = "Refresh Processes", AutoSize = true };
+        var topControls = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, WrapContents = true, Padding = new Padding(0, 6, 0, 0) };
+        var btnRefreshProc = new Button { Text = "Refresh Apps", AutoSize = true };
         btnRefreshProc.Click += (_, _) => RefreshRunningProcesses();
 
         var btnChooseExe = new Button { Text = "Choose App (.exe)...", AutoSize = true };
         btnChooseExe.Click += (_, _) => ChooseAppExecutable();
 
+        _chkOnlyWithWindows.Text = "Show only apps with open windows";
+        _chkOnlyWithWindows.AutoSize = true;
+        _chkOnlyWithWindows.Checked = true;
+        _chkOnlyWithWindows.Padding = new Padding(8, 3, 4, 0);
+        _chkOnlyWithWindows.CheckedChanged += (_, _) => RefreshRunningProcesses();
+
         topControls.Controls.Add(btnRefreshProc);
         topControls.Controls.Add(btnChooseExe);
+        topControls.Controls.Add(_chkOnlyWithWindows);
         topControls.Controls.Add(new Label { Text = "Optional Signer:", AutoSize = true, Padding = new Padding(8, 6, 0, 0) });
         _txtSigner.Width = 140;
         topControls.Controls.Add(_txtSigner);
@@ -743,11 +751,51 @@ public sealed class MainForm : Form
     {
         _lastRunning = _processEnumerator.EnumerateAccessibleProcesses();
         _lvRunning.Items.Clear();
-        foreach (var p in _lastRunning)
+
+        var grouped = _lastRunning
+            .Where(p => !string.IsNullOrWhiteSpace(p.NormalizedPath))
+            .GroupBy(p => p.NormalizedPath, StringComparer.OrdinalIgnoreCase)
+            .Select(g =>
+            {
+                var ranked = g
+                    .Select(p => new
+                    {
+                        Instance = p,
+                        VisibleWindows = _windowDiscovery.EnumerateWindowsForProcess(p.ProcessId)
+                            .Count(w => w.IsVisible && !w.IsMinimized)
+                    })
+                    .OrderByDescending(x => x.VisibleWindows)
+                    .ThenBy(x => x.Instance.ProcessId)
+                    .ToList();
+
+                var rep = ranked[0].Instance;
+                var totalVisibleWindows = ranked.Sum(x => x.VisibleWindows);
+                var instanceCount = ranked.Count;
+                var friendlyName = RunningProcessEnumerator.GetFriendlyDisplayName(rep.NormalizedPath);
+
+                return (Representative: rep, DisplayName: friendlyName, VisibleWindowCount: totalVisibleWindows, InstanceCount: instanceCount);
+            })
+            .Where(x => !_chkOnlyWithWindows.Checked || x.VisibleWindowCount > 0)
+            .OrderByDescending(x => x.VisibleWindowCount > 0)
+            .ThenBy(x => x.DisplayName, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(x => x.Representative.NormalizedPath, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        foreach (var entry in grouped)
         {
-            var item = new ListViewItem(p.ProcessId.ToString()) { Tag = p };
-            item.SubItems.Add(p.CreationTimeUtc.ToString("O"));
-            item.SubItems.Add(p.NormalizedPath);
+            var details = new List<string>();
+            if (entry.VisibleWindowCount > 0)
+                details.Add(entry.VisibleWindowCount == 1 ? "1 window" : $"{entry.VisibleWindowCount} windows");
+            if (entry.InstanceCount > 1)
+                details.Add($"{entry.InstanceCount} instances");
+
+            var label = details.Count > 0
+                ? $"{entry.DisplayName} ({string.Join(", ", details)})"
+                : entry.DisplayName;
+
+            var item = new ListViewItem(label) { Tag = entry.Representative };
+            item.SubItems.Add(entry.Representative.ProcessId.ToString());
+            item.SubItems.Add(entry.Representative.NormalizedPath);
             _lvRunning.Items.Add(item);
         }
     }
