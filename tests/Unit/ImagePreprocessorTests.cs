@@ -154,6 +154,61 @@ public sealed class ImagePreprocessorTests
     }
 
     [Fact]
+    public void PreprocessToFloatTensor_Letterbox_AutoCropsBlackSidebars_AndKeepsCenterContent()
+    {
+        // 160x80 BGRA frame with 40px pure black sidebars on left/right and an 80x80 bright red center.
+        const int srcW = 160;
+        const int srcH = 80;
+        const int dstSize = 80;
+        var pixels = new byte[srcW * srcH * 4];
+        for (var y = 0; y < srcH; y++)
+        {
+            for (var x = 0; x < srcW; x++)
+            {
+                var idx = (y * srcW + x) * 4;
+                var inCenter = x >= 40 && x < 120;
+                pixels[idx] = 0;                         // B
+                pixels[idx + 1] = 0;                     // G
+                pixels[idx + 2] = inCenter ? (byte)255 : (byte)0; // R
+                pixels[idx + 3] = 255;                   // A
+            }
+        }
+
+        var tensor = ImagePreprocessor.PreprocessToFloatTensor(
+            pixels, srcW, srcH, dstSize, dstSize,
+            isBgra: true,
+            TensorLayout.Nchw,
+            NormalizationMode.ZeroToOne,
+            resizeMode: ResizeMode.Letterbox);
+
+        var planeSize = dstSize * dstSize;
+        // Because the 40px black sidebars are cropped away, the 80x80 red center fills the entire 80x80 tensor.
+        Assert.Equal(1.0f, tensor[0], 3);               // Top-left R
+        Assert.Equal(0.0f, tensor[planeSize], 3);       // Top-left G
+        Assert.Equal(0.0f, tensor[2 * planeSize], 3);   // Top-left B
+        Assert.Equal(1.0f, tensor[dstSize - 1], 3);     // Top-right R
+        Assert.Equal(1.0f, tensor[(dstSize / 2) * dstSize + (dstSize / 2)], 3); // Center R
+    }
+
+    [Fact]
+    public void PreprocessToFloatTensor_Letterbox_AllBlackFrame_FallsBackWithoutError()
+    {
+        var black = new byte[128 * 96 * 4];
+        var cropped = ImagePreprocessor.TryFindNonBlackBounds(black, 128, 96, isBgra: true, out _, out _, out _, out _);
+        Assert.False(cropped);
+
+        var tensor = ImagePreprocessor.PreprocessToFloatTensor(
+            black, 128, 96, 32, 32,
+            isBgra: true,
+            TensorLayout.Nchw,
+            NormalizationMode.ZeroToOne,
+            resizeMode: ResizeMode.Letterbox);
+
+        Assert.Equal(3 * 32 * 32, tensor.Length);
+        Assert.All(tensor, v => Assert.True(float.IsFinite(v)));
+    }
+
+    [Fact]
     public void PreprocessToFloatTensor_BilinearResize_ProducesIntermediateValues()
     {
         // 2x1 BGRA gradient: left pixel black, right pixel white

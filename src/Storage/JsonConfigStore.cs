@@ -23,7 +23,7 @@ public sealed record AegisUserConfig(
     public static AegisUserConfig CreateConservativeDefaults() => new(
         SchemaVersion: 1,
         IsPlaceholder: true,
-        PositiveThresholdPlaceholder: 0.85,
+        PositiveThresholdPlaceholder: 0.55,
         ConfirmationCountPlaceholder: 3,
         GracePeriodMsPlaceholder: 3000,
         MaxFrameAgeMsPlaceholder: 5000,
