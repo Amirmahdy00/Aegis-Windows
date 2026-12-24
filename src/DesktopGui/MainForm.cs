@@ -10,6 +10,8 @@ namespace Aegis.DesktopGui;
 
 public sealed class MainForm : Form
 {
+    private const int MaxSessionLogEntries = 200;
+
     private readonly string _configPath;
     private readonly string _auditPath;
     private readonly JsonConfigStore _configStore;
@@ -29,6 +31,7 @@ public sealed class MainForm : Form
     private readonly Button _btnStart = new();
     private readonly Button _btnPause = new();
     private readonly TextBox _txtRunOutput = new();
+    private readonly LinkedList<string> _sessionLogEntries = new();
 
     private readonly ListView _lvRunning = new();
     private readonly ListView _lvTargets = new();
@@ -149,6 +152,16 @@ public sealed class MainForm : Form
         previous?.Dispose();
     }
 
+    private void AppendSessionLog(string entry)
+    {
+        // Newest-at-top keeps the latest tick visible immediately without forcing scroll jumps.
+        _sessionLogEntries.AddFirst(entry);
+        while (_sessionLogEntries.Count > MaxSessionLogEntries)
+            _sessionLogEntries.RemoveLast();
+
+        _txtRunOutput.Text = string.Join("\r\n------------------------------------------------------------\r\n", _sessionLogEntries);
+    }
+
     private string? ResolveEffectiveManifestPath()
     {
         if (!string.IsNullOrWhiteSpace(_config.ModelManifestPath))
@@ -194,7 +207,7 @@ public sealed class MainForm : Form
         }
 
         _config = AegisUserConfig.CreateConservativeDefaults();
-        _txtRunOutput.Text = $"FAIL-CLOSED: Config load failed ({load.ReasonCode}): {load.Detail}\r\nUsing safe empty in-memory defaults until corrected.";
+        AppendSessionLog($"FAIL-CLOSED: Config load failed ({load.ReasonCode}): {load.Detail}\r\nUsing safe empty in-memory defaults until corrected.");
     }
 
     private TabPage BuildStatusTab()
@@ -243,10 +256,26 @@ public sealed class MainForm : Form
         var btnRun = new Button { Text = "Run Single Check", AutoSize = true };
         btnRun.Click += async (_, _) => await RunSingleCheckAsync();
 
+        var btnCopyLog = new Button { Text = "Copy Log", AutoSize = true };
+        btnCopyLog.Click += (_, _) =>
+        {
+            if (!string.IsNullOrEmpty(_txtRunOutput.Text))
+                Clipboard.SetText(_txtRunOutput.Text);
+        };
+
+        var btnClearLog = new Button { Text = "Clear Log", AutoSize = true };
+        btnClearLog.Click += (_, _) =>
+        {
+            _sessionLogEntries.Clear();
+            _txtRunOutput.Clear();
+        };
+
         btnPanel.Controls.Add(_btnStart);
         btnPanel.Controls.Add(_btnPause);
         btnPanel.Controls.Add(btnRefresh);
         btnPanel.Controls.Add(btnRun);
+        btnPanel.Controls.Add(btnCopyLog);
+        btnPanel.Controls.Add(btnClearLog);
 
         _txtRunOutput.Multiline = true;
         _txtRunOutput.ReadOnly = true;
@@ -751,7 +780,7 @@ public sealed class MainForm : Form
 
                 if (snapshot.LastDecision is not null)
                 {
-                    _txtRunOutput.Text = FormatCheckOutput("Last tick", snapshot.LastTickUtc, snapshot.LastDecision, snapshot.Health, snapshot.Telemetry);
+                    AppendSessionLog(FormatCheckOutput("Last tick", snapshot.LastTickUtc, snapshot.LastDecision, snapshot.Health, snapshot.Telemetry));
                 }
 
                 RefreshStatus();
@@ -1005,7 +1034,7 @@ public sealed class MainForm : Form
         var procs = _processEnumerator.EnumerateAccessibleProcesses();
         if (procs.Count == 0)
         {
-            _txtRunOutput.Text = "No accessible running processes found.";
+            AppendSessionLog($"Check completed at {nowUtc:O}\r\nNo accessible running processes found.");
             return;
         }
 
@@ -1024,7 +1053,7 @@ public sealed class MainForm : Form
             last = await orchestrator.TickAsync(procs[0], nowUtc);
         }
 
-        _txtRunOutput.Text = FormatCheckOutput("Check completed at", nowUtc, last, orchestrator.CurrentHealth, orchestrator.LastTelemetry);
+        AppendSessionLog(FormatCheckOutput("Check completed at", nowUtc, last, orchestrator.CurrentHealth, orchestrator.LastTelemetry));
 
         RefreshStatus();
         RefreshAuditList();
