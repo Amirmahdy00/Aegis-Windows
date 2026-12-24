@@ -10,8 +10,9 @@ namespace Aegis.Inference;
 /// On-device ONNX Runtime CPU classifier/detector with strict fail-closed manifest &amp; SHA-256 verification.
 /// Supports relative model paths resolved against the manifest directory, configurable normalization
 /// (ZeroToOne / MinusOneToOne / CaffeBgrMean), Stretch or Letterbox (gray 114 pad) resizing,
-/// optional resize-before-center-crop, classification Softmax, YOLOv8 object-detection post-processing
-/// (NudeNet v3 320n.onnx), and explicit session-init error reporting.
+/// optional resize-before-center-crop, explicit CropRect (Motion ROI / Uniform Border Auto-Crop),
+/// classification Softmax, YOLOv8 object-detection post-processing (NudeNet v3 320n.onnx),
+/// and explicit session-init error reporting.
 /// </summary>
 public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
 {
@@ -229,7 +230,8 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
                 _layout,
                 _normalization,
                 _manifest.ResizeBeforeCropSize,
-                _resizeMode);
+                _resizeMode,
+                cropRect: frame.RegionOfInterest);
 
             var shape = _layout == TensorLayout.Nchw
                 ? new[] { 1, 3, _manifest.InputHeight, _manifest.InputWidth }

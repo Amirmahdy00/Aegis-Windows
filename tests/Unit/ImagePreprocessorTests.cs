@@ -191,10 +191,91 @@ public sealed class ImagePreprocessorTests
     }
 
     [Fact]
+    public void TryFindContentBounds_AutoCropsWhiteLightModeSidebars()
+    {
+        // 160x80 BGRA frame with 40px pure white sidebars (Light Mode) and an 80x80 pure blue center.
+        const int srcW = 160;
+        const int srcH = 80;
+        const int dstSize = 80;
+        var pixels = new byte[srcW * srcH * 4];
+        for (var y = 0; y < srcH; y++)
+        {
+            for (var x = 0; x < srcW; x++)
+            {
+                var idx = (y * srcW + x) * 4;
+                var inCenter = x >= 40 && x < 120;
+                pixels[idx] = 255;                                // B
+                pixels[idx + 1] = inCenter ? (byte)0 : (byte)255; // G
+                pixels[idx + 2] = inCenter ? (byte)0 : (byte)255; // R
+                pixels[idx + 3] = 255;                            // A
+            }
+        }
+
+        var found = ImagePreprocessor.TryFindContentBounds(pixels, srcW, srcH, isBgra: true, out var cx, out var cy, out var cw, out var ch);
+        Assert.True(found);
+        Assert.Equal(40, cx);
+        Assert.Equal(0, cy);
+        Assert.Equal(80, cw);
+        Assert.Equal(80, ch);
+
+        var tensor = ImagePreprocessor.PreprocessToFloatTensor(
+            pixels, srcW, srcH, dstSize, dstSize,
+            isBgra: true,
+            TensorLayout.Nchw,
+            NormalizationMode.ZeroToOne,
+            resizeMode: ResizeMode.Letterbox);
+
+        var planeSize = dstSize * dstSize;
+        Assert.Equal(0.0f, tensor[0], 3);               // Top-left R (blue center fills frame)
+        Assert.Equal(0.0f, tensor[planeSize], 3);       // Top-left G
+        Assert.Equal(1.0f, tensor[2 * planeSize], 3);   // Top-left B
+    }
+
+    [Fact]
+    public void TryFindContentBounds_IgnoresTopBrowserChromeStrip_WhenCroppingBlackSidebars()
+    {
+        // 200x100 BGRA frame:
+        // - Top 10% (y=0..9): simulated gray browser toolbar strip with alternating icons.
+        // - Remaining body (y=10..99): 50px black sidebars on left/right and 100px red center video.
+        const int srcW = 200;
+        const int srcH = 100;
+        var pixels = new byte[srcW * srcH * 4];
+        for (var y = 0; y < srcH; y++)
+        {
+            for (var x = 0; x < srcW; x++)
+            {
+                var idx = (y * srcW + x) * 4;
+                if (y < 10)
+                {
+                    var toolbarVal = (byte)(x % 8 < 4 ? 128 : 180);
+                    pixels[idx] = toolbarVal;
+                    pixels[idx + 1] = toolbarVal;
+                    pixels[idx + 2] = toolbarVal;
+                    pixels[idx + 3] = 255;
+                }
+                else
+                {
+                    var inVideo = x >= 50 && x < 150;
+                    pixels[idx] = 0;
+                    pixels[idx + 1] = 0;
+                    pixels[idx + 2] = inVideo ? (byte)255 : (byte)0;
+                    pixels[idx + 3] = 255;
+                }
+            }
+        }
+
+        var found = ImagePreprocessor.TryFindContentBounds(pixels, srcW, srcH, isBgra: true, out var cx, out _, out var cw, out var ch);
+        Assert.True(found);
+        Assert.Equal(50, cx);
+        Assert.Equal(100, cw);
+        Assert.True(ch >= 64);
+    }
+
+    [Fact]
     public void PreprocessToFloatTensor_Letterbox_AllBlackFrame_FallsBackWithoutError()
     {
         var black = new byte[128 * 96 * 4];
-        var cropped = ImagePreprocessor.TryFindNonBlackBounds(black, 128, 96, isBgra: true, out _, out _, out _, out _);
+        var cropped = ImagePreprocessor.TryFindContentBounds(black, 128, 96, isBgra: true, out _, out _, out _, out _);
         Assert.False(cropped);
 
         var tensor = ImagePreprocessor.PreprocessToFloatTensor(

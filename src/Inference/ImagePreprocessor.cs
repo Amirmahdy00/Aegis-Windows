@@ -1,3 +1,5 @@
+using Aegis.Capture;
+
 namespace Aegis.Inference;
 
 public enum TensorLayout
@@ -35,7 +37,8 @@ public enum ResizeMode
 
 /// <summary>
 /// Pure in-memory BGRA/RGBA bilinear resize, optional resize-then-center-crop or aspect-ratio-preserving
-/// letterbox padding (with zero-allocation black-bar auto-cropping), and normalization into float tensor arrays.
+/// letterbox padding (with zero-allocation uniform-border auto-cropping for Dark/Light/Gray themes),
+/// optional explicit CropRect (for Motion ROI), and normalization into float tensor arrays.
 /// Zero disk writes and zero third-party imaging dependencies.
 /// </summary>
 public static class ImagePreprocessor
@@ -48,8 +51,9 @@ public static class ImagePreprocessor
     // Standard YOLOv8 / Ultralytics letterbox fill value.
     public const byte DefaultLetterboxPadValue = 114;
 
-    // Auto-crop defaults for stripping black/near-black sidebars/letterbox bars before Letterbox resize.
-    public const byte DefaultBlackBarLumaThreshold = 16;
+    // Uniform-border auto-crop defaults (handles Dark Mode black, Light Mode white, and solid gray margins).
+    public const byte DefaultBorderColorTolerance = 16;
+    public const double DefaultTopChromeIgnoreFraction = 0.12;
     public const int MinAutoCropDimension = 64;
     public const int MinAutoCropMarginPx = 8;
 
@@ -64,7 +68,8 @@ public static class ImagePreprocessor
         NormalizationMode normalization = NormalizationMode.ZeroToOne,
         int? resizeBeforeCropSize = null,
         ResizeMode resizeMode = ResizeMode.Stretch,
-        byte padValue = DefaultLetterboxPadValue)
+        byte padValue = DefaultLetterboxPadValue,
+        CropRect? cropRect = null)
     {
         if (srcWidth <= 0 || srcHeight <= 0)
             throw new ArgumentOutOfRangeException(nameof(srcWidth), "Source dimensions must be positive.");
@@ -77,7 +82,20 @@ public static class ImagePreprocessor
 
         if (resizeMode == ResizeMode.Letterbox)
         {
-            return PreprocessLetterbox(sourcePixels, srcWidth, srcHeight, dstWidth, dstHeight, isBgra, layout, normalization, padValue);
+            return PreprocessLetterbox(sourcePixels, srcWidth, srcHeight, dstWidth, dstHeight, isBgra, layout, normalization, padValue, cropRect);
+        }
+
+        // Resolve optional explicit crop box in Stretch mode without allocating a cropped copy buffer.
+        var minSrcX = 0;
+        var minSrcY = 0;
+        var cropW = srcWidth;
+        var cropH = srcHeight;
+        if (cropRect is CropRect explicitCrop && TryClampCropRect(explicitCrop, srcWidth, srcHeight, out var clamped))
+        {
+            minSrcX = clamped.X;
+            minSrcY = clamped.Y;
+            cropW = clamped.Width;
+            cropH = clamped.Height;
         }
 
         // When resizeBeforeCropSize is specified (e.g. 256 -> center-crop 224 for Open-NSFW),
@@ -107,14 +125,14 @@ public static class ImagePreprocessor
         var planeSize = dstWidth * dstHeight;
         var rIdxOffset = isBgra ? 2 : 0;
         var bIdxOffset = isBgra ? 0 : 2;
-        var maxSrcX = srcWidth - 1;
-        var maxSrcY = srcHeight - 1;
+        var maxSrcX = minSrcX + cropW - 1;
+        var maxSrcY = minSrcY + cropH - 1;
 
         for (var y = 0; y < dstHeight; y++)
         {
             var vy = y + cropOffsetY;
-            var srcYf = ((vy + 0.5f) * srcHeight / virtualHeight) - 0.5f;
-            if (srcYf < 0f) srcYf = 0f;
+            var srcYf = minSrcY + ((vy + 0.5f) * cropH / virtualHeight) - 0.5f;
+            if (srcYf < minSrcY) srcYf = minSrcY;
             else if (srcYf > maxSrcY) srcYf = maxSrcY;
 
             var y0 = (int)srcYf;
@@ -128,8 +146,8 @@ public static class ImagePreprocessor
             for (var x = 0; x < dstWidth; x++)
             {
                 var vx = x + cropOffsetX;
-                var srcXf = ((vx + 0.5f) * srcWidth / virtualWidth) - 0.5f;
-                if (srcXf < 0f) srcXf = 0f;
+                var srcXf = minSrcX + ((vx + 0.5f) * cropW / virtualWidth) - 0.5f;
+                if (srcXf < minSrcX) srcXf = minSrcX;
                 else if (srcXf > maxSrcX) srcXf = maxSrcX;
 
                 var x0 = (int)srcXf;
@@ -170,11 +188,13 @@ public static class ImagePreprocessor
     }
 
     /// <summary>
-    /// Fast, zero-allocation sampled scan to find the tight bounding box of non-black content
-    /// (ignoring pure/near-black bars and isolated single-pixel noise).
+    /// Fast, zero-allocation sampled scan to find the tight bounding box of non-uniform content,
+    /// stripping uniform/low-variance borders (Dark Mode black, Light Mode white, or solid gray theme margins).
+    /// Ignores the top browser chrome strip (~12% of height) when scanning left/right column borders so
+    /// browser toolbars do not preserve large sidebars around vertical video content.
     /// Returns false when no safe crop applies so callers fall back to the full frame.
     /// </summary>
-    public static bool TryFindNonBlackBounds(
+    public static bool TryFindContentBounds(
         ReadOnlySpan<byte> sourcePixels,
         int srcWidth,
         int srcHeight,
@@ -183,28 +203,38 @@ public static class ImagePreprocessor
         out int cropY,
         out int cropW,
         out int cropH,
-        byte lumaThreshold = DefaultBlackBarLumaThreshold)
+        byte colorTolerance = DefaultBorderColorTolerance,
+        double topChromeIgnoreFraction = DefaultTopChromeIgnoreFraction)
     {
         cropX = 0;
         cropY = 0;
         cropW = srcWidth;
         cropH = srcHeight;
 
-        if (srcWidth < MinAutoCropDimension || srcHeight < MinAutoCropDimension)
+        if (srcWidth < MinAutoCropDimension || srcHeight < MinAutoCropDimension ||
+            sourcePixels.Length < srcWidth * srcHeight * 4)
+        {
             return false;
+        }
 
         var rIdxOffset = isBgra ? 2 : 0;
         var bIdxOffset = isBgra ? 0 : 2;
         var stepX = Math.Max(1, srcWidth / 128);
         var stepY = Math.Max(1, srcHeight / 128);
+        var anchorInsetX = Math.Min(2, srcWidth / 32);
 
         var rowSamples = (srcWidth + stepX - 1) / stepX;
         var minRowHits = rowSamples >= 4 ? Math.Max(2, (rowSamples * 2 + 99) / 100) : 1;
 
+        var topAnchorIdx = anchorInsetX * 4;
+        var topRefR = sourcePixels[topAnchorIdx + rIdxOffset];
+        var topRefG = sourcePixels[topAnchorIdx + 1];
+        var topRefB = sourcePixels[topAnchorIdx + bIdxOffset];
+
         var top = -1;
         for (var y = 0; y < srcHeight; y++)
         {
-            if (RowHasContent(sourcePixels, srcWidth, y, stepX, rIdxOffset, bIdxOffset, lumaThreshold, minRowHits))
+            if (RowHasContent(sourcePixels, srcWidth, y, stepX, rIdxOffset, bIdxOffset, topRefR, topRefG, topRefB, colorTolerance, minRowHits))
             {
                 top = y;
                 break;
@@ -212,12 +242,17 @@ public static class ImagePreprocessor
         }
 
         if (top < 0)
-            return false; // Entire frame is dark/black.
+            return false; // Entire frame is uniform (all-black, all-white, or solid gray).
+
+        var botAnchorIdx = ((srcHeight - 1) * srcWidth + anchorInsetX) * 4;
+        var botRefR = sourcePixels[botAnchorIdx + rIdxOffset];
+        var botRefG = sourcePixels[botAnchorIdx + 1];
+        var botRefB = sourcePixels[botAnchorIdx + bIdxOffset];
 
         var bottom = top;
         for (var y = srcHeight - 1; y > top; y--)
         {
-            if (RowHasContent(sourcePixels, srcWidth, y, stepX, rIdxOffset, bIdxOffset, lumaThreshold, minRowHits))
+            if (RowHasContent(sourcePixels, srcWidth, y, stepX, rIdxOffset, bIdxOffset, botRefR, botRefG, botRefB, colorTolerance, minRowHits))
             {
                 bottom = y;
                 break;
@@ -228,13 +263,31 @@ public static class ImagePreprocessor
         if (spanHeight < MinAutoCropDimension)
             return false;
 
-        var colSamples = (spanHeight + stepY - 1) / stepY;
+        // Ignore the top browser chrome strip (~12% of height) when scanning left and right sidebars
+        // so address/tab/bookmark bars don't trick column border detection into keeping sidebars.
+        var ignoreRows = topChromeIgnoreFraction > 0.0
+            ? (int)Math.Floor(spanHeight * Math.Clamp(topChromeIgnoreFraction, 0.0, 0.35))
+            : 0;
+        var colScanTop = top + ignoreRows;
+        if (bottom - colScanTop + 1 < MinAutoCropDimension)
+        {
+            colScanTop = top;
+        }
+
+        var colSpanHeight = bottom - colScanTop + 1;
+        var colSamples = (colSpanHeight + stepY - 1) / stepY;
         var minColHits = colSamples >= 4 ? Math.Max(2, (colSamples * 2 + 99) / 100) : 1;
+
+        var midY = (colScanTop + bottom) / 2;
+        var leftAnchorIdx = (midY * srcWidth + anchorInsetX) * 4;
+        var leftRefR = sourcePixels[leftAnchorIdx + rIdxOffset];
+        var leftRefG = sourcePixels[leftAnchorIdx + 1];
+        var leftRefB = sourcePixels[leftAnchorIdx + bIdxOffset];
 
         var left = -1;
         for (var x = 0; x < srcWidth; x++)
         {
-            if (ColumnHasContent(sourcePixels, srcWidth, x, top, bottom, stepY, rIdxOffset, bIdxOffset, lumaThreshold, minColHits))
+            if (ColumnHasContent(sourcePixels, srcWidth, x, colScanTop, bottom, stepY, rIdxOffset, bIdxOffset, leftRefR, leftRefG, leftRefB, colorTolerance, minColHits))
             {
                 left = x;
                 break;
@@ -244,10 +297,16 @@ public static class ImagePreprocessor
         if (left < 0)
             return false;
 
+        var rightAnchorX = srcWidth - 1 - anchorInsetX;
+        var rightAnchorIdx = (midY * srcWidth + rightAnchorX) * 4;
+        var rightRefR = sourcePixels[rightAnchorIdx + rIdxOffset];
+        var rightRefG = sourcePixels[rightAnchorIdx + 1];
+        var rightRefB = sourcePixels[rightAnchorIdx + bIdxOffset];
+
         var right = left;
         for (var x = srcWidth - 1; x > left; x--)
         {
-            if (ColumnHasContent(sourcePixels, srcWidth, x, top, bottom, stepY, rIdxOffset, bIdxOffset, lumaThreshold, minColHits))
+            if (ColumnHasContent(sourcePixels, srcWidth, x, colScanTop, bottom, stepY, rIdxOffset, bIdxOffset, rightRefR, rightRefG, rightRefB, colorTolerance, minColHits))
             {
                 right = x;
                 break;
@@ -274,6 +333,25 @@ public static class ImagePreprocessor
         return true;
     }
 
+    private static bool TryClampCropRect(CropRect crop, int srcWidth, int srcHeight, out CropRect clamped)
+    {
+        clamped = default;
+        if (crop.Width <= 0 || crop.Height <= 0)
+            return false;
+
+        var x0 = Math.Clamp(crop.X, 0, srcWidth - 1);
+        var y0 = Math.Clamp(crop.Y, 0, srcHeight - 1);
+        var x1 = Math.Clamp(crop.X + crop.Width, x0 + 1, srcWidth);
+        var y1 = Math.Clamp(crop.Y + crop.Height, y0 + 1, srcHeight);
+        var w = x1 - x0;
+        var h = y1 - y0;
+        if (w <= 0 || h <= 0)
+            return false;
+
+        clamped = new CropRect(x0, y0, w, h);
+        return true;
+    }
+
     private static bool RowHasContent(
         ReadOnlySpan<byte> sourcePixels,
         int srcWidth,
@@ -281,7 +359,10 @@ public static class ImagePreprocessor
         int stepX,
         int rIdxOffset,
         int bIdxOffset,
-        byte lumaThreshold,
+        byte refR,
+        byte refG,
+        byte refB,
+        byte colorTolerance,
         int minHits)
     {
         var rowOffset = y * srcWidth * 4;
@@ -289,8 +370,10 @@ public static class ImagePreprocessor
         for (var x = 0; x < srcWidth; x += stepX)
         {
             var idx = rowOffset + x * 4;
-            var luma = (299 * sourcePixels[idx + rIdxOffset] + 587 * sourcePixels[idx + 1] + 114 * sourcePixels[idx + bIdxOffset]) / 1000;
-            if (luma > lumaThreshold)
+            var dr = Math.Abs(sourcePixels[idx + rIdxOffset] - refR);
+            var dg = Math.Abs(sourcePixels[idx + 1] - refG);
+            var db = Math.Abs(sourcePixels[idx + bIdxOffset] - refB);
+            if (dr > colorTolerance || dg > colorTolerance || db > colorTolerance)
             {
                 hits++;
                 if (hits >= minHits)
@@ -309,7 +392,10 @@ public static class ImagePreprocessor
         int stepY,
         int rIdxOffset,
         int bIdxOffset,
-        byte lumaThreshold,
+        byte refR,
+        byte refG,
+        byte refB,
+        byte colorTolerance,
         int minHits)
     {
         var stride = srcWidth * 4;
@@ -318,8 +404,10 @@ public static class ImagePreprocessor
         for (var y = top; y <= bottom; y += stepY)
         {
             var idx = y * stride + xOffset;
-            var luma = (299 * sourcePixels[idx + rIdxOffset] + 587 * sourcePixels[idx + 1] + 114 * sourcePixels[idx + bIdxOffset]) / 1000;
-            if (luma > lumaThreshold)
+            var dr = Math.Abs(sourcePixels[idx + rIdxOffset] - refR);
+            var dg = Math.Abs(sourcePixels[idx + 1] - refG);
+            var db = Math.Abs(sourcePixels[idx + bIdxOffset] - refB);
+            if (dr > colorTolerance || dg > colorTolerance || db > colorTolerance)
             {
                 hits++;
                 if (hits >= minHits)
@@ -338,9 +426,22 @@ public static class ImagePreprocessor
         bool isBgra,
         TensorLayout layout,
         NormalizationMode normalization,
-        byte padValue)
+        byte padValue,
+        CropRect? explicitCrop)
     {
-        if (!TryFindNonBlackBounds(sourcePixels, srcWidth, srcHeight, isBgra, out var cropX, out var cropY, out var cropW, out var cropH))
+        int cropX;
+        int cropY;
+        int cropW;
+        int cropH;
+
+        if (explicitCrop is CropRect roi && TryClampCropRect(roi, srcWidth, srcHeight, out var clamped))
+        {
+            cropX = clamped.X;
+            cropY = clamped.Y;
+            cropW = clamped.Width;
+            cropH = clamped.Height;
+        }
+        else if (!TryFindContentBounds(sourcePixels, srcWidth, srcHeight, isBgra, out cropX, out cropY, out cropW, out cropH))
         {
             cropX = 0;
             cropY = 0;

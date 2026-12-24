@@ -29,8 +29,9 @@ public sealed record OrchestratorTelemetry(
 /// Per-user session orchestrator tying together schedule state, target validation,
 /// optional read-only window discovery (inspecting ALL eligible visible windows of the target PID,
 /// largest first — including popup/media viewers), window-specific capture, in-memory unchanged-frame
-/// skipping, bounded drop-oldest queue, fail-closed inference, stateful decision engine,
-/// handle-revalidated process control, and metadata-only audit logging.
+/// skipping, Motion ROI with Uniform Border Auto-Crop fallback, bounded drop-oldest queue,
+/// fail-closed inference, stateful decision engine, handle-revalidated process control,
+/// and metadata-only audit logging.
 /// </summary>
 public sealed class SessionAgentOrchestrator : IDisposable
 {
@@ -41,13 +42,23 @@ public sealed class SessionAgentOrchestrator : IDisposable
     private sealed class CachedWindowFrame
     {
         public byte[] Signature { get; }
+        public byte[] MotionGrid { get; }
+        public int InspectedTicks { get; }
         public double ConfidenceScore { get; }
         public ClassifierStatus Status { get; }
         public string? OpaqueErrorCode { get; }
 
-        public CachedWindowFrame(byte[] signature, double confidenceScore, ClassifierStatus status, string? opaqueErrorCode)
+        public CachedWindowFrame(
+            byte[] signature,
+            byte[] motionGrid,
+            int inspectedTicks,
+            double confidenceScore,
+            ClassifierStatus status,
+            string? opaqueErrorCode)
         {
             Signature = signature;
+            MotionGrid = motionGrid;
+            InspectedTicks = inspectedTicks;
             ConfidenceScore = confidenceScore;
             Status = status;
             OpaqueErrorCode = opaqueErrorCode;
@@ -56,6 +67,7 @@ public sealed class SessionAgentOrchestrator : IDisposable
         public void Clear()
         {
             Array.Clear(Signature, 0, Signature.Length);
+            Array.Clear(MotionGrid, 0, MotionGrid.Length);
         }
     }
 
@@ -297,12 +309,11 @@ public sealed class SessionAgentOrchestrator : IDisposable
                 if (!_queue.TryDequeue(out var nextFrame) || nextFrame is null)
                     continue;
 
-                var (winScore, reused) = await ClassifyOrReuseAsync(nextFrame, win.Handle, nowUtc, cancellationToken)
+                var (winScore, reused, roiLabel) = await ClassifyOrReuseAsync(nextFrame, win.Handle, nowUtc, cancellationToken)
                     .ConfigureAwait(false);
-                if (reused)
-                {
-                    lastCaptureStatus = $"reused_unchanged_frame [{nextFrame.Metadata.Width}x{nextFrame.Metadata.Height}]";
-                }
+                lastCaptureStatus = reused
+                    ? $"reused_unchanged_frame [{nextFrame.Metadata.Width}x{nextFrame.Metadata.Height}]"
+                    : $"{capture.ReasonCode} {roiLabel}";
                 inspectedCount++;
 
                 if (bestScore is null)
@@ -346,12 +357,11 @@ public sealed class SessionAgentOrchestrator : IDisposable
                 return new EnforcementDecision(EnforcementAction.None, null, "queue_empty", nowUtc);
             }
 
-            var (singleScore, reused) = await ClassifyOrReuseAsync(nextFrame, IntPtr.Zero, nowUtc, cancellationToken)
+            var (singleScore, reused, roiLabel) = await ClassifyOrReuseAsync(nextFrame, IntPtr.Zero, nowUtc, cancellationToken)
                 .ConfigureAwait(false);
-            if (reused)
-            {
-                lastCaptureStatus = $"reused_unchanged_frame [{nextFrame.Metadata.Width}x{nextFrame.Metadata.Height}]";
-            }
+            lastCaptureStatus = reused
+                ? $"reused_unchanged_frame [{nextFrame.Metadata.Width}x{nextFrame.Metadata.Height}]"
+                : $"{capture.ReasonCode} {roiLabel}";
             bestScore = singleScore;
             inspectedCount = 1;
         }
@@ -419,22 +429,21 @@ public sealed class SessionAgentOrchestrator : IDisposable
         return decision;
     }
 
-    private async Task<(InferenceScore Score, bool Reused)> ClassifyOrReuseAsync(
+    private async Task<(InferenceScore Score, bool Reused, string RoiLabel)> ClassifyOrReuseAsync(
         CapturedFrame frame,
         IntPtr windowHandle,
         DateTimeOffset nowUtc,
         CancellationToken cancellationToken)
     {
+        var width = frame.Metadata.Width;
+        var height = frame.Metadata.Height;
         var key = new WindowFrameCacheKey(
             frame.Metadata.InstanceId.ProcessId,
             windowHandle,
-            frame.Metadata.Width,
-            frame.Metadata.Height);
+            width,
+            height);
 
-        var signature = Win32WindowCaptureAdapter.ComputeGrayscaleSignature(
-            frame.Buffer.Span,
-            frame.Metadata.Width,
-            frame.Metadata.Height);
+        var signature = Win32WindowCaptureAdapter.ComputeGrayscaleSignature(frame.Buffer.Span, width, height);
 
         CachedWindowFrame? cached;
         lock (_frameCacheGate)
@@ -456,7 +465,38 @@ public sealed class SessionAgentOrchestrator : IDisposable
                 cached.ConfidenceScore,
                 cached.Status,
                 cached.OpaqueErrorCode);
-            return (reusedScore, true);
+            return (reusedScore, true, "roi=reused");
+        }
+
+        var motionGrid = Win32WindowCaptureAdapter.ComputeMotionGrid(frame.Buffer.Span, width, height);
+        var nextInspectedTick = (cached?.InspectedTicks ?? 0) + 1;
+        var forceFullBorderCrop = (nextInspectedTick % Win32WindowCaptureAdapter.PeriodicFullScanInterval) == 0;
+
+        string roiLabel;
+        if (!forceFullBorderCrop &&
+            cached is not null &&
+            Win32WindowCaptureAdapter.TryComputeMotionRoi(cached.MotionGrid, motionGrid, width, height, out var motionRoi))
+        {
+            frame.RegionOfInterest = motionRoi;
+            roiLabel = $"roi=motion {motionRoi.Width}x{motionRoi.Height}";
+        }
+        else if (ImagePreprocessor.TryFindContentBounds(
+            frame.Buffer.Span,
+            width,
+            height,
+            isBgra: true,
+            out var cropX,
+            out var cropY,
+            out var cropW,
+            out var cropH))
+        {
+            frame.RegionOfInterest = new CropRect(cropX, cropY, cropW, cropH);
+            roiLabel = $"roi=crop {cropW}x{cropH}";
+        }
+        else
+        {
+            frame.RegionOfInterest = null;
+            roiLabel = "roi=full";
         }
 
         var score = await _classifier.ClassifyAsync(frame, nowUtc, cancellationToken).ConfigureAwait(false);
@@ -468,12 +508,19 @@ public sealed class SessionAgentOrchestrator : IDisposable
                 {
                     oldEntry.Clear();
                 }
-                _frameCache[key] = new CachedWindowFrame(signature, score.ConfidenceScore, score.Status, score.OpaqueErrorCode);
+                _frameCache[key] = new CachedWindowFrame(
+                    signature,
+                    motionGrid,
+                    nextInspectedTick,
+                    score.ConfidenceScore,
+                    score.Status,
+                    score.OpaqueErrorCode);
             }
         }
         else
         {
             Array.Clear(signature, 0, signature.Length);
+            Array.Clear(motionGrid, 0, motionGrid.Length);
             lock (_frameCacheGate)
             {
                 if (_frameCache.Remove(key, out var oldEntry))
@@ -483,7 +530,7 @@ public sealed class SessionAgentOrchestrator : IDisposable
             }
         }
 
-        return (score, false);
+        return (score, false, roiLabel);
     }
 
     public void ClearFrameCache()
