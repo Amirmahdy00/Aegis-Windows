@@ -1,7 +1,19 @@
+using System.Globalization;
 using System.Runtime.InteropServices;
 using Aegis.SharedContracts;
 
 namespace Aegis.Capture;
+
+/// <summary>
+/// Strictly numeric, non-sensitive signal statistics for an in-memory captured frame.
+/// Contains NO pixels, thumbnails, titles, or frame data.
+/// </summary>
+public sealed record FrameSignalStats(
+    double MeanLuma,
+    double MinLuma,
+    double MaxLuma,
+    double NonBlackFraction,
+    bool IsBlankOrUniform);
 
 /// <summary>
 /// Per-HWND Windows capture adapter using PrintWindow strictly on a single verified target window.
@@ -9,7 +21,7 @@ namespace Aegis.Capture;
 /// - NO GetDesktopWindow()
 /// - NO whole-desktop BitBlt fallback
 /// - NO frame persistence to disk
-/// - Reports NotInspectable* cleanly for missing, hidden, minimized, zero-size, or non-Windows surfaces.
+/// - Detects blank/black/uniform frames and fails closed with compact numeric diagnostics.
 /// </summary>
 public sealed class Win32WindowCaptureAdapter : IWindowCaptureAdapter
 {
@@ -103,6 +115,63 @@ public sealed class Win32WindowCaptureAdapter : IWindowCaptureAdapter
     public Win32WindowCaptureAdapter(IWindowDiscovery? windowDiscovery = null)
     {
         _windowDiscovery = windowDiscovery ?? new Win32WindowDiscovery();
+    }
+
+    /// <summary>
+    /// Fast zero-allocation sampled analysis of a top-down BGRA32 buffer to detect blank,
+    /// all-black, or solid uniform frames (e.g. hardware-accelerated Qt/DirectComposition failures).
+    /// </summary>
+    public static FrameSignalStats AnalyzeBgraBuffer(ReadOnlySpan<byte> bgraPixels, int width, int height)
+    {
+        if (width <= 0 || height <= 0 || bgraPixels.Length < width * height * 4)
+            return new FrameSignalStats(0.0, 0.0, 0.0, 0.0, IsBlankOrUniform: true);
+
+        const int targetGrid = 64;
+        var stepX = Math.Max(1, width / targetGrid);
+        var stepY = Math.Max(1, height / targetGrid);
+
+        var count = 0L;
+        var nonBlack = 0L;
+        var sumLuma = 0.0;
+        var minLuma = 255.0;
+        var maxLuma = 0.0;
+
+        for (var y = 0; y < height; y += stepY)
+        {
+            var rowOffset = y * width * 4;
+            for (var x = 0; x < width; x += stepX)
+            {
+                var idx = rowOffset + x * 4;
+                var b = bgraPixels[idx];
+                var g = bgraPixels[idx + 1];
+                var r = bgraPixels[idx + 2];
+                var luma = 0.299 * r + 0.587 * g + 0.114 * b;
+
+                sumLuma += luma;
+                if (luma < minLuma) minLuma = luma;
+                if (luma > maxLuma) maxLuma = luma;
+                if (luma > 8.0) nonBlack++;
+                count++;
+            }
+        }
+
+        if (count == 0)
+            return new FrameSignalStats(0.0, 0.0, 0.0, 0.0, IsBlankOrUniform: true);
+
+        var meanLuma = sumLuma / count;
+        var nonBlackFraction = (double)nonBlack / count;
+        var spread = maxLuma - minLuma;
+        var isBlankOrUniform = (nonBlackFraction < 0.01 && meanLuma < 4.0) || spread < 2.0;
+
+        return new FrameSignalStats(meanLuma, minLuma, maxLuma, nonBlackFraction, isBlankOrUniform);
+    }
+
+    private static string FormatStats(string mode, int width, int height, FrameSignalStats stats)
+    {
+        var spread = stats.MaxLuma - stats.MinLuma;
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"[{mode}, {width}x{height}, luma={stats.MeanLuma:F1}, spread={spread:F0}, nonBlack={stats.NonBlackFraction * 100.0:F0}%]");
     }
 
     public async Task<CaptureResult> CaptureTargetWindowAsync(ProcessInstanceId targetInstance, CancellationToken cancellationToken)
@@ -228,14 +297,6 @@ public sealed class Win32WindowCaptureAdapter : IWindowCaptureAdapter
                 return Task.FromResult(new CaptureResult(CaptureSurfaceState.NotInspectableUnavailable, null, "create_compatible_bitmap_failed"));
 
             oldBitmap = SelectObject(memDc, bitmap);
-            // Try PW_RENDERFULLCONTENT first (best for DWM/hardware-accelerated windows),
-            // then fall back strictly on the SAME target hWnd with flags=0 (never desktop capture).
-            var printOk = PrintWindow(hWnd, memDc, PwRenderFullContent) || PrintWindow(hWnd, memDc, 0);
-            if (!printOk)
-            {
-                return Task.FromResult(new CaptureResult(CaptureSurfaceState.NotInspectableProtected, null, "print_window_failed_or_protected"));
-            }
-
             var buffer = new byte[checked(width * height * 4)];
             var bmi = new BITMAPINFO
             {
@@ -251,11 +312,58 @@ public sealed class Win32WindowCaptureAdapter : IWindowCaptureAdapter
                 }
             };
 
-            var scanLines = GetDIBits(memDc, bitmap, 0, (uint)height, buffer, ref bmi, DibRgbColors);
-            if (scanLines != height)
+            string? usedMode = null;
+            FrameSignalStats? stats = null;
+
+            // Attempt 1: PW_RENDERFULLCONTENT (best for DWM/hardware-accelerated windows).
+            if (PrintWindow(hWnd, memDc, PwRenderFullContent))
+            {
+                var scanLines = GetDIBits(memDc, bitmap, 0, (uint)height, buffer, ref bmi, DibRgbColors);
+                if (scanLines == height)
+                {
+                    stats = AnalyzeBgraBuffer(buffer, width, height);
+                    if (!stats.IsBlankOrUniform)
+                        usedMode = "PW_RENDERFULLCONTENT";
+                }
+            }
+
+            // Attempt 2: strict same-HWND fallback with flags=0 if Attempt 1 failed OR produced a blank/uniform frame.
+            if (usedMode is null && PrintWindow(hWnd, memDc, 0))
+            {
+                var scanLines = GetDIBits(memDc, bitmap, 0, (uint)height, buffer, ref bmi, DibRgbColors);
+                if (scanLines == height)
+                {
+                    var fallbackStats = AnalyzeBgraBuffer(buffer, width, height);
+                    if (!fallbackStats.IsBlankOrUniform)
+                    {
+                        stats = fallbackStats;
+                        usedMode = "flags=0";
+                    }
+                    else
+                    {
+                        stats = fallbackStats;
+                        usedMode = "PW_RENDERFULLCONTENT+flags=0";
+                    }
+                }
+            }
+
+            if (stats is null)
             {
                 Array.Clear(buffer, 0, buffer.Length);
-                return Task.FromResult(new CaptureResult(CaptureSurfaceState.NotInspectableUnavailable, null, $"get_dibits_incomplete_{scanLines}_of_{height}"));
+                return Task.FromResult(new CaptureResult(
+                    CaptureSurfaceState.NotInspectableProtected,
+                    null,
+                    $"print_window_failed_or_protected [{width}x{height}]"));
+            }
+
+            var detail = FormatStats(usedMode ?? "PW_RENDERFULLCONTENT", width, height, stats);
+            if (stats.IsBlankOrUniform)
+            {
+                Array.Clear(buffer, 0, buffer.Length);
+                return Task.FromResult(new CaptureResult(
+                    CaptureSurfaceState.NotInspectableProtected,
+                    null,
+                    $"captured_frame_blank_or_black {detail}"));
             }
 
             var seq = Interlocked.Increment(ref _sequence);
@@ -271,7 +379,7 @@ public sealed class Win32WindowCaptureAdapter : IWindowCaptureAdapter
             return Task.FromResult(new CaptureResult(
                 CaptureSurfaceState.Inspectable,
                 new CapturedFrame(metadata, buffer),
-                "captured_hwnd_in_memory"));
+                $"captured_hwnd_in_memory {detail}"));
         }
         finally
         {
