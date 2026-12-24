@@ -22,18 +22,42 @@ public sealed record OrchestratorTelemetry(
     int ConfirmationCount,
     string? ClassifierError,
     string DecisionReason,
-    int InspectedWindowCount = 0);
+    int InspectedWindowCount = 0,
+    bool GracePeriodActive = false);
 
 /// <summary>
 /// Per-user session orchestrator tying together schedule state, target validation,
 /// optional read-only window discovery (inspecting ALL eligible visible windows of the target PID,
-/// largest first — including popup/media viewers), window-specific capture, bounded drop-oldest queue,
-/// fail-closed inference, stateful decision engine, handle-revalidated process control,
-/// and metadata-only audit logging.
+/// largest first — including popup/media viewers), window-specific capture, in-memory unchanged-frame
+/// skipping, bounded drop-oldest queue, fail-closed inference, stateful decision engine,
+/// handle-revalidated process control, and metadata-only audit logging.
 /// </summary>
-public sealed class SessionAgentOrchestrator
+public sealed class SessionAgentOrchestrator : IDisposable
 {
     private const int MinInspectableDimension = 100;
+
+    private readonly record struct WindowFrameCacheKey(int ProcessId, IntPtr Handle, int Width, int Height);
+
+    private sealed class CachedWindowFrame
+    {
+        public byte[] Signature { get; }
+        public double ConfidenceScore { get; }
+        public ClassifierStatus Status { get; }
+        public string? OpaqueErrorCode { get; }
+
+        public CachedWindowFrame(byte[] signature, double confidenceScore, ClassifierStatus status, string? opaqueErrorCode)
+        {
+            Signature = signature;
+            ConfidenceScore = confidenceScore;
+            Status = status;
+            OpaqueErrorCode = opaqueErrorCode;
+        }
+
+        public void Clear()
+        {
+            Array.Clear(Signature, 0, Signature.Length);
+        }
+    }
 
     private readonly ScheduleEngine _scheduleEngine;
     private readonly TargetRegistry _targetRegistry;
@@ -45,6 +69,8 @@ public sealed class SessionAgentOrchestrator
     private readonly IAuditStore _auditStore;
     private readonly IWindowDiscovery? _windowDiscovery;
 
+    private readonly Dictionary<WindowFrameCacheKey, CachedWindowFrame> _frameCache = new();
+    private readonly object _frameCacheGate = new();
     private bool _lastScheduleActive;
 
     public SessionAgentOrchestrator(
@@ -85,15 +111,80 @@ public sealed class SessionAgentOrchestrator
         if (candidates.Count == 0)
             return Array.Empty<ProcessInstanceId>();
 
-        var matched = new List<ProcessInstanceId>();
+        var ranked = new List<(ProcessInstanceId Instance, int WindowCount, long MaxArea)>();
         foreach (var candidate in candidates)
         {
             var check = _targetRegistry.ValidateCandidate(candidate);
-            if (check.IsMatch)
-                matched.Add(candidate);
+            if (!check.IsMatch)
+                continue;
+
+            var eligibleCount = 0;
+            long maxArea = 0;
+            if (_windowDiscovery is not null)
+            {
+                var eligible = GetEligibleWindows(candidate.ProcessId);
+                eligibleCount = eligible.Count;
+                maxArea = eligible.Count > 0 ? eligible[0].Area : 0;
+            }
+
+            ranked.Add((candidate, eligibleCount, maxArea));
         }
 
-        return matched;
+        if (ranked.Count == 0)
+            return Array.Empty<ProcessInstanceId>();
+
+        return ranked
+            .OrderByDescending(x => x.WindowCount > 0)
+            .ThenByDescending(x => x.MaxArea)
+            .ThenByDescending(x => x.WindowCount)
+            .ThenBy(x => x.Instance.ProcessId)
+            .Select(x => x.Instance)
+            .ToList();
+    }
+
+    /// <summary>
+    /// Filters matching candidates so that when a target executable has multiple processes
+    /// (e.g., Chrome's multi-process model) and at least one PID has an eligible visible window,
+    /// background helper PIDs without eligible windows are skipped for that tick.
+    /// </summary>
+    public IReadOnlyList<ProcessInstanceId> SelectCandidatesForTick(IReadOnlyList<ProcessInstanceId> candidates)
+    {
+        var matched = FindMatchingCandidates(candidates);
+        if (matched.Count <= 1 || _windowDiscovery is null)
+            return matched;
+
+        var selected = new List<ProcessInstanceId>();
+        var groupedByPath = matched.GroupBy(c => TargetRegistry.NormalizePath(c.NormalizedPath), StringComparer.OrdinalIgnoreCase);
+        foreach (var group in groupedByPath)
+        {
+            var windowed = group
+                .Where(c => GetEligibleWindows(c.ProcessId).Count > 0)
+                .ToList();
+
+            if (windowed.Count > 0)
+            {
+                selected.AddRange(windowed);
+            }
+            else
+            {
+                selected.Add(group.First());
+            }
+        }
+
+        return selected;
+    }
+
+    private IReadOnlyList<DiscoveredWindow> GetEligibleWindows(int processId)
+    {
+        if (_windowDiscovery is null)
+            return Array.Empty<DiscoveredWindow>();
+
+        return _windowDiscovery.EnumerateWindowsForProcess(processId)
+            .Where(w => w.IsVisible && !w.IsMinimized &&
+                        ((w.Width == 0 && w.Height == 0) ||
+                         (w.Width >= MinInspectableDimension && w.Height >= MinInspectableDimension)))
+            .OrderByDescending(w => w.Area)
+            .ToList();
     }
 
     public async Task<EnforcementDecision> TickAsync(
@@ -126,17 +217,18 @@ public sealed class SessionAgentOrchestrator
         {
             _captureAdapter.Stop();
             _queue.Clear();
+            ClearFrameCache();
             _decisionEngine.Reset();
             UpdateHealth(ComponentHealth.Healthy, false, _classifier.IsModelReady, false, "schedule_inactive", nowUtc);
-            UpdateTelemetry(null, null, "n/a", "stopped", null, null, "schedule_inactive", 0);
+            UpdateTelemetry(null, null, "n/a", "stopped", null, null, "schedule_inactive", 0, 0, false);
             return new EnforcementDecision(EnforcementAction.None, null, "schedule_inactive", nowUtc, FailClosed: true);
         }
 
-        var match = _targetRegistry.ValidateCandidate(candidateInstance, _decisionEngine.BoundInstance);
+        var match = _targetRegistry.ValidateCandidate(candidateInstance);
         if (!match.IsMatch || match.MatchedPolicy is null)
         {
             _auditStore.Append(new AuditEvent(Guid.NewGuid(), nowUtc, AuditEventType.TargetRejected, match.ReasonCode, ProcessId: candidateInstance.ProcessId));
-            UpdateTelemetry(null, candidateInstance.ProcessId, "none", "skipped", null, null, match.ReasonCode, 0);
+            UpdateTelemetry(null, candidateInstance.ProcessId, "none", "skipped", null, null, match.ReasonCode, 0, 0, false);
             return new EnforcementDecision(EnforcementAction.None, null, match.ReasonCode, nowUtc, FailClosed: true);
         }
 
@@ -159,9 +251,12 @@ public sealed class SessionAgentOrchestrator
                 var reason = windows.Count == 0
                     ? "not_inspectable_no_window"
                     : "not_inspectable_minimized_or_hidden";
+                // Never increment or leak confirmations on non-inspectable surfaces.
+                var existingCount = _decisionEngine.GetConsecutivePositives(policy.PolicyId, candidateInstance);
+                var existingGrace = _decisionEngine.IsGracePeriodActiveFor(policy.PolicyId, candidateInstance);
                 _auditStore.Append(new AuditEvent(Guid.NewGuid(), nowUtc, AuditEventType.CaptureNotInspectable, reason, policy.PolicyId, candidateInstance.ProcessId));
                 UpdateHealth(ComponentHealth.DegradedFailClosed, true, _classifier.IsModelReady, false, reason, nowUtc);
-                UpdateTelemetry(policy.PolicyId, candidateInstance.ProcessId, enforcementMode, reason, null, null, reason, 0);
+                UpdateTelemetry(policy.PolicyId, candidateInstance.ProcessId, enforcementMode, reason, null, null, reason, 0, existingCount, existingGrace);
                 return new EnforcementDecision(EnforcementAction.None, null, reason, nowUtc, FailClosed: true);
             }
         }
@@ -170,11 +265,12 @@ public sealed class SessionAgentOrchestrator
         {
             _captureAdapter.Stop();
             _queue.Clear();
+            ClearFrameCache();
             _decisionEngine.Reset();
             var modelError = _classifier is OnnxContentClassifier onnx ? onnx.StatusReason : "model_missing_fail_closed";
             _auditStore.Append(new AuditEvent(Guid.NewGuid(), nowUtc, AuditEventType.ModelUnavailable, "model_missing_fail_closed", policy.PolicyId));
             UpdateHealth(ComponentHealth.DegradedFailClosed, true, false, false, "model_unavailable", nowUtc);
-            UpdateTelemetry(policy.PolicyId, candidateInstance.ProcessId, enforcementMode, "skipped", null, modelError, "model_unavailable_fail_closed", eligibleWindows.Count);
+            UpdateTelemetry(policy.PolicyId, candidateInstance.ProcessId, enforcementMode, "skipped", null, modelError, "model_unavailable_fail_closed", eligibleWindows.Count, 0, false);
             return new EnforcementDecision(EnforcementAction.None, null, "model_unavailable_fail_closed", nowUtc, FailClosed: true);
         }
 
@@ -201,8 +297,12 @@ public sealed class SessionAgentOrchestrator
                 if (!_queue.TryDequeue(out var nextFrame) || nextFrame is null)
                     continue;
 
-                var winScore = await _classifier.ClassifyAsync(nextFrame, nowUtc, cancellationToken)
+                var (winScore, reused) = await ClassifyOrReuseAsync(nextFrame, win.Handle, nowUtc, cancellationToken)
                     .ConfigureAwait(false);
+                if (reused)
+                {
+                    lastCaptureStatus = $"reused_unchanged_frame [{nextFrame.Metadata.Width}x{nextFrame.Metadata.Height}]";
+                }
                 inspectedCount++;
 
                 if (bestScore is null)
@@ -224,9 +324,11 @@ public sealed class SessionAgentOrchestrator
 
             if (capture.SurfaceState != CaptureSurfaceState.Inspectable || capture.Frame is null)
             {
+                var existingCount = _decisionEngine.GetConsecutivePositives(policy.PolicyId, candidateInstance);
+                var existingGrace = _decisionEngine.IsGracePeriodActiveFor(policy.PolicyId, candidateInstance);
                 _auditStore.Append(new AuditEvent(Guid.NewGuid(), nowUtc, AuditEventType.CaptureNotInspectable, capture.ReasonCode, policy.PolicyId, candidateInstance.ProcessId));
                 UpdateHealth(ComponentHealth.DegradedFailClosed, true, true, false, capture.ReasonCode, nowUtc);
-                UpdateTelemetry(policy.PolicyId, candidateInstance.ProcessId, enforcementMode, capture.ReasonCode, null, null, capture.ReasonCode, 0);
+                UpdateTelemetry(policy.PolicyId, candidateInstance.ProcessId, enforcementMode, capture.ReasonCode, null, null, capture.ReasonCode, 0, existingCount, existingGrace);
                 return new EnforcementDecision(EnforcementAction.None, null, capture.ReasonCode, nowUtc, FailClosed: true);
             }
 
@@ -237,21 +339,30 @@ public sealed class SessionAgentOrchestrator
 
             if (!_queue.TryDequeue(out var nextFrame) || nextFrame is null)
             {
+                var existingCount = _decisionEngine.GetConsecutivePositives(policy.PolicyId, candidateInstance);
+                var existingGrace = _decisionEngine.IsGracePeriodActiveFor(policy.PolicyId, candidateInstance);
                 UpdateHealth(ComponentHealth.Healthy, true, true, true, "queue_empty", nowUtc);
-                UpdateTelemetry(policy.PolicyId, candidateInstance.ProcessId, enforcementMode, capture.ReasonCode, null, null, "queue_empty", 0);
+                UpdateTelemetry(policy.PolicyId, candidateInstance.ProcessId, enforcementMode, capture.ReasonCode, null, null, "queue_empty", 0, existingCount, existingGrace);
                 return new EnforcementDecision(EnforcementAction.None, null, "queue_empty", nowUtc);
             }
 
-            bestScore = await _classifier.ClassifyAsync(nextFrame, nowUtc, cancellationToken)
+            var (singleScore, reused) = await ClassifyOrReuseAsync(nextFrame, IntPtr.Zero, nowUtc, cancellationToken)
                 .ConfigureAwait(false);
+            if (reused)
+            {
+                lastCaptureStatus = $"reused_unchanged_frame [{nextFrame.Metadata.Width}x{nextFrame.Metadata.Height}]";
+            }
+            bestScore = singleScore;
             inspectedCount = 1;
         }
 
         if (bestScore is null)
         {
+            var existingCount = _decisionEngine.GetConsecutivePositives(policy.PolicyId, candidateInstance);
+            var existingGrace = _decisionEngine.IsGracePeriodActiveFor(policy.PolicyId, candidateInstance);
             _auditStore.Append(new AuditEvent(Guid.NewGuid(), nowUtc, AuditEventType.CaptureNotInspectable, lastCaptureStatus, policy.PolicyId, candidateInstance.ProcessId));
             UpdateHealth(ComponentHealth.DegradedFailClosed, true, true, false, lastCaptureStatus, nowUtc);
-            UpdateTelemetry(policy.PolicyId, candidateInstance.ProcessId, enforcementMode, lastCaptureStatus, null, null, lastCaptureStatus, 0);
+            UpdateTelemetry(policy.PolicyId, candidateInstance.ProcessId, enforcementMode, lastCaptureStatus, null, null, lastCaptureStatus, 0, existingCount, existingGrace);
             return new EnforcementDecision(EnforcementAction.None, null, lastCaptureStatus, nowUtc, FailClosed: true);
         }
 
@@ -261,7 +372,8 @@ public sealed class SessionAgentOrchestrator
             sched.IsActive,
             nowUtc,
             requireSigner,
-            policy.AllowSingleProcessTermination);
+            policy.AllowSingleProcessTermination,
+            policy.PolicyId);
 
         if (decision.FailClosed)
         {
@@ -288,6 +400,9 @@ public sealed class SessionAgentOrchestrator
                 decision.TargetInstance.ProcessId));
         }
 
+        var confirmedCount = _decisionEngine.GetConsecutivePositives(policy.PolicyId, candidateInstance);
+        var graceActive = _decisionEngine.IsGracePeriodActiveFor(policy.PolicyId, candidateInstance);
+
         UpdateTelemetry(
             policy.PolicyId,
             candidateInstance.ProcessId,
@@ -296,18 +411,105 @@ public sealed class SessionAgentOrchestrator
             bestScore.Status == ClassifierStatus.Ok ? bestScore.ConfidenceScore : null,
             bestScore.OpaqueErrorCode,
             finalReason,
-            inspectedCount);
+            inspectedCount,
+            confirmedCount,
+            graceActive);
 
         UpdateHealth(ComponentHealth.Healthy, true, true, true, decision.ReasonCode, nowUtc);
         return decision;
+    }
+
+    private async Task<(InferenceScore Score, bool Reused)> ClassifyOrReuseAsync(
+        CapturedFrame frame,
+        IntPtr windowHandle,
+        DateTimeOffset nowUtc,
+        CancellationToken cancellationToken)
+    {
+        var key = new WindowFrameCacheKey(
+            frame.Metadata.InstanceId.ProcessId,
+            windowHandle,
+            frame.Metadata.Width,
+            frame.Metadata.Height);
+
+        var signature = Win32WindowCaptureAdapter.ComputeGrayscaleSignature(
+            frame.Buffer.Span,
+            frame.Metadata.Width,
+            frame.Metadata.Height);
+
+        CachedWindowFrame? cached;
+        lock (_frameCacheGate)
+        {
+            _frameCache.TryGetValue(key, out cached);
+        }
+
+        if (cached is not null &&
+            cached.Status == ClassifierStatus.Ok &&
+            Win32WindowCaptureAdapter.IsFrameUnchanged(cached.Signature, signature))
+        {
+            Array.Clear(signature, 0, signature.Length);
+            frame.Dispose();
+            var reusedScore = new InferenceScore(
+                Guid.NewGuid(),
+                frame.Metadata.InstanceId,
+                nowUtc,
+                nowUtc,
+                cached.ConfidenceScore,
+                cached.Status,
+                cached.OpaqueErrorCode);
+            return (reusedScore, true);
+        }
+
+        var score = await _classifier.ClassifyAsync(frame, nowUtc, cancellationToken).ConfigureAwait(false);
+        if (score.Status == ClassifierStatus.Ok)
+        {
+            lock (_frameCacheGate)
+            {
+                if (_frameCache.TryGetValue(key, out var oldEntry))
+                {
+                    oldEntry.Clear();
+                }
+                _frameCache[key] = new CachedWindowFrame(signature, score.ConfidenceScore, score.Status, score.OpaqueErrorCode);
+            }
+        }
+        else
+        {
+            Array.Clear(signature, 0, signature.Length);
+            lock (_frameCacheGate)
+            {
+                if (_frameCache.Remove(key, out var oldEntry))
+                {
+                    oldEntry.Clear();
+                }
+            }
+        }
+
+        return (score, false);
+    }
+
+    public void ClearFrameCache()
+    {
+        lock (_frameCacheGate)
+        {
+            foreach (var entry in _frameCache.Values)
+            {
+                entry.Clear();
+            }
+            _frameCache.Clear();
+        }
     }
 
     public void StopCapture()
     {
         _captureAdapter.Stop();
         _queue.Clear();
+        ClearFrameCache();
         _decisionEngine.Reset();
         UpdateHealth(ComponentHealth.Stopped, false, _classifier.IsModelReady, false, "stopped", DateTimeOffset.UtcNow);
+    }
+
+    public void Dispose()
+    {
+        ClearFrameCache();
     }
 
     private void UpdateHealth(ComponentHealth overall, bool schedActive, bool modelReady, bool inspectable, string statusCode, DateTimeOffset nowUtc)
@@ -323,7 +525,9 @@ public sealed class SessionAgentOrchestrator
         double? score,
         string? classifierError,
         string decisionReason,
-        int inspectedWindowCount)
+        int inspectedWindowCount,
+        int consecutivePositives,
+        bool gracePeriodActive)
     {
         LastTelemetry = new OrchestratorTelemetry(
             policyId,
@@ -332,10 +536,11 @@ public sealed class SessionAgentOrchestrator
             captureStatus,
             score,
             _decisionEngine.PositiveThreshold,
-            _decisionEngine.ConsecutivePositives,
+            consecutivePositives,
             _decisionEngine.ConfirmationCount,
             classifierError,
             decisionReason,
-            inspectedWindowCount);
+            inspectedWindowCount,
+            gracePeriodActive);
     }
 }

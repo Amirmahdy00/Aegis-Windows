@@ -730,7 +730,11 @@ public sealed class MainForm : Form
         if (_monitoringHost is { IsRunning: true })
             return;
 
-        _monitoringHost = new MonitoringHost(CreateOrchestrator(), _processEnumerator, TimeSpan.FromSeconds(2));
+        _monitoringHost = new MonitoringHost(
+            CreateOrchestrator(),
+            _processEnumerator,
+            MonitoringHost.DefaultIdleCadence,
+            elevatedCadence: MonitoringHost.DefaultElevatedCadence);
         _monitoringHost.SnapshotUpdated += OnMonitoringSnapshot;
         _monitoringHost.Start();
 
@@ -1038,14 +1042,14 @@ public sealed class MainForm : Form
             return;
         }
 
-        var matched = orchestrator.FindMatchingCandidates(procs);
+        var selected = orchestrator.SelectCandidatesForTick(procs);
         EnforcementDecision last;
-        if (matched.Count > 0)
+        if (selected.Count > 0)
         {
-            last = await orchestrator.TickAsync(matched[0], nowUtc);
-            for (var i = 1; i < matched.Count && last.Action == EnforcementAction.None; i++)
+            last = await orchestrator.TickAsync(selected[0], nowUtc);
+            for (var i = 1; i < selected.Count && last.Action == EnforcementAction.None; i++)
             {
-                last = await orchestrator.TickAsync(matched[i], nowUtc);
+                last = await orchestrator.TickAsync(selected[i], nowUtc);
             }
         }
         else

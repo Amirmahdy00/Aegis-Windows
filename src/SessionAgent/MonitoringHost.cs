@@ -9,18 +9,24 @@ public sealed record MonitoringSnapshot(
     EnforcementDecision? LastDecision,
     HealthState Health,
     long TickCount,
-    OrchestratorTelemetry? Telemetry = null);
+    OrchestratorTelemetry? Telemetry = null,
+    TimeSpan? NextCadence = null);
 
 /// <summary>
-/// Cancellable background PeriodicTimer monitoring host wrapping SessionAgentOrchestrator.
-/// Selects processes matching registered target policies instead of blindly checking only candidates[0].
-/// Pauses capture promptly outside active schedule windows and stops cleanly on pause/exit.
+/// Cancellable background adaptive monitoring host wrapping SessionAgentOrchestrator.
+/// Selects windowed target processes first (skipping windowless helper PIDs when a windowed PID exists),
+/// adjusts polling cadence based on score/confirmation/grace state, and stops cleanly on pause/exit.
 /// </summary>
 public sealed class MonitoringHost : IAsyncDisposable
 {
+    public const double ElevatedScoreThreshold = 0.60;
+    public static readonly TimeSpan DefaultIdleCadence = TimeSpan.FromMilliseconds(4000);
+    public static readonly TimeSpan DefaultElevatedCadence = TimeSpan.FromMilliseconds(1000);
+
     private readonly SessionAgentOrchestrator _orchestrator;
     private readonly IProcessEnumerator _enumerator;
-    private readonly TimeSpan _cadence;
+    private readonly TimeSpan _idleCadence;
+    private readonly TimeSpan? _elevatedCadence;
     private readonly Func<DateTimeOffset> _clock;
     private readonly object _gate = new();
 
@@ -34,16 +40,20 @@ public sealed class MonitoringHost : IAsyncDisposable
         SessionAgentOrchestrator orchestrator,
         IProcessEnumerator enumerator,
         TimeSpan cadence,
-        Func<DateTimeOffset>? clock = null)
+        Func<DateTimeOffset>? clock = null,
+        TimeSpan? elevatedCadence = null)
     {
         ArgumentNullException.ThrowIfNull(orchestrator);
         ArgumentNullException.ThrowIfNull(enumerator);
         if (cadence <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(cadence), "Cadence must be positive.");
+        if (elevatedCadence is not null && elevatedCadence.Value <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(elevatedCadence), "Elevated cadence must be positive.");
 
         _orchestrator = orchestrator;
         _enumerator = enumerator;
-        _cadence = cadence;
+        _idleCadence = cadence;
+        _elevatedCadence = elevatedCadence;
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
     }
 
@@ -57,6 +67,22 @@ public sealed class MonitoringHost : IAsyncDisposable
     }
 
     public long TickCount => Interlocked.Read(ref _tickCount);
+
+    public static TimeSpan ComputeNextCadence(
+        OrchestratorTelemetry? telemetry,
+        TimeSpan idleCadence,
+        TimeSpan? elevatedCadence)
+    {
+        if (elevatedCadence is null || telemetry is null)
+            return idleCadence;
+
+        var isElevated =
+            (telemetry.LastScore is double score && score >= ElevatedScoreThreshold) ||
+            telemetry.ConsecutivePositives >= 1 ||
+            telemetry.GracePeriodActive;
+
+        return isElevated ? elevatedCadence.Value : idleCadence;
+    }
 
     public void Start()
     {
@@ -109,7 +135,8 @@ public sealed class MonitoringHost : IAsyncDisposable
             LastDecision: null,
             Health: _orchestrator.CurrentHealth,
             TickCount: TickCount,
-            Telemetry: _orchestrator.LastTelemetry));
+            Telemetry: _orchestrator.LastTelemetry,
+            NextCadence: null));
     }
 
     public async Task<MonitoringSnapshot> RunTickOnceAsync(CancellationToken cancellationToken = default)
@@ -120,12 +147,12 @@ public sealed class MonitoringHost : IAsyncDisposable
 
         if (candidates.Count > 0)
         {
-            var matched = _orchestrator.FindMatchingCandidates(candidates);
-            if (matched.Count > 0)
+            var selected = _orchestrator.SelectCandidatesForTick(candidates);
+            if (selected.Count > 0)
             {
-                foreach (var target in matched)
+                foreach (var target in selected)
                 {
-                    var d = await _orchestrator.TickAsync(target, nowUtc, _cadence, cancellationToken)
+                    var d = await _orchestrator.TickAsync(target, nowUtc, _idleCadence, cancellationToken)
                         .ConfigureAwait(false);
                     decision = d;
                     if (d.Action != EnforcementAction.None)
@@ -136,11 +163,12 @@ public sealed class MonitoringHost : IAsyncDisposable
             {
                 // No running process matched an enabled target policy; still tick once so schedule-inactive
                 // or target-not-matched status is surfaced accurately.
-                decision = await _orchestrator.TickAsync(candidates[0], nowUtc, _cadence, cancellationToken)
+                decision = await _orchestrator.TickAsync(candidates[0], nowUtc, _idleCadence, cancellationToken)
                     .ConfigureAwait(false);
             }
         }
 
+        var nextCadence = ComputeNextCadence(_orchestrator.LastTelemetry, _idleCadence, _elevatedCadence);
         var count = Interlocked.Increment(ref _tickCount);
         var snapshot = new MonitoringSnapshot(
             IsRunning: IsRunning,
@@ -148,7 +176,8 @@ public sealed class MonitoringHost : IAsyncDisposable
             LastDecision: decision,
             Health: _orchestrator.CurrentHealth,
             TickCount: count,
-            Telemetry: _orchestrator.LastTelemetry);
+            Telemetry: _orchestrator.LastTelemetry,
+            NextCadence: nextCadence);
 
         SnapshotUpdated?.Invoke(snapshot);
         return snapshot;
@@ -156,17 +185,11 @@ public sealed class MonitoringHost : IAsyncDisposable
 
     private async Task RunLoopAsync(CancellationToken cancellationToken)
     {
-        using var timer = new PeriodicTimer(_cadence);
-
-        // Execute an immediate first tick so status reflects reality promptly.
-        if (!cancellationToken.IsCancellationRequested)
+        while (!cancellationToken.IsCancellationRequested)
         {
-            await RunTickOnceAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
-        {
-            await RunTickOnceAsync(cancellationToken).ConfigureAwait(false);
+            var snapshot = await RunTickOnceAsync(cancellationToken).ConfigureAwait(false);
+            var delay = snapshot.NextCadence ?? _idleCadence;
+            await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
         }
     }
 

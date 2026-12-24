@@ -145,8 +145,9 @@ public sealed class OnnxContentClassifier : IContentClassifier, IDisposable
             var fullModelPath = Path.GetFullPath(resolvedModelPath);
             var options = new SessionOptions
             {
-                IntraOpNumThreads = _cpuThreadLimit,
+                IntraOpNumThreads = Math.Clamp(Environment.ProcessorCount / 2, 1, 2),
                 InterOpNumThreads = 1,
+                EnableCpuMemArena = false,
                 ExecutionMode = ExecutionMode.ORT_SEQUENTIAL
             };
 

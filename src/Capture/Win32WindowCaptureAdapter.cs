@@ -25,6 +25,11 @@ public sealed record FrameSignalStats(
 /// </summary>
 public sealed class Win32WindowCaptureAdapter : IWindowCaptureAdapter
 {
+    public const int SignatureGridSize = 16;
+    public const int SignatureLength = SignatureGridSize * SignatureGridSize;
+    public const double DefaultUnchangedMaxMad = 2.0;
+    public const int DefaultUnchangedMaxDiff = 10;
+
     private const uint PwRenderFullContent = 0x00000002;
     private const uint DibRgbColors = 0;
 
@@ -115,6 +120,65 @@ public sealed class Win32WindowCaptureAdapter : IWindowCaptureAdapter
     public Win32WindowCaptureAdapter(IWindowDiscovery? windowDiscovery = null)
     {
         _windowDiscovery = windowDiscovery ?? new Win32WindowDiscovery();
+    }
+
+    /// <summary>
+    /// Computes a tiny 16x16 sampled grayscale byte signature strictly in memory.
+    /// Used only to skip redundant ONNX inference for unchanged frames and never persisted to disk.
+    /// </summary>
+    public static byte[] ComputeGrayscaleSignature(ReadOnlySpan<byte> bgraPixels, int width, int height)
+    {
+        var signature = new byte[SignatureLength];
+        if (width <= 0 || height <= 0 || bgraPixels.Length < width * height * 4)
+            return signature;
+
+        for (var gy = 0; gy < SignatureGridSize; gy++)
+        {
+            var srcY = (int)(((gy + 0.5) * height) / SignatureGridSize);
+            if (srcY >= height) srcY = height - 1;
+            var rowOffset = srcY * width * 4;
+
+            for (var gx = 0; gx < SignatureGridSize; gx++)
+            {
+                var srcX = (int)(((gx + 0.5) * width) / SignatureGridSize);
+                if (srcX >= width) srcX = width - 1;
+
+                var idx = rowOffset + srcX * 4;
+                var b = bgraPixels[idx];
+                var g = bgraPixels[idx + 1];
+                var r = bgraPixels[idx + 2];
+                var luma = (int)Math.Round(0.299 * r + 0.587 * g + 0.114 * b);
+                signature[gy * SignatureGridSize + gx] = (byte)Math.Clamp(luma, 0, 255);
+            }
+        }
+
+        return signature;
+    }
+
+    /// <summary>
+    /// Returns true if two 16x16 grayscale signatures are close enough to skip redundant ONNX inference
+    /// (mean absolute diff &lt; maxMeanAbsDiff and max single-sample diff &lt; maxSingleDiff).
+    /// </summary>
+    public static bool IsFrameUnchanged(
+        ReadOnlySpan<byte> previous,
+        ReadOnlySpan<byte> current,
+        double maxMeanAbsDiff = DefaultUnchangedMaxMad,
+        int maxSingleDiff = DefaultUnchangedMaxDiff)
+    {
+        if (previous.Length == 0 || previous.Length != current.Length)
+            return false;
+
+        long sumAbsDiff = 0;
+        var maxDiff = 0;
+        for (var i = 0; i < previous.Length; i++)
+        {
+            var diff = Math.Abs(previous[i] - current[i]);
+            sumAbsDiff += diff;
+            if (diff > maxDiff) maxDiff = diff;
+        }
+
+        var meanAbsDiff = (double)sumAbsDiff / previous.Length;
+        return meanAbsDiff < maxMeanAbsDiff && maxDiff < maxSingleDiff;
     }
 
     /// <summary>

@@ -9,21 +9,40 @@ public sealed record DecisionConfig(
     TimeSpan GracePeriod,
     bool AllowSingleProcessTermination = false);
 
+public readonly record struct ConfirmationKey(
+    string PolicyId,
+    int ProcessId,
+    DateTimeOffset CreationTimeUtc);
+
 /// <summary>
 /// Stateful enforcement decision engine requiring:
 /// - Active schedule window
 /// - Healthy classifier (fail closed on ModelUnavailable / Error)
 /// - Fresh, distinct frames above threshold
-/// - Exact same process instance binding (resets on instance change or schedule deactivation)
+/// - Confirmation tracking strictly isolated per (PolicyId, Pid, CreationTimeUtc)
 /// - Grace period completion with revalidation
 /// </summary>
 public sealed class DecisionEngine
 {
+    private sealed class InstanceDecisionState
+    {
+        public ProcessInstanceId? BoundInstance { get; set; }
+        public int ConsecutivePositives { get; set; }
+        public DateTimeOffset? GraceStartedAtUtc { get; set; }
+        public HashSet<Guid> SeenFrameIds { get; } = new();
+
+        public void Reset()
+        {
+            BoundInstance = null;
+            ConsecutivePositives = 0;
+            GraceStartedAtUtc = null;
+            SeenFrameIds.Clear();
+        }
+    }
+
     private readonly DecisionConfig _config;
-    private readonly HashSet<Guid> _seenFrameIds = new();
-    private ProcessInstanceId? _boundInstance;
-    private int _consecutivePositives;
-    private DateTimeOffset? _graceStartedAtUtc;
+    private readonly Dictionary<ConfirmationKey, InstanceDecisionState> _states = new();
+    private ConfirmationKey? _lastKey;
 
     public DecisionEngine(DecisionConfig config)
     {
@@ -31,18 +50,52 @@ public sealed class DecisionEngine
         _config = config;
     }
 
-    public ProcessInstanceId? BoundInstance => _boundInstance;
-    public int ConsecutivePositives => _consecutivePositives;
+    public ProcessInstanceId? BoundInstance =>
+        _lastKey is ConfirmationKey key && _states.TryGetValue(key, out var state)
+            ? state.BoundInstance
+            : null;
+
+    public int ConsecutivePositives =>
+        _lastKey is ConfirmationKey key && _states.TryGetValue(key, out var state)
+            ? state.ConsecutivePositives
+            : 0;
+
+    public bool IsGracePeriodActive =>
+        _lastKey is ConfirmationKey key && _states.TryGetValue(key, out var state) && state.GraceStartedAtUtc is not null;
+
+    public bool AnyGracePeriodActive => _states.Values.Any(s => s.GraceStartedAtUtc is not null);
+
     public double PositiveThreshold => _config.PositiveThreshold;
     public int ConfirmationCount => _config.ConfirmationCount;
     public bool DefaultAllowSingleProcessTermination => _config.AllowSingleProcessTermination;
 
+    public int GetConsecutivePositives(string? policyId, ProcessInstanceId instance)
+    {
+        ArgumentNullException.ThrowIfNull(instance);
+        var key = CreateKey(policyId, instance);
+        return _states.TryGetValue(key, out var state) ? state.ConsecutivePositives : 0;
+    }
+
+    public bool IsGracePeriodActiveFor(string? policyId, ProcessInstanceId instance)
+    {
+        ArgumentNullException.ThrowIfNull(instance);
+        var key = CreateKey(policyId, instance);
+        return _states.TryGetValue(key, out var state) && state.GraceStartedAtUtc is not null;
+    }
+
     public void Reset()
     {
-        _boundInstance = null;
-        _consecutivePositives = 0;
-        _graceStartedAtUtc = null;
-        _seenFrameIds.Clear();
+        _states.Clear();
+        _lastKey = null;
+    }
+
+    public void ResetInstance(string? policyId, ProcessInstanceId instance)
+    {
+        ArgumentNullException.ThrowIfNull(instance);
+        var key = CreateKey(policyId, instance);
+        _states.Remove(key);
+        if (_lastKey == key)
+            _lastKey = null;
     }
 
     public EnforcementDecision Evaluate(
@@ -50,7 +103,8 @@ public sealed class DecisionEngine
         bool scheduleActive,
         DateTimeOffset nowUtc,
         bool requireSignerMatch = false,
-        bool? allowSingleProcessTerminationOverride = null)
+        bool? allowSingleProcessTerminationOverride = null,
+        string? policyId = null)
     {
         ArgumentNullException.ThrowIfNull(score);
 
@@ -60,9 +114,10 @@ public sealed class DecisionEngine
             return new EnforcementDecision(EnforcementAction.None, null, "schedule_inactive", nowUtc, FailClosed: true);
         }
 
+        var key = CreateKey(policyId, score.InstanceId);
         if (score.Status != ClassifierStatus.Ok)
         {
-            Reset();
+            ResetInstance(policyId, score.InstanceId);
             return new EnforcementDecision(
                 EnforcementAction.None,
                 null,
@@ -76,40 +131,48 @@ public sealed class DecisionEngine
             return new EnforcementDecision(EnforcementAction.None, null, "stale_frame_rejected", nowUtc, FailClosed: true);
         }
 
-        if (!_seenFrameIds.Add(score.FrameId))
+        if (!_states.TryGetValue(key, out var state))
         {
-            return new EnforcementDecision(EnforcementAction.None, null, "duplicate_frame_ignored", nowUtc);
+            state = new InstanceDecisionState();
+            _states[key] = state;
         }
 
-        if (_boundInstance is not null && !_boundInstance.Matches(score.InstanceId, requireSignerMatch))
+        _lastKey = key;
+
+        if (!state.SeenFrameIds.Add(score.FrameId))
         {
-            Reset();
-            _seenFrameIds.Add(score.FrameId);
+            return new EnforcementDecision(EnforcementAction.None, state.BoundInstance, "duplicate_frame_ignored", nowUtc);
+        }
+
+        if (state.BoundInstance is not null && !state.BoundInstance.Matches(score.InstanceId, requireSignerMatch))
+        {
+            state.Reset();
+            state.SeenFrameIds.Add(score.FrameId);
         }
 
         if (score.ConfidenceScore < _config.PositiveThreshold)
         {
-            Reset();
+            state.Reset();
             return new EnforcementDecision(EnforcementAction.None, null, "below_threshold", nowUtc);
         }
 
-        _boundInstance = score.InstanceId;
-        _consecutivePositives++;
+        state.BoundInstance = score.InstanceId;
+        state.ConsecutivePositives++;
 
-        if (_consecutivePositives < _config.ConfirmationCount)
+        if (state.ConsecutivePositives < _config.ConfirmationCount)
         {
-            return new EnforcementDecision(EnforcementAction.None, _boundInstance, "awaiting_confirmation", nowUtc);
+            return new EnforcementDecision(EnforcementAction.None, state.BoundInstance, "awaiting_confirmation", nowUtc);
         }
 
-        if (_graceStartedAtUtc is null)
+        if (state.GraceStartedAtUtc is null)
         {
-            _graceStartedAtUtc = nowUtc;
-            return new EnforcementDecision(EnforcementAction.None, _boundInstance, "grace_period_started", nowUtc);
+            state.GraceStartedAtUtc = nowUtc;
+            return new EnforcementDecision(EnforcementAction.None, state.BoundInstance, "grace_period_started", nowUtc);
         }
 
-        if (nowUtc - _graceStartedAtUtc.Value < _config.GracePeriod)
+        if (nowUtc - state.GraceStartedAtUtc.Value < _config.GracePeriod)
         {
-            return new EnforcementDecision(EnforcementAction.None, _boundInstance, "grace_period_active", nowUtc);
+            return new EnforcementDecision(EnforcementAction.None, state.BoundInstance, "grace_period_active", nowUtc);
         }
 
         var allowTerminate = allowSingleProcessTerminationOverride ?? _config.AllowSingleProcessTermination;
@@ -117,6 +180,14 @@ public sealed class DecisionEngine
             ? EnforcementAction.TerminateSingleProcess
             : EnforcementAction.RequestGracefulClose;
 
-        return new EnforcementDecision(action, _boundInstance, "confirmed_enforcement", nowUtc);
+        return new EnforcementDecision(action, state.BoundInstance, "confirmed_enforcement", nowUtc);
+    }
+
+    private static ConfirmationKey CreateKey(string? policyId, ProcessInstanceId instance)
+    {
+        var scope = !string.IsNullOrWhiteSpace(policyId)
+            ? policyId.Trim().ToUpperInvariant()
+            : instance.NormalizedPath.Trim().ToUpperInvariant();
+        return new ConfirmationKey(scope, instance.ProcessId, instance.CreationTimeUtc);
     }
 }
