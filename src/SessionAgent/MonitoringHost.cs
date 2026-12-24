@@ -15,7 +15,8 @@ public sealed record MonitoringSnapshot(
 /// <summary>
 /// Cancellable background adaptive monitoring host wrapping SessionAgentOrchestrator.
 /// Selects windowed target processes first (skipping windowless helper PIDs when a windowed PID exists),
-/// adjusts polling cadence based on score/confirmation/grace state, and stops cleanly on pause/exit.
+/// surfaces highest-priority telemetry across all targets inspected in a tick,
+/// adjusts polling cadence based on tick-wide score/confirmation/grace state, and stops cleanly on pause/exit.
 /// </summary>
 public sealed class MonitoringHost : IAsyncDisposable
 {
@@ -68,6 +69,65 @@ public sealed class MonitoringHost : IAsyncDisposable
 
     public long TickCount => Interlocked.Read(ref _tickCount);
 
+    public static bool IsTelemetryElevated(OrchestratorTelemetry? telemetry) =>
+        telemetry is not null &&
+        ((telemetry.LastScore is double score && score >= ElevatedScoreThreshold) ||
+         telemetry.ConsecutivePositives >= 1 ||
+         telemetry.GracePeriodActive);
+
+    public static int GetTelemetryPriorityRank(
+        OrchestratorTelemetry? telemetry,
+        EnforcementDecision? decision,
+        HealthState? health)
+    {
+        if (decision is not null && decision.Action != EnforcementAction.None)
+            return 4;
+
+        if (IsTelemetryElevated(telemetry))
+            return 3;
+
+        if (telemetry is not null &&
+            telemetry.LastScore is double &&
+            !telemetry.CaptureStatus.StartsWith("not_inspectable_", StringComparison.OrdinalIgnoreCase) &&
+            health?.Overall != ComponentHealth.DegradedFailClosed)
+        {
+            return 2;
+        }
+
+        return 1;
+    }
+
+    public static bool ShouldReplaceBestTelemetry(
+        OrchestratorTelemetry? currentBestTelemetry,
+        EnforcementDecision? currentBestDecision,
+        HealthState? currentBestHealth,
+        OrchestratorTelemetry? candidateTelemetry,
+        EnforcementDecision? candidateDecision,
+        HealthState? candidateHealth)
+    {
+        if (currentBestDecision is null)
+            return true;
+
+        var candidateRank = GetTelemetryPriorityRank(candidateTelemetry, candidateDecision, candidateHealth);
+        var bestRank = GetTelemetryPriorityRank(currentBestTelemetry, currentBestDecision, currentBestHealth);
+        if (candidateRank != bestRank)
+            return candidateRank > bestRank;
+
+        var candidateCount = candidateTelemetry?.ConsecutivePositives ?? 0;
+        var bestCount = currentBestTelemetry?.ConsecutivePositives ?? 0;
+        if (candidateCount != bestCount)
+            return candidateCount > bestCount;
+
+        var candidateGrace = candidateTelemetry?.GracePeriodActive ?? false;
+        var bestGrace = currentBestTelemetry?.GracePeriodActive ?? false;
+        if (candidateGrace != bestGrace)
+            return candidateGrace;
+
+        var candidateScore = candidateTelemetry?.LastScore ?? double.NegativeInfinity;
+        var bestScore = currentBestTelemetry?.LastScore ?? double.NegativeInfinity;
+        return candidateScore > bestScore;
+    }
+
     public static TimeSpan ComputeNextCadence(
         OrchestratorTelemetry? telemetry,
         TimeSpan idleCadence,
@@ -76,12 +136,24 @@ public sealed class MonitoringHost : IAsyncDisposable
         if (elevatedCadence is null || telemetry is null)
             return idleCadence;
 
-        var isElevated =
-            (telemetry.LastScore is double score && score >= ElevatedScoreThreshold) ||
-            telemetry.ConsecutivePositives >= 1 ||
-            telemetry.GracePeriodActive;
+        return IsTelemetryElevated(telemetry) ? elevatedCadence.Value : idleCadence;
+    }
 
-        return isElevated ? elevatedCadence.Value : idleCadence;
+    public static TimeSpan ComputeNextCadence(
+        IEnumerable<OrchestratorTelemetry?> telemetries,
+        TimeSpan idleCadence,
+        TimeSpan? elevatedCadence)
+    {
+        if (elevatedCadence is null || telemetries is null)
+            return idleCadence;
+
+        foreach (var telemetry in telemetries)
+        {
+            if (IsTelemetryElevated(telemetry))
+                return elevatedCadence.Value;
+        }
+
+        return idleCadence;
     }
 
     public void Start()
@@ -143,7 +215,10 @@ public sealed class MonitoringHost : IAsyncDisposable
     {
         var nowUtc = _clock();
         var candidates = _enumerator.EnumerateAccessibleProcesses();
-        EnforcementDecision? decision = null;
+        EnforcementDecision? bestDecision = null;
+        OrchestratorTelemetry? bestTelemetry = null;
+        HealthState? bestHealth = null;
+        var tickTelemetries = new List<OrchestratorTelemetry?>();
 
         if (candidates.Count > 0)
         {
@@ -154,7 +229,17 @@ public sealed class MonitoringHost : IAsyncDisposable
                 {
                     var d = await _orchestrator.TickAsync(target, nowUtc, _idleCadence, cancellationToken)
                         .ConfigureAwait(false);
-                    decision = d;
+                    var t = _orchestrator.LastTelemetry;
+                    var h = _orchestrator.CurrentHealth;
+                    tickTelemetries.Add(t);
+
+                    if (ShouldReplaceBestTelemetry(bestTelemetry, bestDecision, bestHealth, t, d, h))
+                    {
+                        bestDecision = d;
+                        bestTelemetry = t;
+                        bestHealth = h;
+                    }
+
                     if (d.Action != EnforcementAction.None)
                         break;
                 }
@@ -163,20 +248,25 @@ public sealed class MonitoringHost : IAsyncDisposable
             {
                 // No running process matched an enabled target policy; still tick once so schedule-inactive
                 // or target-not-matched status is surfaced accurately.
-                decision = await _orchestrator.TickAsync(candidates[0], nowUtc, _idleCadence, cancellationToken)
+                bestDecision = await _orchestrator.TickAsync(candidates[0], nowUtc, _idleCadence, cancellationToken)
                     .ConfigureAwait(false);
+                bestTelemetry = _orchestrator.LastTelemetry;
+                bestHealth = _orchestrator.CurrentHealth;
+                tickTelemetries.Add(bestTelemetry);
             }
         }
 
-        var nextCadence = ComputeNextCadence(_orchestrator.LastTelemetry, _idleCadence, _elevatedCadence);
+        var nextCadence = ComputeNextCadence(tickTelemetries, _idleCadence, _elevatedCadence);
+        var effectiveTelemetry = bestTelemetry ?? _orchestrator.LastTelemetry;
+        var effectiveHealth = bestHealth ?? _orchestrator.CurrentHealth;
         var count = Interlocked.Increment(ref _tickCount);
         var snapshot = new MonitoringSnapshot(
             IsRunning: IsRunning,
             LastTickUtc: nowUtc,
-            LastDecision: decision,
-            Health: _orchestrator.CurrentHealth,
+            LastDecision: bestDecision,
+            Health: effectiveHealth,
             TickCount: count,
-            Telemetry: _orchestrator.LastTelemetry,
+            Telemetry: effectiveTelemetry,
             NextCadence: nextCadence);
 
         SnapshotUpdated?.Invoke(snapshot);
