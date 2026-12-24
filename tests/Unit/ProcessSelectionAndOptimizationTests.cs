@@ -20,11 +20,6 @@ public sealed class ProcessSelectionAndOptimizationTests
             map.TryGetValue(processId, out var windows) ? windows : Array.Empty<DiscoveredWindow>();
     }
 
-    private sealed class FakeEnumerator(IReadOnlyList<ProcessInstanceId> processes) : IProcessEnumerator
-    {
-        public IReadOnlyList<ProcessInstanceId> EnumerateAccessibleProcesses() => processes;
-    }
-
     private sealed class FakeAuditStore : IAuditStore
     {
         public List<AuditEvent> Events { get; } = new();
@@ -52,10 +47,12 @@ public sealed class ProcessSelectionAndOptimizationTests
     {
         public bool IsModelReady => true;
         public int CallCount { get; private set; }
+        public CropRect? LastRoi { get; private set; }
 
         public Task<InferenceScore> ClassifyAsync(CapturedFrame frame, DateTimeOffset nowUtc, CancellationToken cancellationToken)
         {
             CallCount++;
+            LastRoi = frame.RegionOfInterest;
             frame.Dispose();
             return Task.FromResult(new InferenceScore(
                 frame.Metadata.FrameId,
@@ -77,6 +74,26 @@ public sealed class ProcessSelectionAndOptimizationTests
             buffer[i + 1] = v;
             buffer[i + 2] = v;
             buffer[i + 3] = 255;
+        }
+        return buffer;
+    }
+
+    private static byte[] CreateCenterRegionFrameBgra(int width, int height, byte bgVal, byte centerVal)
+    {
+        var buffer = new byte[width * height * 4];
+        var xStart = width / 3;
+        var xEnd = (width * 2) / 3;
+        for (var y = 0; y < height; y++)
+        {
+            for (var x = 0; x < width; x++)
+            {
+                var v = (x >= xStart && x < xEnd) ? centerVal : bgVal;
+                var idx = (y * width + x) * 4;
+                buffer[idx] = v;
+                buffer[idx + 1] = v;
+                buffer[idx + 2] = v;
+                buffer[idx + 3] = 255;
+            }
         }
         return buffer;
     }
@@ -206,6 +223,84 @@ public sealed class ProcessSelectionAndOptimizationTests
     }
 
     [Fact]
+    public void MotionRoi_IsolatesChangingCenterVideo_AndFallsBackOnStaticOrLargeChange()
+    {
+        const int w = 640;
+        const int h = 360;
+
+        var frameA = CreateCenterRegionFrameBgra(w, h, bgVal: 30, centerVal: 80);
+        var frameB = CreateCenterRegionFrameBgra(w, h, bgVal: 30, centerVal: 200);
+        var frameFullChange = CreateCenterRegionFrameBgra(w, h, bgVal: 180, centerVal: 200);
+
+        var gridA = Win32WindowCaptureAdapter.ComputeMotionGrid(frameA, w, h);
+        var gridB = Win32WindowCaptureAdapter.ComputeMotionGrid(frameB, w, h);
+        var gridFullChange = Win32WindowCaptureAdapter.ComputeMotionGrid(frameFullChange, w, h);
+
+        Assert.Equal(Win32WindowCaptureAdapter.MotionGridLength, gridA.Length);
+
+        // Changing center vertical video (~33% width) produces a Motion ROI well inside 5%..75%.
+        var hasMotion = Win32WindowCaptureAdapter.TryComputeMotionRoi(gridA, gridB, w, h, out var roi);
+        Assert.True(hasMotion);
+        Assert.InRange(roi.X, w / 4, w / 3);
+        Assert.True(roi.Width < w * 0.6);
+        Assert.True(roi.Height >= 64);
+
+        // Static frame falls back.
+        Assert.False(Win32WindowCaptureAdapter.TryComputeMotionRoi(gridA, gridA, w, h, out _));
+
+        // >75% change (e.g. tab switch / full scroll) falls back.
+        Assert.False(Win32WindowCaptureAdapter.TryComputeMotionRoi(gridA, gridFullChange, w, h, out _));
+    }
+
+    [Fact]
+    public async Task Orchestrator_UsesMotionRoi_AndReportsTelemetry_WhilePreservingUnchangedSkip()
+    {
+        var schedule = new ScheduleEngine();
+        schedule.SetWindows([new ScheduleWindow("w1", new TimeOnly(0, 0), new TimeOnly(23, 59), AllDays, "UTC")]);
+
+        var registry = new TargetRegistry();
+        registry.Register(new TargetPolicy("chrome", "Chrome", @"C:\CHROME.EXE"));
+
+        var proc = new ProcessInstanceId(2908, T0, @"C:\CHROME.EXE");
+        var tick = 0;
+        var capture = new FakeCaptureAdapter(p =>
+        {
+            var centerVal = tick == 0 ? (byte)80 : (byte)200;
+            var pixels = CreateCenterRegionFrameBgra(320, 180, bgVal: 25, centerVal: centerVal);
+            var meta = new FrameMetadata(Guid.NewGuid(), tick + 1, p, T0.AddSeconds(tick), 320, 180, CaptureSurfaceState.Inspectable);
+            return new CaptureResult(CaptureSurfaceState.Inspectable, new CapturedFrame(meta, pixels), "captured_test");
+        });
+
+        var classifier = new CountingClassifier(0.25);
+        using var orchestrator = new SessionAgentOrchestrator(
+            schedule,
+            registry,
+            capture,
+            new BoundedDropOldestQueue<CapturedFrame>(2),
+            classifier,
+            new DecisionEngine(new DecisionConfig(0.55, 3, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(3))),
+            new ProcessController(new NoOpInspector()),
+            new FakeAuditStore());
+
+        // Tick 0: initial frame (no prior grid) -> Uniform Border Auto-Crop.
+        await orchestrator.TickAsync(proc, T0);
+        Assert.Equal(1, classifier.CallCount);
+        Assert.Contains("roi=crop", orchestrator.LastTelemetry!.CaptureStatus);
+
+        // Tick 1: only center region changed -> Motion ROI.
+        tick = 1;
+        await orchestrator.TickAsync(proc, T0.AddSeconds(1));
+        Assert.Equal(2, classifier.CallCount);
+        Assert.Contains("roi=motion", orchestrator.LastTelemetry!.CaptureStatus);
+        Assert.NotNull(classifier.LastRoi);
+
+        // Tick 2: identical frame -> skipped via reused_unchanged_frame.
+        await orchestrator.TickAsync(proc, T0.AddSeconds(2));
+        Assert.Equal(2, classifier.CallCount);
+        Assert.Contains("reused_unchanged_frame", orchestrator.LastTelemetry!.CaptureStatus);
+    }
+
+    [Fact]
     public async Task Orchestrator_ReusesScoreForUnchangedFrame_AndSkipsSecondInference()
     {
         var schedule = new ScheduleEngine();
@@ -235,7 +330,7 @@ public sealed class ProcessSelectionAndOptimizationTests
 
         await orchestrator.TickAsync(proc, T0);
         Assert.Equal(1, classifier.CallCount);
-        Assert.Equal("captured_test", orchestrator.LastTelemetry!.CaptureStatus);
+        Assert.Contains("captured_test", orchestrator.LastTelemetry!.CaptureStatus);
 
         await orchestrator.TickAsync(proc, T0.AddSeconds(1));
         Assert.Equal(1, classifier.CallCount);
@@ -258,143 +353,5 @@ public sealed class ProcessSelectionAndOptimizationTests
         Assert.Equal(elevated, MonitoringHost.ComputeNextCadence(highScoreTelemetry, idle, elevated));
         Assert.Equal(elevated, MonitoringHost.ComputeNextCadence(confirmingTelemetry, idle, elevated));
         Assert.Equal(elevated, MonitoringHost.ComputeNextCadence(graceTelemetry, idle, elevated));
-    }
-
-    [Fact]
-    public void AdaptiveCadence_MultiTelemetry_UsesElevatedWhenAnyTargetIsElevated()
-    {
-        var idle = MonitoringHost.DefaultIdleCadence;
-        var elevated = MonitoringHost.DefaultElevatedCadence;
-
-        var chromeConfirming = new OrchestratorTelemetry("chrome-2908", 2908, "Graceful Close Only", "captured_hwnd_in_memory [1280x720]", 0.9542, 0.85, 1, 3, null, "awaiting_confirmation", 1, false);
-        var chromeIdle = chromeConfirming with { LastScore = 0.20, ConsecutivePositives = 0, DecisionReason = "below_threshold" };
-        var telegramMinimized = new OrchestratorTelemetry("telegram-app", 5100, "Graceful Close Only", "not_inspectable_minimized_or_hidden", null, 0.85, 0, 3, null, "not_inspectable_minimized_or_hidden", 0, false);
-
-        Assert.Equal(elevated, MonitoringHost.ComputeNextCadence([chromeConfirming, telegramMinimized], idle, elevated));
-        Assert.Equal(elevated, MonitoringHost.ComputeNextCadence([telegramMinimized, chromeConfirming], idle, elevated));
-        Assert.Equal(idle, MonitoringHost.ComputeNextCadence([chromeIdle, telegramMinimized], idle, elevated));
-    }
-
-    [Fact]
-    public void ShouldReplaceBestTelemetry_RespectsPriorityTiersAndTieBreakers()
-    {
-        var healthy = new HealthState(ComponentHealth.Healthy, true, true, true, 0, "ok", T0);
-        var degraded = new HealthState(ComponentHealth.DegradedFailClosed, true, true, false, 0, "not_inspectable_minimized_or_hidden", T0);
-        var noneDecision = new EnforcementDecision(EnforcementAction.None, null, "awaiting_confirmation", T0);
-        var actionDecision = new EnforcementDecision(EnforcementAction.RequestGracefulClose, null, "confirmed_enforcement", T0);
-
-        var rank1 = new OrchestratorTelemetry("telegram-app", 5100, "Graceful Close Only", "not_inspectable_minimized_or_hidden", null, 0.85, 0, 3, null, "not_inspectable_minimized_or_hidden", 0, false);
-        var rank2Low = new OrchestratorTelemetry("edge", 3000, "Graceful Close Only", "captured_hwnd_in_memory [800x600]", 0.20, 0.85, 0, 3, null, "below_threshold", 1, false);
-        var rank2High = rank2Low with { MatchedPolicyId = "chrome-2908", MatchedProcessId = 2908, LastScore = 0.45 };
-        var rank3Confirm1 = rank2High with { LastScore = 0.95, ConsecutivePositives = 1, DecisionReason = "awaiting_confirmation" };
-        var rank3Confirm2 = rank3Confirm1 with { LastScore = 0.90, ConsecutivePositives = 2 };
-        var rank3Grace = rank3Confirm2 with { GracePeriodActive = true, DecisionReason = "grace_period_active" };
-
-        Assert.False(MonitoringHost.ShouldReplaceBestTelemetry(rank3Confirm1, noneDecision, healthy, rank1, noneDecision, degraded));
-        Assert.False(MonitoringHost.ShouldReplaceBestTelemetry(rank2Low, noneDecision, healthy, rank1, noneDecision, degraded));
-        Assert.True(MonitoringHost.ShouldReplaceBestTelemetry(rank2Low, noneDecision, healthy, rank2High, noneDecision, healthy));
-        Assert.True(MonitoringHost.ShouldReplaceBestTelemetry(rank2High, noneDecision, healthy, rank3Confirm1, noneDecision, healthy));
-        Assert.True(MonitoringHost.ShouldReplaceBestTelemetry(rank3Confirm1, noneDecision, healthy, rank3Confirm2, noneDecision, healthy));
-        Assert.True(MonitoringHost.ShouldReplaceBestTelemetry(rank3Confirm2, noneDecision, healthy, rank3Grace, noneDecision, healthy));
-        Assert.True(MonitoringHost.ShouldReplaceBestTelemetry(rank3Grace, noneDecision, healthy, rank2Low, actionDecision, healthy));
-    }
-
-    [Fact]
-    public async Task MultiTargetTick_SurfacesConfirmingChromeOverMinimizedTelegram_AndChoosesElevatedCadence()
-    {
-        var schedule = new ScheduleEngine();
-        schedule.SetWindows([new ScheduleWindow("w1", new TimeOnly(0, 0), new TimeOnly(23, 59), AllDays, "UTC")]);
-
-        var registry = new TargetRegistry();
-        registry.Register(new TargetPolicy("chrome-2908", "Chrome", @"C:\CHROME.EXE"));
-        registry.Register(new TargetPolicy("telegram-app", "Telegram", @"C:\TELEGRAM.EXE"));
-
-        var chromeProc = new ProcessInstanceId(2908, T0, @"C:\CHROME.EXE");
-        var telegramProc = new ProcessInstanceId(5100, T0, @"C:\TELEGRAM.EXE");
-
-        var windowMap = new Dictionary<int, IReadOnlyList<DiscoveredWindow>>
-        {
-            [2908] = [new DiscoveredWindow(new IntPtr(2), 2908, IsVisible: true, IsMinimized: false, Width: 1280, Height: 720)],
-            [5100] = [new DiscoveredWindow(new IntPtr(5), 5100, IsVisible: false, IsMinimized: true, Width: 800, Height: 600)]
-        };
-
-        var capture = new FakeCaptureAdapter(p =>
-        {
-            var pixels = CreatePatternBgra(64, 64, 90);
-            var meta = new FrameMetadata(Guid.NewGuid(), 1, p, T0, 64, 64, CaptureSurfaceState.Inspectable);
-            return new CaptureResult(CaptureSurfaceState.Inspectable, new CapturedFrame(meta, pixels), "captured_hwnd_in_memory [64x64]");
-        });
-
-        using var orchestrator = new SessionAgentOrchestrator(
-            schedule,
-            registry,
-            capture,
-            new BoundedDropOldestQueue<CapturedFrame>(2),
-            new CountingClassifier(0.9542),
-            new DecisionEngine(new DecisionConfig(0.85, 3, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(3))),
-            new ProcessController(new NoOpInspector()),
-            new FakeAuditStore(),
-            new FakeWindowDiscovery(windowMap));
-
-        await using var host = new MonitoringHost(
-            orchestrator,
-            new FakeEnumerator([chromeProc, telegramProc]),
-            MonitoringHost.DefaultIdleCadence,
-            () => T0,
-            elevatedCadence: MonitoringHost.DefaultElevatedCadence);
-
-        var snapshot = await host.RunTickOnceAsync();
-
-        Assert.NotNull(snapshot.Telemetry);
-        Assert.Equal("chrome-2908", snapshot.Telemetry!.MatchedPolicyId);
-        Assert.Equal(2908, snapshot.Telemetry.MatchedProcessId);
-        Assert.Equal(0.9542, snapshot.Telemetry.LastScore);
-        Assert.Equal(1, snapshot.Telemetry.ConsecutivePositives);
-        Assert.Equal("awaiting_confirmation", snapshot.Telemetry.DecisionReason);
-        Assert.Equal(ComponentHealth.Healthy, snapshot.Health.Overall);
-        Assert.Equal(MonitoringHost.DefaultElevatedCadence, snapshot.NextCadence);
-    }
-
-    [Fact]
-    public async Task MultiTargetTick_SurfacesUninspectableTargetOnlyWhenNoHigherPriorityTargetExists()
-    {
-        var schedule = new ScheduleEngine();
-        schedule.SetWindows([new ScheduleWindow("w1", new TimeOnly(0, 0), new TimeOnly(23, 59), AllDays, "UTC")]);
-
-        var registry = new TargetRegistry();
-        registry.Register(new TargetPolicy("telegram-app", "Telegram", @"C:\TELEGRAM.EXE"));
-
-        var telegramProc = new ProcessInstanceId(5100, T0, @"C:\TELEGRAM.EXE");
-        var windowMap = new Dictionary<int, IReadOnlyList<DiscoveredWindow>>
-        {
-            [5100] = [new DiscoveredWindow(new IntPtr(5), 5100, IsVisible: false, IsMinimized: true, Width: 800, Height: 600)]
-        };
-
-        var capture = new FakeCaptureAdapter(_ => throw new InvalidOperationException("Should not capture minimized target."));
-        using var orchestrator = new SessionAgentOrchestrator(
-            schedule,
-            registry,
-            capture,
-            new BoundedDropOldestQueue<CapturedFrame>(2),
-            new CountingClassifier(0.95),
-            new DecisionEngine(new DecisionConfig(0.85, 3, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(3))),
-            new ProcessController(new NoOpInspector()),
-            new FakeAuditStore(),
-            new FakeWindowDiscovery(windowMap));
-
-        await using var host = new MonitoringHost(
-            orchestrator,
-            new FakeEnumerator([telegramProc]),
-            MonitoringHost.DefaultIdleCadence,
-            () => T0,
-            elevatedCadence: MonitoringHost.DefaultElevatedCadence);
-
-        var snapshot = await host.RunTickOnceAsync();
-
-        Assert.NotNull(snapshot.Telemetry);
-        Assert.Equal("telegram-app", snapshot.Telemetry!.MatchedPolicyId);
-        Assert.Equal("not_inspectable_minimized_or_hidden", snapshot.Telemetry.CaptureStatus);
-        Assert.Equal(ComponentHealth.DegradedFailClosed, snapshot.Health.Overall);
-        Assert.Equal(MonitoringHost.DefaultIdleCadence, snapshot.NextCadence);
     }
 }

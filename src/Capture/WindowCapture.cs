@@ -3,6 +3,11 @@ using Aegis.SharedContracts;
 namespace Aegis.Capture;
 
 /// <summary>
+/// Integer pixel bounding box inside a captured frame (in-memory only, zero persistence).
+/// </summary>
+public readonly record struct CropRect(int X, int Y, int Width, int Height);
+
+/// <summary>
 /// Volatile in-memory captured frame wrapper.
 /// Zeroes its backing buffer on Dispose() to enforce zero frame persistence.
 /// </summary>
@@ -20,6 +25,12 @@ public sealed class CapturedFrame : IDisposable
     }
 
     public FrameMetadata Metadata { get; }
+
+    /// <summary>
+    /// Optional region-of-interest crop box (e.g., Motion ROI or Uniform Border Auto-Crop)
+    /// consumed directly by ImagePreprocessor without allocating a cropped copy buffer.
+    /// </summary>
+    public CropRect? RegionOfInterest { get; set; }
 
     public ReadOnlyMemory<byte> Buffer
     {
@@ -40,6 +51,7 @@ public sealed class CapturedFrame : IDisposable
             Array.Clear(_buffer, 0, _buffer.Length);
             _buffer = null;
         }
+        RegionOfInterest = null;
         _disposed = true;
     }
 }

@@ -1,5 +1,5 @@
 param(
-    [string]$OutputDir = (Join-Path (Join-Path $env:LOCALAPPDATA "AegisWindows") "models"),
+    [string]$OutputDir = (Join-Path (Join-Path $env:LOCALAPPDATA "AegisWindowsLite") "models"),
     [switch]$Approve,
     [switch]$UseRelativeModelPath,
     [switch]$UpdateConfig
@@ -7,27 +7,33 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-# Use QUInt8 (model_uint8.onnx) instead of signed INT8 (model_int8.onnx) to avoid
-# ONNX Runtime 1.19.2 CPU NotImplemented error for ConvInteger(10).
-$modelUrl = "https://huggingface.co/onnx-community/nsfw_image_detection-ONNX/resolve/main/onnx/model_uint8.onnx"
-$baseDir = Join-Path $env:LOCALAPPDATA "AegisWindows"
-$modelFileName = "falconsai-nsfw-uint8.onnx"
+# Lightweight NudeNet v3 YOLOv8n ONNX detector (12,150,158 bytes / ~11.6 MiB).
+# Upstream license: AGPL-3.0 (notAI-tech/NudeNet LICENSE; note PyPI metadata lists MIT).
+# Pinned to verified upstream commit 6ccc81c6c305cccfd46d92b414f8a5c0a816574d.
+$modelUrl = "https://raw.githubusercontent.com/notAI-tech/NudeNet/6ccc81c6c305cccfd46d92b414f8a5c0a816574d/nudenet/320n.onnx"
+$expectedBytes = 12150158
+$referenceSha256 = "776773DD37D99AA2FFE63BEC9F92A835D82F3E40D627FFB47D9C3455AEC600AA"
+$baseDir = Join-Path $env:LOCALAPPDATA "AegisWindowsLite"
+$modelFileName = "320n.onnx"
 $modelFile = Join-Path $OutputDir $modelFileName
 $manifestFile = Join-Path $OutputDir "model-manifest.json"
 $configFile = Join-Path $baseDir "config.json"
 
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 
-Write-Host "Downloading Falconsai/nsfw_image_detection ONNX UINT8/QUInt8 (~83.3 MB, Apache-2.0) to $modelFile..."
+Write-Host "Downloading NudeNet v3 320n.onnx (YOLOv8n, ~11.6 MiB, AGPL-3.0) to $modelFile..."
 Invoke-WebRequest -Uri $modelUrl -OutFile $modelFile -UseBasicParsing
 
 $fileInfo = Get-Item -Path $modelFile
-if ($fileInfo.Length -lt 1000000) {
-    throw "Downloaded model file is unexpectedly small ($($fileInfo.Length) bytes): $modelFile"
+if ($fileInfo.Length -ne $expectedBytes) {
+    throw "Downloaded model size mismatch: got $($fileInfo.Length) bytes, expected $expectedBytes bytes ($modelFile)."
 }
 
 $hash = (Get-FileHash -Path $modelFile -Algorithm SHA256).Hash
 Write-Host "Computed SHA-256: $hash ($($fileInfo.Length) bytes)"
+if ($hash -ne $referenceSha256) {
+    Write-Warning "SHA-256 ($hash) differs from reference LFS digest ($referenceSha256). Verify upstream commit before approving."
+}
 
 $isApproved = $false
 if ($Approve) {
@@ -41,20 +47,46 @@ if ($Approve) {
 
 $manifestModelPath = if ($UseRelativeModelPath) { $modelFileName } else { $modelFile }
 
+$labels = @(
+    "FEMALE_GENITALIA_COVERED",
+    "FACE_FEMALE",
+    "BUTTOCKS_EXPOSED",
+    "FEMALE_BREAST_EXPOSED",
+    "FEMALE_GENITALIA_EXPOSED",
+    "MALE_BREAST_EXPOSED",
+    "ANUS_EXPOSED",
+    "FEET_EXPOSED",
+    "BELLY_COVERED",
+    "FEET_COVERED",
+    "ARMPITS_COVERED",
+    "ARMPITS_EXPOSED",
+    "FACE_MALE",
+    "BELLY_EXPOSED",
+    "MALE_GENITALIA_EXPOSED",
+    "ANUS_COVERED",
+    "FEMALE_BREAST_COVERED",
+    "BUTTOCKS_COVERED"
+)
+
 $manifest = [ordered]@{
-    modelPath          = $manifestModelPath
-    expectedSha256     = $hash
-    inputWidth         = 224
-    inputHeight        = 224
-    labels             = @("normal", "nsfw")
-    license            = "Apache-2.0"
-    provenance         = "Falconsai/nsfw_image_detection exported via onnx-community/nsfw_image_detection-ONNX (onnx/model_uint8.onnx)"
-    isApproved         = $isApproved
-    normalization      = "MinusOneToOne"
-    layout             = "Nchw"
-    applySoftmax       = $true
-    positiveLabelIndex = 1
-    downloadUrl        = $modelUrl
+    modelPath                    = $manifestModelPath
+    expectedSha256               = $hash
+    inputWidth                   = 320
+    inputHeight                  = 320
+    labels                       = $labels
+    targetLabelIndices           = @(2, 3, 4, 6, 14)
+    detectionConfidenceThreshold = 0.25
+    nmsIouThreshold              = 0.45
+    license                      = "AGPL-3.0 (notAI-tech/NudeNet LICENSE; note PyPI metadata discrepancy listing MIT)"
+    provenance                   = "notAI-tech/NudeNet v3 YOLOv8n (nudenet/320n.onnx, commit 6ccc81c6c305cccfd46d92b414f8a5c0a816574d, 12150158 bytes)"
+    isApproved                   = $isApproved
+    normalization                = "ZeroToOne"
+    layout                       = "Nchw"
+    resizeMode                   = "Letterbox"
+    outputFormat                 = "YoloV8"
+    applySoftmax                 = $false
+    positiveLabelIndex           = 4
+    downloadUrl                  = $modelUrl
 }
 
 # Write UTF-8 WITHOUT BOM so System.Text.Json works cleanly across Windows PowerShell 5.1 and pwsh 7+.

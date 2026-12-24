@@ -8,11 +8,11 @@
 
 All other production modules (`SharedContracts`, `Policy`, `Storage`, `Capture`, `ProcessControl`, `SessionAgent`, `PolicyService`, `Desktop`, `DesktopGui`) have **zero** third-party NuGet dependencies and rely solely on the .NET 8 BCL.
 
-## Optional Local Model (Downloaded at Setup Time — Not Committed)
+## Optional Local Model on Branch `lite` (Downloaded at Setup Time — Not Committed)
 
-| Model | Export | License | Provenance |
+| Model | File | License | Provenance |
 | --- | --- | --- | --- |
-| `Falconsai/nsfw_image_detection` | `onnx-community/nsfw_image_detection-ONNX` (`onnx/model_uint8.onnx`) | Apache-2.0 | Hugging Face (pinned locally via SHA-256 in `packaging/download-model.ps1`) |
+| `notAI-tech/NudeNet` v3 (YOLOv8n) | `nudenet/320n.onnx` (`12,150,158` bytes) | **AGPL-3.0** (repository `LICENSE` / `LICENSE.md`; note PyPI metadata discrepancy listing MIT) | GitHub `notAI-tech/NudeNet` commit `6ccc81c6c305cccfd46d92b414f8a5c0a816574d` (pinned locally via SHA-256 in `packaging/download-model.ps1`) |
 
 ## Test Dependencies (`tests/Unit/Aegis.UnitTests.csproj`)
 

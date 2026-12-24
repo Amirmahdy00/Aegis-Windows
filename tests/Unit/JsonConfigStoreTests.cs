@@ -17,7 +17,8 @@ public sealed class JsonConfigStoreTests
         Assert.True(loaded.IsValid);
         Assert.NotNull(loaded.Config);
         Assert.Equal("defaults_created_in_memory", loaded.ReasonCode);
-        Assert.Empty(loaded.Config!.Targets);
+        Assert.Equal(0.55, loaded.Config!.PositiveThresholdPlaceholder);
+        Assert.Empty(loaded.Config.Targets);
         Assert.Empty(loaded.Config.ScheduleWindows);
     }
 

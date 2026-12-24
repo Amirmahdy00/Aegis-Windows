@@ -16,7 +16,7 @@
     "failClosedWhenModelMissing": true
   },
   "decision": {
-    "positiveThreshold_v4_placeholder": 0.85,
+    "positiveThreshold_v4_placeholder": 0.55,
     "confirmationCount_v5_placeholder": 3,
     "gracePeriodMs_placeholder": 3000,
     "resetOnInstanceChange": true,

@@ -15,6 +15,8 @@ public sealed class MainForm : Form
     private readonly string _configPath;
     private readonly string _auditPath;
     private readonly JsonConfigStore _configStore;
+    private readonly TamperGuardStateStore _tamperStateStore;
+    private readonly HeartbeatFileStore _heartbeatStore;
     private readonly RunningProcessEnumerator _processEnumerator = new();
     private readonly Win32WindowDiscovery _windowDiscovery = new();
     private readonly StartupRegistrationHelper _startupHelper = new();
@@ -72,6 +74,13 @@ public sealed class MainForm : Form
         _configPath = configPath;
         _auditPath = auditPath;
         _configStore = new JsonConfigStore(configPath);
+
+        var stateDir = Path.GetDirectoryName(_configPath);
+        if (string.IsNullOrWhiteSpace(stateDir))
+            stateDir = AppContext.BaseDirectory;
+        _tamperStateStore = new TamperGuardStateStore(Path.Combine(stateDir, "tamper-guard.json"));
+        _heartbeatStore = new HeartbeatFileStore(Path.Combine(stateDir, "heartbeat.json"));
+
         _captureAdapter = OperatingSystem.IsWindows()
             ? new Win32WindowCaptureAdapter(_windowDiscovery)
             : new WindowsGraphicsCaptureAdapterStub();
@@ -104,8 +113,15 @@ public sealed class MainForm : Form
         };
         _trayIcon.DoubleClick += (_, _) => ShowAndActivate();
 
-        FormClosing += (_, _) =>
+        FormClosing += (_, e) =>
         {
+            var isOsForcedClose = e.CloseReason is CloseReason.WindowsShutDown or CloseReason.TaskManagerClosing;
+            if (!isOsForcedClose && !EnforceTamperGuard(TamperSensitiveAction.ExitApplication, "Exit application"))
+            {
+                e.Cancel = true;
+                return;
+            }
+
             if (_monitoringHost is not null)
             {
                 var host = _monitoringHost;
@@ -138,6 +154,47 @@ public sealed class MainForm : Form
         RefreshTargetsList();
         RefreshWindowsList();
         RefreshAuditList();
+    }
+
+    private ScheduleEngine BuildScheduleEngine()
+    {
+        var engine = new ScheduleEngine();
+        engine.SetWindows(_config.ScheduleWindows.Select(w => w.ToDomainWindow()));
+        return engine;
+    }
+
+    private bool EvaluateScheduleActiveNow()
+    {
+        try
+        {
+            return BuildScheduleEngine().Evaluate(DateTimeOffset.UtcNow).IsActive;
+        }
+        catch
+        {
+            // Fail closed if schedule evaluation throws.
+            return true;
+        }
+    }
+
+    private TamperGuard CreateTamperGuard()
+    {
+        var (isValid, state, _) = _tamperStateStore.Load();
+        var pending = isValid && state is not null ? state.PendingChanges : null;
+        return new TamperGuard(BuildScheduleEngine(), initialPendingChanges: pending);
+    }
+
+    private bool EnforceTamperGuard(TamperSensitiveAction action, string actionLabel)
+    {
+        var guard = CreateTamperGuard();
+        var result = guard.EvaluateAction(action, DateTimeOffset.UtcNow);
+        if (result.Allowed)
+            return true;
+
+        var windowLabel = string.IsNullOrWhiteSpace(result.ActiveWindowId) ? "active" : result.ActiveWindowId;
+        var msg = $"Action blocked during active enforcement window '{windowLabel}': {actionLabel} ({result.ReasonCode}).";
+        AppendSessionLog($"TAMPER-GUARD: {msg}");
+        MessageBox.Show(msg, "Aegis-Windows — Locked During Active Window", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        return false;
     }
 
     private void UpdateTrayBadge(TrayBadgeState state, string text)
@@ -706,8 +763,7 @@ public sealed class MainForm : Form
 
     private SessionAgentOrchestrator CreateOrchestrator()
     {
-        var schedule = new ScheduleEngine();
-        schedule.SetWindows(_config.ScheduleWindows.Select(w => w.ToDomainWindow()));
+        var schedule = BuildScheduleEngine();
 
         var registry = new TargetRegistry();
         foreach (var t in _config.Targets)
@@ -734,7 +790,9 @@ public sealed class MainForm : Form
             CreateOrchestrator(),
             _processEnumerator,
             MonitoringHost.DefaultIdleCadence,
-            elevatedCadence: MonitoringHost.DefaultElevatedCadence);
+            elevatedCadence: MonitoringHost.DefaultElevatedCadence,
+            heartbeatStore: _heartbeatStore,
+            isScheduleActive: EvaluateScheduleActiveNow);
         _monitoringHost.SnapshotUpdated += OnMonitoringSnapshot;
         _monitoringHost.Start();
 
@@ -749,6 +807,9 @@ public sealed class MainForm : Form
 
     private async Task PauseMonitoringAsync()
     {
+        if (!EnforceTamperGuard(TamperSensitiveAction.PauseMonitoring, "Pause monitoring"))
+            return;
+
         if (_monitoringHost is not null)
         {
             await _monitoringHost.StopAsync();
@@ -799,9 +860,7 @@ public sealed class MainForm : Form
 
     private void RefreshStatus()
     {
-        var engine = new ScheduleEngine();
-        engine.SetWindows(_config.ScheduleWindows.Select(w => w.ToDomainWindow()));
-        var eval = engine.Evaluate(DateTimeOffset.UtcNow);
+        var eval = BuildScheduleEngine().Evaluate(DateTimeOffset.UtcNow);
 
         var captureName = _captureAdapter.GetType().Name;
         _lblScheduleState.Text = $"Schedule Active: {(eval.IsActive ? "YES" : "NO")} ({eval.ReasonCode}) — Window: {eval.ActiveWindowId ?? "none"}";
@@ -953,6 +1012,9 @@ public sealed class MainForm : Form
         if (_lvTargets.SelectedItems.Count == 0 || _lvTargets.SelectedItems[0].Tag is not TargetPolicy target)
             return;
 
+        if (!EnforceTamperGuard(TamperSensitiveAction.RemoveTarget, $"Remove target '{target.PolicyId}'"))
+            return;
+
         _config = _configStore.RemoveTarget(_config, target.PolicyId);
         RefreshTargetsList();
         RefreshStatus();
@@ -987,6 +1049,20 @@ public sealed class MainForm : Form
         try
         {
             _ = window.ToDomainWindow();
+
+            var currentDomain = _config.ScheduleWindows.Select(w => w.ToDomainWindow()).ToList();
+            var proposedDomain = _config.ScheduleWindows
+                .Where(w => !string.Equals(w.WindowId, window.WindowId, StringComparison.OrdinalIgnoreCase))
+                .Append(window)
+                .Select(w => w.ToDomainWindow())
+                .ToList();
+
+            if (TamperGuard.IsScheduleLoosening(currentDomain, proposedDomain) &&
+                !EnforceTamperGuard(TamperSensitiveAction.LoosenSchedule, $"Loosen schedule window '{window.WindowId}'"))
+            {
+                return;
+            }
+
             _config = _configStore.AddOrUpdateWindow(_config, window);
             RefreshWindowsList();
             RefreshStatus();
@@ -1000,6 +1076,9 @@ public sealed class MainForm : Form
     private void RemoveSelectedWindow()
     {
         if (_lvWindows.SelectedItems.Count == 0 || _lvWindows.SelectedItems[0].Tag is not ScheduleWindowConfig window)
+            return;
+
+        if (!EnforceTamperGuard(TamperSensitiveAction.LoosenSchedule, $"Remove schedule window '{window.WindowId}'"))
             return;
 
         _config = _configStore.RemoveWindow(_config, window.WindowId);
