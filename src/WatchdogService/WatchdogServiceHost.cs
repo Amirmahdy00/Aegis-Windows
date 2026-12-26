@@ -112,11 +112,14 @@ public sealed class FileAndProcessHealthProbe(HeartbeatFileStore heartbeatStore)
 
 /// <summary>
 /// Relaunches the desktop monitoring UI cleanly.
+/// Checks for an already-running process of the same executable name to prevent duplicate windows.
 /// When running as a Windows Service in Session 0, uses WTS + CreateProcessAsUser so the UI
 /// starts inside the active interactive console user session instead of Session 0.
 /// </summary>
 public sealed class InteractiveProcessLauncher : IAgentLauncher
 {
+    private const string AutoStartArg = "--autostart";
+
     private readonly string _agentExecutablePath;
     private readonly string? _workingDirectory;
     private readonly bool _useInteractiveConsoleSession;
@@ -142,6 +145,12 @@ public sealed class InteractiveProcessLauncher : IAgentLauncher
             return false;
         }
 
+        if (IsAgentProcessRunning(_agentExecutablePath))
+        {
+            _log?.Invoke("agent_already_running_skip_spawn");
+            return true;
+        }
+
         var workingDir = string.IsNullOrWhiteSpace(_workingDirectory)
             ? Path.GetDirectoryName(_agentExecutablePath)
             : _workingDirectory;
@@ -150,6 +159,7 @@ public sealed class InteractiveProcessLauncher : IAgentLauncher
         {
             return WindowsInteractiveSessionLauncher.TryLaunchInActiveConsoleSession(
                 _agentExecutablePath,
+                AutoStartArg,
                 workingDir,
                 _log);
         }
@@ -162,12 +172,47 @@ public sealed class InteractiveProcessLauncher : IAgentLauncher
                 WorkingDirectory = string.IsNullOrWhiteSpace(workingDir) ? AppContext.BaseDirectory : workingDir,
                 UseShellExecute = false
             };
+            startInfo.ArgumentList.Add(AutoStartArg);
             using var started = Process.Start(startInfo);
             return started is not null;
         }
         catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or IOException)
         {
             _log?.Invoke($"direct_launch_failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    public static bool IsAgentProcessRunning(string executablePath)
+    {
+        var processName = Path.GetFileNameWithoutExtension(executablePath);
+        if (string.IsNullOrWhiteSpace(processName))
+            return false;
+
+        try
+        {
+            var processes = Process.GetProcessesByName(processName);
+            var running = false;
+            foreach (var proc in processes)
+            {
+                try
+                {
+                    if (!running && !proc.HasExited)
+                        running = true;
+                }
+                catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+                {
+                    // Process exited or access restricted while inspecting.
+                }
+                finally
+                {
+                    proc.Dispose();
+                }
+            }
+            return running;
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or PlatformNotSupportedException)
+        {
             return false;
         }
     }
@@ -205,7 +250,7 @@ public sealed class WatchdogServiceHost
     public WatchdogCheckResult RunOnce(DateTimeOffset nowUtc)
     {
         var result = _watchdog.EvaluateAndRecover(nowUtc);
-        if (result.RestartAttempted || result.ReasonCode is "restart_limit_reached" or "backoff_active")
+        if (result.RestartAttempted || result.ReasonCode is "watchdog_max_restarts_exhausted_fail_closed" or "watchdog_backoff_active")
         {
             _log?.Invoke(
                 $"watchdog_check reason={result.ReasonCode} attempted={result.RestartAttempted} " +
@@ -255,7 +300,7 @@ internal static class WindowsInteractiveSessionLauncher
     private const int TokenPrimary = 1;
     private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
 
-    public static bool TryLaunchInActiveConsoleSession(string executablePath, string? workingDirectory, Action<string>? log)
+    public static bool TryLaunchInActiveConsoleSession(string executablePath, string? arguments, string? workingDirectory, Action<string>? log)
     {
         var sessionId = WTSGetActiveConsoleSessionId();
         if (sessionId == INVALID_SESSION_ID)
@@ -300,7 +345,9 @@ internal static class WindowsInteractiveSessionLauncher
                 lpDesktop = @"winsta0\default"
             };
 
-            var commandLine = new StringBuilder($"\"{executablePath}\"");
+            var commandLine = string.IsNullOrWhiteSpace(arguments)
+                ? new StringBuilder($"\"{executablePath}\"")
+                : new StringBuilder($"\"{executablePath}\" {arguments}");
             var flags = envBlock != IntPtr.Zero ? CREATE_UNICODE_ENVIRONMENT : 0u;
 
             var created = CreateProcessAsUserW(

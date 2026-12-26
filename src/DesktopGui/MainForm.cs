@@ -48,6 +48,8 @@ public sealed class MainForm : Form
     private readonly TextBox _txtStart = new();
     private readonly TextBox _txtEnd = new();
     private readonly TextBox _txtTimeZone = new();
+    private readonly DateTimePicker _dtpStartDate = new();
+    private readonly DateTimePicker _dtpEndDate = new();
     private readonly Dictionary<DayOfWeek, CheckBox> _dayCheckboxes = new();
 
     private readonly NumericUpDown _numThreshold = new();
@@ -146,6 +148,16 @@ public sealed class MainForm : Form
             _trayIcon.Dispose();
             _currentTrayIcon?.Dispose();
             _currentTrayIcon = null;
+        };
+
+        Shown += (_, _) =>
+        {
+            var hasAutoStartArg = Environment.GetCommandLineArgs()
+                .Any(a => string.Equals(a, "--autostart", StringComparison.OrdinalIgnoreCase));
+            if (hasAutoStartArg || EvaluateScheduleActiveNow())
+            {
+                StartMonitoring();
+            }
         };
 
         LoadConfigSafe();
@@ -470,7 +482,7 @@ public sealed class MainForm : Form
 
         var header = new Label
         {
-            Text = "Local Wall-Clock Enforcement Windows — Start-Inclusive, End-Exclusive [Start, End). Overnight supported.",
+            Text = "Local Wall-Clock Enforcement Windows — Start-Inclusive, End-Exclusive [Start, End). Optional inclusive dates; overnight supported.",
             Dock = DockStyle.Top,
             Height = 24
         };
@@ -478,14 +490,21 @@ public sealed class MainForm : Form
         _lvWindows.Dock = DockStyle.Fill;
         _lvWindows.View = View.Details;
         _lvWindows.FullRowSelect = true;
-        _lvWindows.Columns.Add("Window ID", 130);
-        _lvWindows.Columns.Add("Start", 70);
-        _lvWindows.Columns.Add("End", 70);
-        _lvWindows.Columns.Add("Days", 260);
-        _lvWindows.Columns.Add("Time Zone", 200);
-        _lvWindows.Columns.Add("Enabled", 70);
+        _lvWindows.Columns.Add("Window ID", 120);
+        _lvWindows.Columns.Add("Start", 60);
+        _lvWindows.Columns.Add("End", 60);
+        _lvWindows.Columns.Add("Date Range", 160);
+        _lvWindows.Columns.Add("Days", 210);
+        _lvWindows.Columns.Add("Time Zone", 160);
+        _lvWindows.Columns.Add("Enabled", 60);
 
-        var editor = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 100, Padding = new Padding(0, 8, 0, 0) };
+        var editor = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom,
+            AutoSize = true,
+            WrapContents = true,
+            Padding = new Padding(0, 8, 0, 0)
+        };
         editor.Controls.Add(new Label { Text = "ID:", AutoSize = true, Padding = new Padding(0, 6, 0, 0) });
         _txtWindowId.Width = 90;
         _txtWindowId.Text = "workday";
@@ -506,7 +525,26 @@ public sealed class MainForm : Form
         _txtTimeZone.Text = TimeZoneInfo.Local.Id;
         editor.Controls.Add(_txtTimeZone);
 
-        var daysPanel = new FlowLayoutPanel { Width = 860, Height = 28 };
+        var datePanel = new FlowLayoutPanel { AutoSize = true, WrapContents = true, Padding = new Padding(0, 4, 0, 0) };
+        _dtpStartDate.Format = DateTimePickerFormat.Custom;
+        _dtpStartDate.CustomFormat = "yyyy-MM-dd";
+        _dtpStartDate.ShowCheckBox = true;
+        _dtpStartDate.Checked = false;
+        _dtpStartDate.Width = 120;
+
+        _dtpEndDate.Format = DateTimePickerFormat.Custom;
+        _dtpEndDate.CustomFormat = "yyyy-MM-dd";
+        _dtpEndDate.ShowCheckBox = true;
+        _dtpEndDate.Checked = false;
+        _dtpEndDate.Width = 120;
+
+        datePanel.Controls.Add(new Label { Text = "Start Date (optional):", AutoSize = true, Padding = new Padding(0, 5, 0, 0) });
+        datePanel.Controls.Add(_dtpStartDate);
+        datePanel.Controls.Add(new Label { Text = "End Date (optional):", AutoSize = true, Padding = new Padding(10, 5, 0, 0) });
+        datePanel.Controls.Add(_dtpEndDate);
+        editor.Controls.Add(datePanel);
+
+        var daysPanel = new FlowLayoutPanel { Width = 780, Height = 28 };
         foreach (DayOfWeek day in Enum.GetValues<DayOfWeek>())
         {
             var cb = new CheckBox
@@ -952,6 +990,20 @@ public sealed class MainForm : Form
         _monitoringHost.SnapshotUpdated += OnMonitoringSnapshot;
         _monitoringHost.Start();
 
+        try
+        {
+            _heartbeatStore.Write(new AgentHeartbeat(
+                ProcessId: Environment.ProcessId,
+                LastHeartbeatUtc: DateTimeOffset.UtcNow,
+                ScheduleActive: EvaluateScheduleActiveNow(),
+                ActiveWindowId: null,
+                Version: "lite"));
+        }
+        catch
+        {
+            // Best-effort initial heartbeat; MonitoringHost continues refreshing every tick.
+        }
+
         _btnStart.Enabled = false;
         _btnPause.Enabled = true;
 
@@ -1181,9 +1233,18 @@ public sealed class MainForm : Form
         _lvWindows.Items.Clear();
         foreach (var w in _config.ScheduleWindows)
         {
+            var dateRange = (w.StartDate, w.EndDate) switch
+            {
+                (null or "", null or "") => "Always",
+                (var s, null or "") => $"From {s}",
+                (null or "", var e) => $"Until {e}",
+                (var s, var e) => $"{s} to {e}"
+            };
+
             var item = new ListViewItem(w.WindowId) { Tag = w };
             item.SubItems.Add(w.StartLocal);
             item.SubItems.Add(w.EndLocal);
+            item.SubItems.Add(dateRange);
             item.SubItems.Add(string.Join(", ", w.DaysOfWeek.Select(d => d.ToString()[..3])));
             item.SubItems.Add(w.TimeZoneId);
             item.SubItems.Add(w.Enabled ? "Yes" : "No");
@@ -1194,13 +1255,18 @@ public sealed class MainForm : Form
     private void AddWindow()
     {
         var days = _dayCheckboxes.Where(kv => kv.Value.Checked).Select(kv => kv.Key).ToList();
+        var startDate = _dtpStartDate.Checked ? DateOnly.FromDateTime(_dtpStartDate.Value).ToString("yyyy-MM-dd") : null;
+        var endDate = _dtpEndDate.Checked ? DateOnly.FromDateTime(_dtpEndDate.Value).ToString("yyyy-MM-dd") : null;
+
         var window = new ScheduleWindowConfig(
             _txtWindowId.Text.Trim(),
             _txtStart.Text.Trim(),
             _txtEnd.Text.Trim(),
             days,
             string.IsNullOrWhiteSpace(_txtTimeZone.Text) ? TimeZoneInfo.Local.Id : _txtTimeZone.Text.Trim(),
-            Enabled: true);
+            Enabled: true,
+            StartDate: startDate,
+            EndDate: endDate);
 
         try
         {

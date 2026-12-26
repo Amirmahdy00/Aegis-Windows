@@ -46,7 +46,7 @@ public sealed record TargetPolicy(
 
 /// <summary>
 /// Local wall-clock schedule window using start-inclusive, end-exclusive [Start, End) semantics.
-/// Supports overnight wrap-around when Start &gt; End.
+/// Supports overnight wrap-around when Start &gt; End and optional inclusive [StartDate, EndDate] bounds.
 /// </summary>
 public sealed record ScheduleWindow(
     string WindowId,
@@ -54,7 +54,9 @@ public sealed record ScheduleWindow(
     TimeOnly EndLocal,
     IReadOnlySet<DayOfWeek> DaysOfWeek,
     string TimeZoneId,
-    bool Enabled = true);
+    bool Enabled = true,
+    DateOnly? StartDate = null,
+    DateOnly? EndDate = null);
 
 /// <summary>
 /// In-memory frame metadata only. Deliberately contains NO disk path, thumbnail, URL, or window title.
