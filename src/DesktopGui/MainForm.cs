@@ -61,6 +61,7 @@ public sealed class MainForm : Form
     private readonly NumericUpDown _numRetentionDays = new();
     private readonly NumericUpDown _numMaxAuditEntries = new();
     private readonly TextBox _txtModelManifestPath = new();
+    private readonly Button _btnBrowseManifest = new();
     private readonly Label _lblModelVerifyStatus = new();
     private readonly CheckBox _chkStartWithWindows = new();
     private readonly ListView _lvPendingChanges = new();
@@ -190,6 +191,31 @@ public sealed class MainForm : Form
             return true;
         }
     }
+
+    private bool IsDetectionSettingsLocked() =>
+        _monitoringHost is { IsRunning: true } || EvaluateScheduleActiveNow();
+
+    private void UpdateSensitivityControlsLockState()
+    {
+        var enabled = !IsDetectionSettingsLocked();
+        _numThreshold.Enabled = enabled;
+        _numConfirmCount.Enabled = enabled;
+        _numGraceMs.Enabled = enabled;
+        _numMaxFrameAgeMs.Enabled = enabled;
+        _numQueueCapacity.Enabled = enabled;
+        _numCpuThreads.Enabled = enabled;
+        _txtModelManifestPath.Enabled = enabled;
+        _btnBrowseManifest.Enabled = enabled;
+    }
+
+    private bool HasDetectionSettingsChanged(AegisUserConfig updated) =>
+        Math.Abs(updated.PositiveThresholdPlaceholder - _config.PositiveThresholdPlaceholder) > 0.0001 ||
+        updated.ConfirmationCountPlaceholder != _config.ConfirmationCountPlaceholder ||
+        updated.GracePeriodMsPlaceholder != _config.GracePeriodMsPlaceholder ||
+        updated.MaxFrameAgeMsPlaceholder != _config.MaxFrameAgeMsPlaceholder ||
+        updated.QueueCapacityPlaceholder != _config.QueueCapacityPlaceholder ||
+        updated.CpuThreadLimitPlaceholder != _config.CpuThreadLimitPlaceholder ||
+        !string.Equals(updated.ModelManifestPath ?? string.Empty, _config.ModelManifestPath ?? string.Empty, StringComparison.OrdinalIgnoreCase);
 
     private TamperGuard CreateTamperGuard()
     {
@@ -643,10 +669,11 @@ public sealed class MainForm : Form
 
         var manifestPanel = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight };
         _txtModelManifestPath.Width = 340;
-        var btnBrowseManifest = new Button { Text = "Browse...", AutoSize = true };
-        btnBrowseManifest.Click += (_, _) => BrowseModelManifest();
+        _btnBrowseManifest.Text = "Browse...";
+        _btnBrowseManifest.AutoSize = true;
+        _btnBrowseManifest.Click += (_, _) => BrowseModelManifest();
         manifestPanel.Controls.Add(_txtModelManifestPath);
-        manifestPanel.Controls.Add(btnBrowseManifest);
+        manifestPanel.Controls.Add(_btnBrowseManifest);
         layout.Controls.Add(new Label { Text = "Override Model Manifest (.json):", AutoSize = true, Anchor = AnchorStyles.Left, Padding = new Padding(0, 6, 0, 6) }, 0, 9);
         layout.Controls.Add(manifestPanel, 1, 9);
 
@@ -878,6 +905,7 @@ public sealed class MainForm : Form
         _numMaxAuditEntries.Value = Math.Clamp(_config.AuditMaxEntriesPlaceholder, (int)_numMaxAuditEntries.Minimum, (int)_numMaxAuditEntries.Maximum);
         _txtModelManifestPath.Text = _config.ModelManifestPath ?? string.Empty;
         _chkStartWithWindows.Checked = _config.StartWithWindows;
+        UpdateSensitivityControlsLockState();
     }
 
     private void SaveSettings()
@@ -897,6 +925,22 @@ public sealed class MainForm : Form
             StartWithWindows = _chkStartWithWindows.Checked
         };
 
+        var detectionChanged = HasDetectionSettingsChanged(updated);
+        if (detectionChanged && IsDetectionSettingsLocked())
+        {
+            if (!EnforceTamperGuard(TamperSensitiveAction.DisableProtection, "Change detection sensitivity / model settings"))
+            {
+                LoadSettingsControls();
+                return;
+            }
+
+            var msg = "Detection sensitivity and model settings cannot be changed while monitoring is active.";
+            AppendSessionLog($"TAMPER-GUARD: {msg}");
+            MessageBox.Show(msg, "Aegis-Windows — Sensitivity Locked", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            LoadSettingsControls();
+            return;
+        }
+
         var error = JsonConfigStore.Validate(updated);
         if (error is not null)
         {
@@ -906,7 +950,8 @@ public sealed class MainForm : Form
 
         _configStore.Save(updated);
         _config = updated;
-        ReloadClassifier();
+        if (detectionChanged)
+            ReloadClassifier();
 
         if (_startupHelper.IsSupported)
         {
@@ -915,7 +960,11 @@ public sealed class MainForm : Form
         }
 
         RefreshStatus();
-        MessageBox.Show("Settings saved and model verification updated.", "Aegis-Windows", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        MessageBox.Show(
+            detectionChanged ? "Settings saved and model verification updated." : "Settings saved.",
+            "Aegis-Windows",
+            MessageBoxButtons.OK,
+            MessageBoxIcon.Information);
     }
 
     private TabPage BuildAuditTab()
@@ -1011,6 +1060,7 @@ public sealed class MainForm : Form
         var label = _classifier.IsModelReady ? "Active" : "Active (Fail-Closed)";
         _lblMonitoringState.Text = $"Monitoring Loop: {label}";
         UpdateTrayBadge(state, $"Aegis-Windows ({label})");
+        UpdateSensitivityControlsLockState();
     }
 
     private async Task PauseMonitoringAsync()
@@ -1028,6 +1078,7 @@ public sealed class MainForm : Form
         _btnPause.Enabled = false;
         _lblMonitoringState.Text = "Monitoring Loop: Inactive";
         UpdateTrayBadge(TrayBadgeState.Inactive, "Aegis-Windows (Inactive — Fail-Closed)");
+        UpdateSensitivityControlsLockState();
     }
 
     private void OnMonitoringSnapshot(MonitoringSnapshot snapshot)
@@ -1075,6 +1126,7 @@ public sealed class MainForm : Form
         _lblCaptureState.Text = $"Capture Adapter: {captureName} (Whole-desktop fallback: {_captureAdapter.AllowWholeDesktopFallback})";
         _lblModelState.Text = $"ONNX Model Ready: {_classifier.IsModelReady} ({_classifier.StatusReason})";
         _lblCounts.Text = $"Targets: {_config.Targets.Count} | Schedule Windows: {_config.ScheduleWindows.Count} | Config: {_configPath}";
+        UpdateSensitivityControlsLockState();
     }
 
     private void RefreshTargetsSource()
