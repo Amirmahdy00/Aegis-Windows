@@ -61,6 +61,8 @@ public sealed class MainForm : Form
     private readonly TextBox _txtModelManifestPath = new();
     private readonly Label _lblModelVerifyStatus = new();
     private readonly CheckBox _chkStartWithWindows = new();
+    private readonly ListView _lvPendingChanges = new();
+    private readonly Label _lblPendingStatus = new();
 
     private readonly ListView _lvAudit = new();
 
@@ -154,6 +156,7 @@ public sealed class MainForm : Form
         RefreshTargetsList();
         RefreshWindowsList();
         RefreshAuditList();
+        RefreshPendingChangesList();
     }
 
     private ScheduleEngine BuildScheduleEngine()
@@ -191,7 +194,8 @@ public sealed class MainForm : Form
             return true;
 
         var windowLabel = string.IsNullOrWhiteSpace(result.ActiveWindowId) ? "active" : result.ActiveWindowId;
-        var msg = $"Action blocked during active enforcement window '{windowLabel}': {actionLabel} ({result.ReasonCode}).";
+        var msg = $"Action blocked during active enforcement window '{windowLabel}': {actionLabel} ({result.ReasonCode}). " +
+                  "Loosening or removal changes can be tracked under Settings -> Pending Cooldown Requests.";
         AppendSessionLog($"TAMPER-GUARD: {msg}");
         MessageBox.Show(msg, "Aegis-Windows — Locked During Active Window", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         return false;
@@ -532,8 +536,16 @@ public sealed class MainForm : Form
 
     private TabPage BuildSettingsTab()
     {
-        var page = new TabPage("Settings");
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14), ColumnCount = 2, RowCount = 13 };
+        var page = new TabPage("Settings") { AutoScroll = true };
+        var layout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = new Padding(14),
+            ColumnCount = 2,
+            RowCount = 14
+        };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 290));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
@@ -613,8 +625,152 @@ public sealed class MainForm : Form
         btnSave.Click += (_, _) => SaveSettings();
         layout.Controls.Add(btnSave, 1, 12);
 
+        var pendingGroup = new GroupBox
+        {
+            Text = "Pending Cooldown Requests (Metadata Only)",
+            Dock = DockStyle.Top,
+            Height = 190,
+            Padding = new Padding(8),
+            Margin = new Padding(0, 12, 0, 0)
+        };
+
+        _lvPendingChanges.Dock = DockStyle.Fill;
+        _lvPendingChanges.View = View.Details;
+        _lvPendingChanges.FullRowSelect = true;
+        _lvPendingChanges.MultiSelect = false;
+        _lvPendingChanges.Columns.Add("Request ID", 100);
+        _lvPendingChanges.Columns.Add("Action", 130);
+        _lvPendingChanges.Columns.Add("Target ID", 110);
+        _lvPendingChanges.Columns.Add("Requested (UTC)", 145);
+        _lvPendingChanges.Columns.Add("Eligible (UTC)", 145);
+        _lvPendingChanges.Columns.Add("Status", 75);
+
+        _lblPendingStatus.AutoSize = true;
+        _lblPendingStatus.Padding = new Padding(8, 6, 0, 0);
+        _lblPendingStatus.ForeColor = Color.DimGray;
+
+        var pendingControls = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom,
+            AutoSize = true,
+            WrapContents = true,
+            Padding = new Padding(0, 6, 0, 0)
+        };
+
+        var btnRefreshPending = new Button { Text = "Refresh Pending", AutoSize = true };
+        btnRefreshPending.Click += (_, _) => RefreshPendingChangesList();
+
+        var btnCancelPending = new Button { Text = "Cancel Selected", AutoSize = true };
+        btnCancelPending.Click += (_, _) => CancelSelectedPendingChange();
+
+        var btnApplyPending = new Button { Text = "Apply Ready Change", AutoSize = true };
+        btnApplyPending.Click += (_, _) => ApplySelectedPendingChange();
+
+        pendingControls.Controls.Add(btnRefreshPending);
+        pendingControls.Controls.Add(btnCancelPending);
+        pendingControls.Controls.Add(btnApplyPending);
+        pendingControls.Controls.Add(_lblPendingStatus);
+
+        pendingGroup.Controls.Add(_lvPendingChanges);
+        pendingGroup.Controls.Add(pendingControls);
+
+        layout.Controls.Add(pendingGroup, 0, 13);
+        layout.SetColumnSpan(pendingGroup, 2);
+
         page.Controls.Add(layout);
         return page;
+    }
+
+    private void RefreshPendingChangesList()
+    {
+        _lvPendingChanges.Items.Clear();
+
+        var (isValid, state, reasonCode) = _tamperStateStore.Load();
+        if (!isValid || state is null)
+        {
+            _lblPendingStatus.Text = $"State unavailable ({reasonCode})";
+            _lblPendingStatus.ForeColor = Color.DarkRed;
+            return;
+        }
+
+        var nowUtc = DateTimeOffset.UtcNow;
+        var ordered = state.PendingChanges
+            .OrderBy(p => p.AppliesAtUtc)
+            .ThenBy(p => p.RequestedAtUtc)
+            .ToList();
+
+        foreach (var pending in ordered)
+        {
+            var isReady = nowUtc >= pending.AppliesAtUtc;
+            var shortId = pending.ChangeId.ToString("N")[..8];
+            var item = new ListViewItem(shortId) { Tag = pending };
+            item.SubItems.Add(pending.Action.ToString());
+            item.SubItems.Add(pending.TargetId ?? "-");
+            item.SubItems.Add(pending.RequestedAtUtc.ToString("yyyy-MM-dd HH:mm"));
+            item.SubItems.Add(pending.AppliesAtUtc.ToString("yyyy-MM-dd HH:mm"));
+            item.SubItems.Add(isReady ? "Ready" : "Waiting");
+            _lvPendingChanges.Items.Add(item);
+        }
+
+        _lblPendingStatus.Text = ordered.Count == 0
+            ? "No pending cooldown requests."
+            : $"{ordered.Count} pending request(s).";
+        _lblPendingStatus.ForeColor = Color.DimGray;
+    }
+
+    private void CancelSelectedPendingChange()
+    {
+        if (_lvPendingChanges.SelectedItems.Count == 0 ||
+            _lvPendingChanges.SelectedItems[0].Tag is not PendingPolicyChange selected)
+        {
+            MessageBox.Show("Select a pending cooldown request first.", "Pending Cooldown Requests", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var nowUtc = DateTimeOffset.UtcNow;
+        var guard = CreateTamperGuard();
+        if (!guard.CancelPendingChange(selected.ChangeId))
+        {
+            RefreshPendingChangesList();
+            MessageBox.Show("Selected request was not found in persisted state.", "Pending Cooldown Requests", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        _tamperStateStore.Save(guard.SnapshotState(nowUtc));
+        AppendSessionLog($"TAMPER-GUARD: Cancelled pending cooldown request {selected.ChangeId:N} ({selected.Action}).");
+        RefreshPendingChangesList();
+    }
+
+    private void ApplySelectedPendingChange()
+    {
+        if (_lvPendingChanges.SelectedItems.Count == 0 ||
+            _lvPendingChanges.SelectedItems[0].Tag is not PendingPolicyChange selected)
+        {
+            MessageBox.Show("Select a pending cooldown request first.", "Pending Cooldown Requests", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var nowUtc = DateTimeOffset.UtcNow;
+        var guard = CreateTamperGuard();
+        var result = guard.TryApplyPendingChange(selected.ChangeId, nowUtc);
+        if (!result.Allowed)
+        {
+            var remainingText = result.RemainingCooldown is { } remaining && remaining > TimeSpan.Zero
+                ? $" Remaining cooldown: {remaining.TotalMinutes:F0} min."
+                : string.Empty;
+            var msg = $"Cannot apply pending change ({selected.Action}): {result.ReasonCode}.{remainingText}";
+            AppendSessionLog($"TAMPER-GUARD: {msg}");
+            MessageBox.Show(msg, "Pending Cooldown Requests", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            RefreshPendingChangesList();
+            return;
+        }
+
+        _tamperStateStore.Save(guard.SnapshotState(nowUtc));
+        var appliedMsg = $"Cooldown elapsed and pending request cleared: {selected.Action}" +
+                         (string.IsNullOrWhiteSpace(selected.TargetId) ? "." : $" (target: {selected.TargetId}).");
+        AppendSessionLog($"TAMPER-GUARD: {appliedMsg} ({result.ReasonCode})");
+        RefreshPendingChangesList();
+        MessageBox.Show(appliedMsg, "Pending Cooldown Requests", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     private static void AddSettingRow(TableLayoutPanel table, int row, string labelText, Control input)

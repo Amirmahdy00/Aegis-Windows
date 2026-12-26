@@ -18,6 +18,25 @@ $publishArgs = @(
 Write-Host "Publishing Aegis.DesktopGui (Lite) to $OutputDir..."
 dotnet @publishArgs
 
+$watchdogPublishArgs = @(
+    "publish",
+    "src\WatchdogService\Aegis.WatchdogService.csproj",
+    "-c", "Release",
+    "-r", "win-x64",
+    "--self-contained", ($SelfContained.IsPresent.ToString().ToLowerInvariant()),
+    "-o", $OutputDir
+)
+
+Write-Host "Publishing Aegis.WatchdogService (Lite) to $OutputDir..."
+dotnet @watchdogPublishArgs
+
+# Verify Aegis.WatchdogService.exe is present in the published output for Inno Setup packaging.
+$watchdogExe = Join-Path $OutputDir "Aegis.WatchdogService.exe"
+if (-not (Test-Path $watchdogExe)) {
+    throw "Aegis.WatchdogService.exe was not found in published output ($OutputDir)."
+}
+Write-Host "Verified Aegis.WatchdogService.exe in published output."
+
 # Verify native ONNX Runtime library is present in the published output.
 $ortRoot = Join-Path $OutputDir "onnxruntime.dll"
 $ortRuntimes = Join-Path $OutputDir "runtimes\win-x64\native\onnxruntime.dll"
