@@ -1,79 +1,50 @@
-# Tamper, Stop, and Uninstall Resistance (Branch `lite`)
+# Tamper, Stop & Uninstall Resistance (`lite` branch)
 
-Aegis-Windows Lite uses **clean, transparent, non-malware** defense-in-depth layers designed to prevent accidental or impulsive bypassing during active enforcement windows.
+`Aegis-Windows` on the `lite` branch (using the local `320n` ONNX model) uses **transparent, non-malware Windows friction and reliability layers**. It intentionally includes **no kernel drivers, no stealth/process hiding, no credential theft, and no claims of administrator-proof protection**.
 
-> **Important Honesty Note:** No user-mode Windows software can stop a **local Administrator**, **Safe Mode**, bootable recovery media, or physical access to the machine. These controls are **not** administrator-proof and intentionally contain **no** kernel drivers, **no** stealth/process hiding, and **no** malware-like persistence.
+## Layers Implemented
 
-## Automatic Code-Level Enforcement (Built Into `lite`)
+1. **In-App Time-Lock & Cooldown (`src/Policy/TamperGuard.cs`, wired into `MainForm.cs`)**
+   - During an active schedule window, Pause, Exit/Quit (excluding OS shutdown/Task Manager close), target removal, and schedule-loosening edits are rejected fail-closed in both the UI and policy layer.
+   - Delayed-change requests are persisted cleanly as metadata-only state in `tamper-guard.json` (no raw media or window content).
 
-1. **In-App Time-Lock (`src/Policy/TamperGuard.cs`)**
-   - During an active enforcement window, `TamperGuard.EvaluateAction(...)` rejects:
-     - `PauseMonitoring`
-     - `ExitApplication`
-     - `RemoveTarget`
-     - `LoosenSchedule` (detected via `TamperGuard.IsScheduleLoosening(...)`)
-     - `DisableProtection`
-     - `UninstallApplication`
-   - Fails closed if schedule evaluation throws or persisted state is unreadable.
-2. **Configurable Cooldown / Delayed Changes (`TamperGuard` + `TamperGuardStateStore`)**
-   - Changes can be queued as metadata-only `PendingPolicyChange` records in `%LOCALAPPDATA%\AegisWindowsLite\tamper-state.json` (zero raw frames, titles, URLs, or embeddings).
-   - Default cooldown is **24 hours** (configurable). A pending change can only apply once `nowUtc >= AppliesAtUtc` **and** outside an active enforcement window.
-   - Canceling a pending change is always allowed.
-3. **Transparent Heartbeat Watchdog (`src/SessionAgent/AgentWatchdog.cs`)**
-   - Monitors a metadata-only `heartbeat.json` file and process liveness during active enforcement windows.
-   - Automatically attempts to restart the agent if it stops unexpectedly or its heartbeat goes stale during an active window.
-   - Uses **bounded restart limits** (`MaxRestartsPerWindow = 5` in a 10-minute rolling window) and **exponential backoff** (5s → 10s → 20s → 40s → 60s) to prevent crash loops.
-   - Stops cleanly outside active enforcement windows.
-4. **Active-Window Uninstall Guard (`packaging/Uninstall-Guard.ps1` + `packaging/AegisWindows.iss`)**
-   - The Inno Setup `InitializeUninstall()` hook runs `Uninstall-Guard.ps1 -CheckOnly`.
-   - If `heartbeat.json` reports an active enforcement window (or exists and is corrupt), uninstallation is blocked with an informative message.
+2. **Transparent Watchdog Service (`src/WatchdogService/`)**
+   - `Aegis.WatchdogService` is a lightweight .NET 8 Windows Service reusing `AgentWatchdog` and `HeartbeatFileStore` from `Aegis.SessionAgent`.
+   - `MonitoringHost` writes metadata-only `heartbeat.json` records each tick (`ProcessId`, `LastHeartbeatUtc`, `ScheduleActive`, `ActiveWindowId`, `Version`).
+   - If `ScheduleActive == true` and the desktop agent process is absent or its heartbeat is stale beyond timeout (default `15s`), the service relaunches `Aegis.DesktopGui.exe` with bounded limits (max `5` restarts per `10` minutes, exponential backoff `5s` → `60s`) to prevent crash loops.
+   - **Session 0 → Interactive Console Session relaunch:** Because Windows Services run in isolated Session 0, `InteractiveProcessLauncher` uses Win32 `WTSGetActiveConsoleSessionId`, `WTSQueryUserToken`, `DuplicateTokenEx`, `CreateEnvironmentBlock`, and `CreateProcessAsUserW` (`winsta0\default`) to start the desktop UI in the active user's desktop session rather than hiding/crashing in Session 0. If no console session is active, it safely skips launch and retries later.
+   - Supports `--console` diagnostic mode for testing outside SCM.
 
-## Optional One-Time Administrator Setup (Real-World Best Practice)
+3. **Service Recovery & NTFS ACL Hardening (`packaging/Install-AegisService.ps1`)**
+   - Registers `AegisWindowsLiteWatchdog` with standard Windows Service Recovery (`sc.exe failure`: restart after `5s`, `15s`, `60s`, resetting after 24 hours).
+   - With `-ApplyHardenedAcls`, sets `icacls` permissions on the install and policy directories to `SYSTEM` and `Administrators` Full Control, and `Standard Users` Read & Execute only.
 
-For the strongest practical Windows protection without kernel drivers:
+4. **Active-Window Uninstall Guard (`packaging/Uninstall-Guard.ps1` & `packaging/AegisWindows.iss`)**
+   - Checks `heartbeat.json` during uninstall to prevent accidental removal while an enforcement window is active (friction only, not admin-proof).
 
-1. **Separate Admin and Daily Accounts**
-   - Install and configure Aegis-Windows Lite from a **dedicated Administrator account**.
-   - Use a **Standard User account** for daily computing.
-   - Windows OS permissions then prevent the Standard User from stopping services, editing `Program Files` binaries or protected policy files, or changing the system clock.
-2. **Windows Service Recovery & Strict NTFS ACLs (`packaging/Install-AegisService.ps1`)**
-   Run from an **elevated Administrator PowerShell** session:
+## Recommended Real-World Setup
+
+1. Publish `src/WatchdogService/Aegis.WatchdogService.csproj` alongside `Aegis.DesktopGui.exe`.
+2. From a **dedicated Administrator account**, run:
    ```powershell
-   .\packaging\Install-AegisService.ps1 `
-     -BinaryPath "C:\Program Files\Aegis-Windows Lite\Aegis.PolicyService.exe" `
-     -ApplyHardenedAcls
+   .\packaging\Install-AegisService.ps1 -ApplyHardenedAcls `
+     -InstallDir "$env:ProgramFiles\AegisWindows" `
+     -PolicyDir "$env:ProgramData\AegisWindows" `
+     -HeartbeatPath "C:\Users\<DailyUser>\AppData\Local\AegisWindows\heartbeat.json"
    ```
-   This configures:
-   - Standard Windows Service Recovery (`sc.exe failure` restarting after 5s, 15s, 60s with a 24h reset).
-   - Strict NTFS ACLs (`icacls.exe /inheritance:r`) granting `SYSTEM` and `Administrators` Full Control, and **Standard Users Read & Execute only** on `C:\Program Files\Aegis-Windows Lite` and `C:\ProgramData\AegisWindowsLite`.
+   *(Pass `-HeartbeatPath` explicitly when running as `SYSTEM`, because Session 0's `%LOCALAPPDATA%` points to the SYSTEM profile rather than the daily user's profile.)*
+3. Use Windows daily under a **Standard User** account so OS ACLs prevent stopping the service, modifying binaries, or changing the system clock.
 
-## Realistic Windows Boundaries
+## Honest Windows Boundaries
 
-| Threat / Bypass Vector | Protected by Software Alone? | Protected by Standard User + ACLs? |
-| --- | --- | --- |
-| Clicking Pause / Exit / Remove during active window | Yes (`TamperGuard`) | Yes |
-| Impulsive schedule loosening | Yes (cooldown required) | Yes |
-| Accidental uninstall during active window | Yes (`Uninstall-Guard.ps1`) | Yes |
-| Killing the user-mode agent process | Friction only (watchdog restarts with backoff) | Stronger if supervised by Admin-owned service |
-| Editing `config.json` / `tamper-state.json` directly | Fail-closed on corruption | Yes if stored in Admin-only ACL directory |
-| Changing the Windows system clock | Detected (`ClockJumpDetected`) | Yes (Standard User cannot change clock) |
-| Local Administrator / Safe Mode / physical access | **No** | **No** (outside OS trust boundary) |
+A local **Administrator**, **Safe Mode** boot, offline disk access, or physical access can always bypass software-level protections—stopping the service, deleting files, editing `heartbeat.json`, or uninstalling the application.
 
-## Administrator Recovery Procedure
+## Administrator Recovery / Uninstall Procedure
 
-If you are locked out, need to upgrade, or encounter a broken configuration:
-
-1. Sign in with your **Administrator** account (or open an elevated Administrator PowerShell prompt).
-2. Stop and remove the optional Windows Service (if installed):
+1. Sign in with the Administrator account and open an elevated PowerShell prompt.
+2. Stop and remove the watchdog service:
    ```powershell
    .\packaging\Install-AegisService.ps1 -Uninstall
    ```
-3. Override the uninstall guard (if inside an active window):
-   ```powershell
-   .\packaging\Uninstall-Guard.ps1 -ForceAdminOverride
-   ```
-4. Uninstall Aegis-Windows Lite normally via **Settings → Apps → Installed apps** (or run the uninstaller).
-5. If manual cleanup is needed after uninstalling, delete:
-   - `%LOCALAPPDATA%\AegisWindowsLite\`
-   - `C:\ProgramData\AegisWindowsLite\` (if created during hardened setup)
-   - `C:\Program Files\Aegis-Windows Lite\` (if installed system-wide)
+3. Wait until outside an active schedule window (or remove/rename `heartbeat.json` and `tamper-guard.json` as Administrator).
+4. Close `Aegis.DesktopGui.exe` and uninstall normally through Windows Settings or the Inno Setup uninstaller.

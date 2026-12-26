@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>Aegis.WatchdogService</RootNamespace>
+    <AssemblyName>Aegis.WatchdogService</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.ServiceProcess.ServiceController" Version="8.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\SessionAgent\Aegis.SessionAgent.csproj" />
+    <ProjectReference Include="..\SharedContracts\Aegis.SharedContracts.csproj" />
+  </ItemGroup>
+</Project>

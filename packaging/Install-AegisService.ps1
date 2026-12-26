@@ -1,110 +1,100 @@
 <#
 .SYNOPSIS
-    Optional Administrator helper to configure standard Windows Service recovery
-    and hardened NTFS ACLs for Aegis-Windows Lite.
+  Optional Administrator helper to install/remove Aegis.WatchdogService and apply
+  standard NTFS ACL hardening for Aegis-Windows (lite branch).
 
 .DESCRIPTION
-    This script uses ONLY standard Windows OS mechanisms (sc.exe and icacls.exe).
-    It does NOT install kernel drivers, stealth hooks, or malware-like persistence.
-    A local Administrator can always reverse these settings.
+  Configures Aegis.WatchdogService.exe as an automatic Windows Service with standard
+  SCM failure recovery (sc.exe failure) and optional read/execute-only NTFS ACLs for
+  Standard Users on the install and policy directories.
 
-    Best real-world setup:
-      1. Install and run this script from a dedicated Administrator account.
-      2. Use a Standard User account for daily work so OS ACLs prevent stopping
-         the service, modifying binaries/policy files, or changing the system clock.
+  Best real-world setup:
+    1. Install once with a dedicated Administrator account.
+    2. Use Windows daily under a Standard User account.
 
-.PARAMETER ServiceName
-    Windows Service name to register/harden (default: AegisWindowsLitePolicy).
-
-.PARAMETER InstallDir
-    Protected installation directory (default: C:\Program Files\Aegis-Windows Lite).
-
-.PARAMETER PolicyDir
-    Protected policy/config directory (default: C:\ProgramData\AegisWindowsLite).
-
-.PARAMETER BinaryPath
-    Full path to the service executable (required when installing the service).
-
-.PARAMETER ApplyHardenedAcls
-    Apply read/execute-only NTFS ACLs for Standard Users on InstallDir and PolicyDir.
-
-.PARAMETER Uninstall
-    Remove the Windows Service (requires Administrator).
+  Honest boundary:
+    A local Administrator, Safe Mode boot, or physical access can always stop or remove
+    this service. No kernel drivers or stealth mechanisms are used.
 #>
 [CmdletBinding()]
 param(
-    [string]$ServiceName = "AegisWindowsLitePolicy",
-    [string]$InstallDir = (Join-Path $env:ProgramFiles "Aegis-Windows Lite"),
-    [string]$PolicyDir = (Join-Path $env:ProgramData "AegisWindowsLite"),
+    [string]$ServiceName = "AegisWindowsLiteWatchdog",
+    [string]$InstallDir = "$env:ProgramFiles\AegisWindows",
+    [string]$PolicyDir = "$env:ProgramData\AegisWindows",
     [string]$BinaryPath = "",
+    [string]$AgentExecutablePath = "",
+    [string]$HeartbeatPath = "",
+    [int]$PollSeconds = 5,
+    [int]$TimeoutSeconds = 15,
     [switch]$ApplyHardenedAcls,
     [switch]$Uninstall
 )
 
 $ErrorActionPreference = "Stop"
 
-function Test-IsAdministrator {
+function Assert-Administrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = [Security.Principal.WindowsPrincipal]::new($identity)
-    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw "This script must be run from an elevated Administrator PowerShell prompt."
+    }
 }
 
-if (-not (Test-IsAdministrator)) {
-    throw "This script must be run from an elevated Administrator PowerShell session."
-}
+Assert-Administrator
 
 if ($Uninstall) {
-    Write-Host "Stopping and removing Windows service '$ServiceName'..."
+    Write-Host "Stopping and removing service '$ServiceName'..."
     sc.exe stop $ServiceName | Out-Null
     Start-Sleep -Seconds 2
     sc.exe delete $ServiceName
-    Write-Host "Service '$ServiceName' removed (if it existed)."
+    Write-Host "Service removed. Re-verify ACLs/files manually if removing install directories."
     exit 0
 }
 
-if (-not [string]::IsNullOrWhiteSpace($BinaryPath)) {
-    if (-not (Test-Path -Path $BinaryPath)) {
-        throw "BinaryPath does not exist: $BinaryPath"
-    }
-
-    Write-Host "Registering Windows service '$ServiceName'..."
-    $binQuoted = "`"$BinaryPath`""
-    sc.exe create $ServiceName binPath= $binQuoted start= auto DisplayName= "Aegis-Windows Lite Policy Service"
-    if ($LASTEXITCODE -ne 0) {
-        throw "sc.exe create failed with exit code $LASTEXITCODE"
-    }
-
-    # Standard Windows Service Recovery: restart after 5s, 15s, 60s; reset failure count after 24h.
-    sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/15000/restart/60000
-    sc.exe failureflag $ServiceName 1
-    sc.exe description $ServiceName "Aegis-Windows Lite policy-state control plane (no stealth, no kernel drivers)."
-
-    Write-Host "Starting service '$ServiceName'..."
-    sc.exe start $ServiceName
-} else {
-    Write-Host "No -BinaryPath provided; skipping service registration."
+if ([string]::IsNullOrWhiteSpace($BinaryPath)) {
+    $BinaryPath = Join-Path $InstallDir "Aegis.WatchdogService.exe"
 }
+if ([string]::IsNullOrWhiteSpace($AgentExecutablePath)) {
+    $AgentExecutablePath = Join-Path $InstallDir "Aegis.DesktopGui.exe"
+}
+if ([string]::IsNullOrWhiteSpace($HeartbeatPath)) {
+    $HeartbeatPath = Join-Path $PolicyDir "heartbeat.json"
+}
+
+if (-not (Test-Path $BinaryPath)) {
+    throw "Watchdog service binary not found at '$BinaryPath'. Build/publish src/WatchdogService/Aegis.WatchdogService.csproj first or pass -BinaryPath."
+}
+
+$binArg = "`"$BinaryPath`" --agent-exe `"$AgentExecutablePath`" --heartbeat `"$HeartbeatPath`" --poll-seconds $PollSeconds --timeout-seconds $TimeoutSeconds"
+
+Write-Host "Creating/updating service '$ServiceName'..."
+sc.exe query $ServiceName *> $null
+if ($LASTEXITCODE -eq 0) {
+    sc.exe stop $ServiceName *> $null
+    Start-Sleep -Seconds 1
+    sc.exe config $ServiceName binPath= $binArg start= auto DisplayName= "Aegis-Windows Lite Watchdog"
+} else {
+    sc.exe create $ServiceName binPath= $binArg start= auto DisplayName= "Aegis-Windows Lite Watchdog"
+}
+
+# Standard Windows Service Recovery: restart after 5s, 15s, then 60s (reset counter after 24h)
+sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/15000/restart/60000
+sc.exe failureflag $ServiceName 1
+sc.exe description $ServiceName "Transparent watchdog service for Aegis-Windows (lite). Relaunches the desktop monitor during active schedule windows using bounded backoff."
 
 if ($ApplyHardenedAcls) {
-    Write-Host "Applying strict NTFS ACLs (Read/Execute only for Standard Users)..."
-
     foreach ($dir in @($InstallDir, $PolicyDir)) {
-        New-Item -ItemType Directory -Force -Path $dir | Out-Null
-
-        # Disable inheritance, remove inherited ACEs, and grant:
-        #   SYSTEM         -> Full Control
-        #   Administrators -> Full Control
-        #   Users          -> Read & Execute only
-        icacls.exe $dir /inheritance:r /grant:r `
-            "*S-1-5-18:(OI)(CI)F" `
-            "*S-1-5-32-544:(OI)(CI)F" `
-            "*S-1-5-32-545:(OI)(CI)RX"
-
-        if ($LASTEXITCODE -ne 0) {
-            throw "icacls.exe failed on '$dir' with exit code $LASTEXITCODE"
+        if (-not (Test-Path $dir)) {
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
         }
-        Write-Host "Hardened ACL applied to: $dir"
+        Write-Host "Applying hardened NTFS ACLs on '$dir' (SYSTEM/Admins Full, Users Read & Execute)..."
+        icacls.exe $dir /inheritance:r | Out-Null
+        icacls.exe $dir /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
     }
+    Write-Host "Note: Standard Users cannot modify '$InstallDir' or '$PolicyDir'."
+    Write-Host "Make sure the desktop monitor writes heartbeat.json to '$HeartbeatPath' (or pass -HeartbeatPath to match the user profile path)."
 }
 
-Write-Host "Done. Remember: OS ACLs protect against Standard Users, NOT a local Administrator."
+Write-Host "Starting service '$ServiceName'..."
+sc.exe start $ServiceName
+Write-Host "Done. Note: A local Administrator or Safe Mode can always stop or remove this service."
