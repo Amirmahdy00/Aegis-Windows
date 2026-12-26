@@ -80,7 +80,7 @@ public sealed class WatchdogServiceTests
 
         Assert.False(result.RestartAttempted);
         Assert.Equal(0, launcher.StartCount);
-        Assert.Equal("schedule_inactive", result.ReasonCode);
+        Assert.Equal("schedule_inactive_no_restart", result.ReasonCode);
     }
 
     [Fact]
@@ -132,7 +132,7 @@ public sealed class WatchdogServiceTests
         // Inside 5s backoff window -> gated
         var gated = host.RunOnce(now.AddSeconds(2));
         Assert.False(gated.RestartAttempted);
-        Assert.Equal("backoff_active", gated.ReasonCode);
+        Assert.Equal("watchdog_backoff_active", gated.ReasonCode);
 
         // After 5s backoff -> second restart allowed
         var second = host.RunOnce(now.AddSeconds(6));
@@ -142,7 +142,7 @@ public sealed class WatchdogServiceTests
         // Max restarts (2 per 10m) reached
         var capped = host.RunOnce(now.AddSeconds(30));
         Assert.False(capped.RestartAttempted);
-        Assert.Equal("restart_limit_reached", capped.ReasonCode);
+        Assert.Equal("watchdog_max_restarts_exhausted_fail_closed", capped.ReasonCode);
         Assert.Equal(2, launcher.StartCount);
     }
 
