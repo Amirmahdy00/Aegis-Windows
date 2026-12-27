@@ -36,6 +36,7 @@ public sealed class MainForm : Form
     private readonly Label _lblMonitoringState = new();
     private readonly Button _btnStart = new();
     private readonly Button _btnPause = new();
+    private readonly Button _btnToggleLogs = new();
     private readonly TextBox _txtRunOutput = new();
     private readonly LinkedList<string> _sessionLogEntries = new();
 
@@ -73,6 +74,7 @@ public sealed class MainForm : Form
 
     private readonly TabControl _tabs = new() { Dock = DockStyle.Fill };
     private TabPage? _statusTab;
+    private bool _logsVisible;
     private bool _sessionLogDirty;
 
     private AegisUserConfig _config = AegisUserConfig.CreateConservativeDefaults();
@@ -111,7 +113,8 @@ public sealed class MainForm : Form
         {
             if (_tabs.SelectedTab == _statusTab)
             {
-                RenderSessionLogIfDirty();
+                if (_logsVisible)
+                    RenderSessionLogIfDirty();
             }
             else if (_txtRunOutput.TextLength > 0)
             {
@@ -295,20 +298,59 @@ public sealed class MainForm : Form
             _sessionLogEntries.RemoveLast();
 
         _sessionLogDirty = true;
-        if (Visible && WindowState != FormWindowState.Minimized && _tabs.SelectedTab == _statusTab)
+        if (_logsVisible && Visible && WindowState != FormWindowState.Minimized && _tabs.SelectedTab == _statusTab)
         {
             RenderSessionLogIfDirty();
         }
     }
 
+    private void SetLogsVisible(bool visible)
+    {
+        _logsVisible = visible;
+        _btnToggleLogs.Text = visible ? "Hide Logs" : "Show Logs";
+        _txtRunOutput.Visible = visible;
+
+        if (visible)
+        {
+            RenderSessionLogIfDirty(force: true);
+        }
+        else
+        {
+            // Release rendered TextBox buffer while logs are hidden to keep memory light.
+            _txtRunOutput.Clear();
+            _sessionLogDirty = _sessionLogEntries.Count > 0;
+        }
+    }
+
     private void RenderSessionLogIfDirty(bool force = false)
     {
+        if (!_logsVisible || !Visible || WindowState == FormWindowState.Minimized || _tabs.SelectedTab != _statusTab)
+            return;
         if (!force && !_sessionLogDirty)
             return;
 
         _txtRunOutput.Text = _sessionLogEntries.Count == 0
             ? string.Empty
             : string.Join("\r\n------------------------------------------------------------\r\n", _sessionLogEntries);
+        _sessionLogDirty = false;
+    }
+
+    private void CopySessionLog()
+    {
+        if (_txtRunOutput.Visible && _txtRunOutput.SelectionLength > 0)
+        {
+            Clipboard.SetText(_txtRunOutput.SelectedText);
+            return;
+        }
+
+        if (_sessionLogEntries.Count > 0)
+            Clipboard.SetText(string.Join("\r\n------------------------------------------------------------\r\n", _sessionLogEntries));
+    }
+
+    private void ClearSessionLog()
+    {
+        _sessionLogEntries.Clear();
+        _txtRunOutput.Clear();
         _sessionLogDirty = false;
     }
 
@@ -352,7 +394,7 @@ public sealed class MainForm : Form
         Show();
         WindowState = FormWindowState.Normal;
         Activate();
-        if (_tabs.SelectedTab == _statusTab)
+        if (_logsVisible && _tabs.SelectedTab == _statusTab)
         {
             RenderSessionLogIfDirty();
         }
@@ -417,36 +459,47 @@ public sealed class MainForm : Form
         var btnRun = new Button { Text = "Run Single Check", AutoSize = true };
         btnRun.Click += async (_, _) => await RunSingleCheckAsync();
 
+        _btnToggleLogs.Text = "Show Logs";
+        _btnToggleLogs.AutoSize = true;
+        _btnToggleLogs.Click += (_, _) => SetLogsVisible(!_logsVisible);
+
         var btnRefreshLog = new Button { Text = "Refresh Log", AutoSize = true };
-        btnRefreshLog.Click += (_, _) => RenderSessionLogIfDirty(force: true);
+        btnRefreshLog.Click += (_, _) =>
+        {
+            if (!_logsVisible)
+                SetLogsVisible(true);
+            else
+                RenderSessionLogIfDirty(force: true);
+        };
 
         var btnCopyLog = new Button { Text = "Copy Log", AutoSize = true };
-        btnCopyLog.Click += (_, _) =>
-        {
-            if (_sessionLogEntries.Count > 0)
-                Clipboard.SetText(string.Join("\r\n------------------------------------------------------------\r\n", _sessionLogEntries));
-        };
+        btnCopyLog.Click += (_, _) => CopySessionLog();
 
         var btnClearLog = new Button { Text = "Clear Log", AutoSize = true };
-        btnClearLog.Click += (_, _) =>
-        {
-            _sessionLogEntries.Clear();
-            _txtRunOutput.Clear();
-            _sessionLogDirty = false;
-        };
+        btnClearLog.Click += (_, _) => ClearSessionLog();
 
         btnPanel.Controls.Add(_btnStart);
         btnPanel.Controls.Add(_btnPause);
         btnPanel.Controls.Add(btnRefresh);
         btnPanel.Controls.Add(btnRun);
+        btnPanel.Controls.Add(_btnToggleLogs);
         btnPanel.Controls.Add(btnRefreshLog);
         btnPanel.Controls.Add(btnCopyLog);
         btnPanel.Controls.Add(btnClearLog);
+
+        var logContextMenu = new ContextMenuStrip();
+        logContextMenu.Items.Add("Copy", null, (_, _) => CopySessionLog());
+        logContextMenu.Items.Add("Select All", null, (_, _) => _txtRunOutput.SelectAll());
+        logContextMenu.Items.Add(new ToolStripSeparator());
+        logContextMenu.Items.Add("Clear Log", null, (_, _) => ClearSessionLog());
 
         _txtRunOutput.Multiline = true;
         _txtRunOutput.ReadOnly = true;
         _txtRunOutput.ScrollBars = ScrollBars.Vertical;
         _txtRunOutput.Dock = DockStyle.Fill;
+        _txtRunOutput.Visible = false;
+        _txtRunOutput.Text = string.Empty;
+        _txtRunOutput.ContextMenuStrip = logContextMenu;
 
         layout.Controls.Add(banner, 0, 0);
         layout.Controls.Add(_lblMonitoringState, 0, 1);
