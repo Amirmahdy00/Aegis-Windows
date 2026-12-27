@@ -23,7 +23,11 @@ public sealed class MainForm : Form
     private readonly IWindowCaptureAdapter _captureAdapter;
 
     private readonly NotifyIcon _trayIcon;
+    private readonly ToolStripMenuItem _trayStatusItem = new("Status: Inactive") { Enabled = false };
     private Icon? _currentTrayIcon;
+    private bool _wasScheduleActiveInSession;
+    private bool _isAutoExitingAfterSchedule;
+    private System.Windows.Forms.Timer? _exitDelayTimer;
 
     private readonly Label _lblScheduleState = new();
     private readonly Label _lblCaptureState = new();
@@ -120,6 +124,8 @@ public sealed class MainForm : Form
 
         var trayMenu = new ContextMenuStrip();
         trayMenu.Items.Add("Open Aegis-Windows", null, (_, _) => ShowAndActivate());
+        trayMenu.Items.Add(_trayStatusItem);
+        trayMenu.Items.Add(new ToolStripSeparator());
         trayMenu.Items.Add("Exit", null, (_, _) => Close());
 
         _currentTrayIcon = TrayIconFactory.CreateShieldIcon(TrayBadgeState.Inactive);
@@ -132,12 +138,21 @@ public sealed class MainForm : Form
         };
         _trayIcon.DoubleClick += (_, _) => ShowAndActivate();
 
+        Resize += (_, _) =>
+        {
+            if (WindowState == FormWindowState.Minimized)
+            {
+                HideToTray();
+            }
+        };
+
         FormClosing += (_, e) =>
         {
             var isOsForcedClose = e.CloseReason is CloseReason.WindowsShutDown or CloseReason.TaskManagerClosing;
-            if (!isOsForcedClose && !EnforceTamperGuard(TamperSensitiveAction.ExitApplication, "Exit application"))
+            if (!_isAutoExitingAfterSchedule && !isOsForcedClose && !EnforceTamperGuard(TamperSensitiveAction.ExitApplication, "Exit application"))
             {
                 e.Cancel = true;
+                HideToTray();
                 return;
             }
 
@@ -159,6 +174,9 @@ public sealed class MainForm : Form
 
         FormClosed += (_, _) =>
         {
+            _exitDelayTimer?.Stop();
+            _exitDelayTimer?.Dispose();
+            _exitDelayTimer = null;
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
             _currentTrayIcon?.Dispose();
@@ -172,6 +190,10 @@ public sealed class MainForm : Form
             if (hasAutoStartArg || EvaluateScheduleActiveNow())
             {
                 StartMonitoring();
+            }
+            if (hasAutoStartArg)
+            {
+                HideToTray();
             }
         };
 
@@ -261,6 +283,7 @@ public sealed class MainForm : Form
         _currentTrayIcon = nextIcon;
         _trayIcon.Icon = nextIcon;
         _trayIcon.Text = text.Length <= 63 ? text : text[..63];
+        _trayStatusItem.Text = text.Length <= 63 ? $"Status: {text}" : $"Status: {text[..55]}";
         previous?.Dispose();
     }
 
@@ -317,11 +340,22 @@ public sealed class MainForm : Form
         }
     }
 
+    private void HideToTray()
+    {
+        ShowInTaskbar = false;
+        Hide();
+    }
+
     private void ShowAndActivate()
     {
+        ShowInTaskbar = true;
         Show();
         WindowState = FormWindowState.Normal;
         Activate();
+        if (_tabs.SelectedTab == _statusTab)
+        {
+            RenderSessionLogIfDirty();
+        }
     }
 
     private void LoadConfigSafe()
@@ -1035,12 +1069,16 @@ public sealed class MainForm : Form
         _monitoringHost.SnapshotUpdated += OnMonitoringSnapshot;
         _monitoringHost.Start();
 
+        var scheduleActiveNow = EvaluateScheduleActiveNow();
+        _wasScheduleActiveInSession = scheduleActiveNow;
+        _isAutoExitingAfterSchedule = false;
+
         try
         {
             _heartbeatStore.Write(new AgentHeartbeat(
                 ProcessId: Environment.ProcessId,
                 LastHeartbeatUtc: DateTimeOffset.UtcNow,
-                ScheduleActive: EvaluateScheduleActiveNow(),
+                ScheduleActive: scheduleActiveNow,
                 ActiveWindowId: null,
                 Version: "lite"));
         }
@@ -1077,6 +1115,67 @@ public sealed class MainForm : Form
         UpdateSensitivityControlsLockState();
     }
 
+    private async Task BeginScheduleEndedExitAsync()
+    {
+        if (_isAutoExitingAfterSchedule)
+            return;
+
+        _isAutoExitingAfterSchedule = true;
+        _wasScheduleActiveInSession = false;
+
+        if (_monitoringHost is not null)
+        {
+            var host = _monitoringHost;
+            _monitoringHost = null;
+            try
+            {
+                await host.StopAsync();
+            }
+            catch
+            {
+                // Best-effort stop during scheduled exit.
+            }
+        }
+
+        try
+        {
+            _heartbeatStore.Write(new AgentHeartbeat(
+                ProcessId: Environment.ProcessId,
+                LastHeartbeatUtc: DateTimeOffset.UtcNow,
+                ScheduleActive: false,
+                ActiveWindowId: null,
+                Version: "lite"));
+        }
+        catch
+        {
+            // Best-effort final heartbeat so WatchdogService does not relaunch.
+        }
+
+        _btnStart.Enabled = true;
+        _btnPause.Enabled = false;
+        _lblMonitoringState.Text = "Monitoring Loop: Schedule Ended — Exiting";
+        UpdateTrayBadge(TrayBadgeState.Inactive, "Schedule finished — closing");
+        AppendSessionLog("Scheduled monitoring window finished. Stopping and exiting.");
+
+        _trayIcon.ShowBalloonTip(
+            3000,
+            "Aegis-Windows Lite",
+            "The scheduled monitoring window has finished. Exiting now.",
+            ToolTipIcon.Info);
+
+        _exitDelayTimer?.Stop();
+        _exitDelayTimer?.Dispose();
+        _exitDelayTimer = new System.Windows.Forms.Timer { Interval = 3000 };
+        _exitDelayTimer.Tick += (_, _) =>
+        {
+            _exitDelayTimer?.Stop();
+            _exitDelayTimer?.Dispose();
+            _exitDelayTimer = null;
+            Close();
+        };
+        _exitDelayTimer.Start();
+    }
+
     private void OnMonitoringSnapshot(MonitoringSnapshot snapshot)
     {
         if (IsDisposed || !IsHandleCreated)
@@ -1101,6 +1200,20 @@ public sealed class MainForm : Form
                 if (snapshot.LastDecision is not null)
                 {
                     AppendSessionLog(FormatCheckOutput("Last tick", snapshot.LastTickUtc, snapshot.LastDecision, snapshot.Health, snapshot.Telemetry));
+                }
+
+                var isScheduleActiveNow = EvaluateScheduleActiveNow();
+                if (_monitoringHost is { IsRunning: true } && !_isAutoExitingAfterSchedule)
+                {
+                    if (isScheduleActiveNow)
+                    {
+                        _wasScheduleActiveInSession = true;
+                    }
+                    else if (_wasScheduleActiveInSession)
+                    {
+                        _ = BeginScheduleEndedExitAsync();
+                        return;
+                    }
                 }
 
                 RefreshStatus();
