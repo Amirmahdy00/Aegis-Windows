@@ -44,6 +44,7 @@ public sealed class MainForm : Form
     private Icon? _currentTrayIcon;
     private bool _wasScheduleActiveInSession;
     private bool _isAutoExitingAfterSchedule;
+    private DateTimeOffset? _lastHeartbeatUtc;
     private System.Windows.Forms.Timer? _exitDelayTimer;
 
     private readonly LinkedList<string> _sessionLogEntries = new();
@@ -275,6 +276,9 @@ public sealed class MainForm : Form
             Post();
     }
 
+    private void SendToast(string message, string level = "info") =>
+        SendBridgeMessage("toast", new { message, level });
+
     private async void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
         try
@@ -288,6 +292,13 @@ public sealed class MainForm : Form
             switch (type)
             {
                 case "ready":
+                    PushStateSnapshot();
+                    PushTargetsList();
+                    PushScheduleList();
+                    PushSettingsData();
+                    PushPendingList();
+                    break;
+
                 case "state.refresh":
                     PushStateSnapshot();
                     break;
@@ -307,6 +318,66 @@ public sealed class MainForm : Form
                     PushStateSnapshot();
                     break;
 
+                case "targets.list":
+                    PushTargetsList();
+                    break;
+
+                case "targets.discover":
+                    HandleTargetsDiscover(root);
+                    break;
+
+                case "targets.browseExe":
+                    HandleTargetsBrowseExe();
+                    break;
+
+                case "targets.add":
+                    HandleTargetsAdd(root);
+                    break;
+
+                case "targets.remove":
+                    HandleTargetsRemove(root);
+                    break;
+
+                case "schedule.list":
+                    PushScheduleList();
+                    break;
+
+                case "schedule.save":
+                    HandleScheduleSave(root);
+                    break;
+
+                case "schedule.remove":
+                    HandleScheduleRemove(root);
+                    break;
+
+                case "settings.get":
+                    PushSettingsData();
+                    break;
+
+                case "settings.save":
+                    HandleSettingsSave(root);
+                    break;
+
+                case "settings.reverifyModel":
+                    HandleSettingsReverifyModel(root);
+                    break;
+
+                case "pending.list":
+                    PushPendingList();
+                    break;
+
+                case "pending.cancel":
+                    HandlePendingCancel(root);
+                    break;
+
+                case "pending.apply":
+                    HandlePendingApply(root);
+                    break;
+
+                case "diagnostics.check":
+                    PushDiagnosticsStatus();
+                    break;
+
                 case "window.minimize":
                     HideToTray();
                     break;
@@ -319,8 +390,29 @@ public sealed class MainForm : Form
         catch (Exception ex)
         {
             AppendSessionLog($"BRIDGE-RECV-ERROR: {ex.Message}");
+            SendToast($"Error: {ex.Message}", "error");
         }
     }
+
+    private static string? GetOptionalString(JsonElement root, string name) =>
+        root.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.String
+            ? prop.GetString()
+            : null;
+
+    private static bool GetOptionalBool(JsonElement root, string name, bool fallback = false) =>
+        root.TryGetProperty(name, out var prop) && prop.ValueKind is JsonValueKind.True or JsonValueKind.False
+            ? prop.GetBoolean()
+            : fallback;
+
+    private static int GetOptionalInt(JsonElement root, string name, int fallback) =>
+        root.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.Number && prop.TryGetInt32(out var val)
+            ? val
+            : fallback;
+
+    private static double GetOptionalDouble(JsonElement root, string name, double fallback) =>
+        root.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.Number && prop.TryGetDouble(out var val)
+            ? val
+            : fallback;
 
     private object BuildStateSnapshotPayload()
     {
@@ -354,6 +446,560 @@ public sealed class MainForm : Form
 
     private void PushStateSnapshot() =>
         SendBridgeMessage("state.snapshot", BuildStateSnapshotPayload());
+
+    private void PushTargetsList()
+    {
+        var items = _config.Targets.Select(t => new
+        {
+            policyId = t.PolicyId,
+            displayName = t.DisplayName,
+            executablePath = t.NormalizedExecutablePath,
+            signerSubjectContains = t.ExpectedSignerSubject,
+            allowSingleProcessTermination = t.AllowSingleProcessTermination
+        }).ToList();
+
+        SendBridgeMessage("targets.list", new { items });
+    }
+
+    private void HandleTargetsDiscover(JsonElement root)
+    {
+        var mode = GetOptionalString(root, "mode") ?? "running";
+        var onlyWithWindows = GetOptionalBool(root, "onlyWithWindows", true);
+
+        if (string.Equals(mode, "installed", StringComparison.OrdinalIgnoreCase))
+        {
+            var installed = InstalledAppsEnumerator.EnumerateInstalledApps()
+                .Select(a => new
+                {
+                    displayName = a.DisplayName,
+                    executablePath = a.ExecutablePath,
+                    processId = 0,
+                    windowCount = 0,
+                    instanceCount = 0,
+                    signer = a.Publisher
+                })
+                .ToList();
+            SendBridgeMessage("targets.discovered", new { mode = "installed", items = installed });
+            return;
+        }
+
+        var procs = _processEnumerator.EnumerateAccessibleProcesses();
+        var grouped = procs
+            .Where(p => !string.IsNullOrWhiteSpace(p.ExecutablePath))
+            .GroupBy(p => p.ExecutablePath, StringComparer.OrdinalIgnoreCase)
+            .Select(g =>
+            {
+                var first = g.First();
+                var windowCount = g.Sum(p =>
+                {
+                    try
+                    {
+                        return _windowDiscovery.EnumerateTopLevelWindows(p.ProcessId).Count;
+                    }
+                    catch
+                    {
+                        return 0;
+                    }
+                });
+
+                return new
+                {
+                    displayName = string.IsNullOrWhiteSpace(first.ProcessName)
+                        ? Path.GetFileNameWithoutExtension(first.ExecutablePath)
+                        : first.ProcessName,
+                    executablePath = first.ExecutablePath,
+                    processId = first.ProcessId,
+                    windowCount,
+                    instanceCount = g.Count(),
+                    signer = (string?)null
+                };
+            })
+            .Where(item => !onlyWithWindows || item.windowCount > 0)
+            .OrderByDescending(item => item.windowCount)
+            .ThenBy(item => item.displayName, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        SendBridgeMessage("targets.discovered", new { mode = "running", items = grouped });
+    }
+
+    private void HandleTargetsBrowseExe()
+    {
+        using var dialog = new OpenFileDialog
+        {
+            Title = "Select Target Application Executable",
+            Filter = "Executable files (*.exe)|*.exe|All files (*.*)|*.*",
+            CheckFileExists = true,
+            Multiselect = false
+        };
+
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            SendBridgeMessage("targets.browsed", new { cancelled = true });
+            return;
+        }
+
+        SendBridgeMessage("targets.browsed", new
+        {
+            cancelled = false,
+            executablePath = dialog.FileName,
+            displayName = Path.GetFileNameWithoutExtension(dialog.FileName)
+        });
+    }
+
+    private void HandleTargetsAdd(JsonElement root)
+    {
+        var exePath = GetOptionalString(root, "executablePath")?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(exePath))
+        {
+            SendToast("Executable path is required.", "warning");
+            return;
+        }
+
+        var displayName = GetOptionalString(root, "displayName")?.Trim();
+        if (string.IsNullOrWhiteSpace(displayName))
+            displayName = Path.GetFileNameWithoutExtension(exePath);
+
+        var signer = GetOptionalString(root, "signerSubjectContains")?.Trim();
+        if (string.IsNullOrWhiteSpace(signer))
+            signer = null;
+
+        var allowSingleTerminate = GetOptionalBool(root, "allowSingleProcessTermination", false);
+        if (allowSingleTerminate)
+        {
+            var confirm = MessageBox.Show(
+                $"Enable single-process termination for '{displayName}'?\n\n" +
+                "Graceful close is always attempted first. Enabling this option allows terminating only the matched single process (never a process tree) if graceful close fails.",
+                "Aegis-Windows — Opt-in Termination Confirmation",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning);
+            if (confirm != DialogResult.Yes)
+                allowSingleTerminate = false;
+        }
+
+        var normalizedPath = Path.GetFullPath(exePath);
+        if (_config.Targets.Any(t => string.Equals(t.NormalizedExecutablePath, normalizedPath, StringComparison.OrdinalIgnoreCase)))
+        {
+            SendToast($"'{displayName}' is already in saved targets.", "warning");
+            return;
+        }
+
+        var baseSlug = new string(Path.GetFileNameWithoutExtension(normalizedPath)
+            .ToLowerInvariant()
+            .Where(c => char.IsLetterOrDigit(c) || c == '-')
+            .ToArray());
+        if (string.IsNullOrWhiteSpace(baseSlug))
+            baseSlug = "target";
+        var policyId = $"{baseSlug}-{Math.Abs(normalizedPath.GetHashCode() % 10000):D4}";
+
+        var policy = new TargetPolicy(
+            PolicyId: policyId,
+            DisplayName: displayName,
+            NormalizedExecutablePath: normalizedPath,
+            ExpectedSignerSubject: signer,
+            AllowSingleProcessTermination: allowSingleTerminate);
+
+        var updatedTargets = new List<TargetPolicy>(_config.Targets) { policy };
+        var updated = _config with { Targets = updatedTargets };
+
+        var (valid, reason) = JsonConfigStore.Validate(updated);
+        if (!valid)
+        {
+            SendToast($"Target validation failed: {reason}", "error");
+            return;
+        }
+
+        _config = updated;
+        _configStore.Save(_config);
+        AppendSessionLog($"TARGET-ADD: Added {policy.PolicyId} ({policy.NormalizedExecutablePath}).");
+        PushTargetsList();
+        PushStateSnapshot();
+        SendToast($"Added target: {policy.DisplayName}");
+    }
+
+    private void HandleTargetsRemove(JsonElement root)
+    {
+        var policyId = GetOptionalString(root, "policyId")?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(policyId))
+        {
+            SendToast("No target selected to remove.", "warning");
+            return;
+        }
+
+        if (!EnforceTamperGuard(TamperSensitiveAction.RemoveTarget, $"Remove target '{policyId}'"))
+            return;
+
+        var remaining = _config.Targets
+            .Where(t => !string.Equals(t.PolicyId, policyId, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        if (remaining.Count == _config.Targets.Count)
+        {
+            SendToast($"Target '{policyId}' not found.", "warning");
+            return;
+        }
+
+        _config = _config with { Targets = remaining };
+        _configStore.Save(_config);
+        AppendSessionLog($"TARGET-REMOVE: Removed {policyId}.");
+        PushTargetsList();
+        PushStateSnapshot();
+        SendToast($"Removed target: {policyId}");
+    }
+
+    private void PushScheduleList()
+    {
+        var items = _config.ScheduleWindows.Select(w => new
+        {
+            windowId = w.WindowId,
+            startLocal = w.StartLocal,
+            endLocal = w.EndLocal,
+            startDate = w.StartDate,
+            endDate = w.EndDate,
+            daysOfWeek = w.DaysOfWeek.Select(d => d.ToString()).ToList(),
+            enabled = w.Enabled,
+            timeZoneId = TimeZoneInfo.Local.Id
+        }).ToList();
+
+        SendBridgeMessage("schedule.list", new
+        {
+            timeZoneId = TimeZoneInfo.Local.Id,
+            timeZoneDisplayName = TimeZoneInfo.Local.DisplayName,
+            items
+        });
+    }
+
+    private void HandleScheduleSave(JsonElement root)
+    {
+        var windowId = GetOptionalString(root, "windowId")?.Trim() ?? string.Empty;
+        var startLocal = GetOptionalString(root, "startLocal")?.Trim() ?? string.Empty;
+        var endLocal = GetOptionalString(root, "endLocal")?.Trim() ?? string.Empty;
+        var startDate = GetOptionalString(root, "startDate")?.Trim();
+        var endDate = GetOptionalString(root, "endDate")?.Trim();
+        var enabled = GetOptionalBool(root, "enabled", true);
+
+        if (string.IsNullOrWhiteSpace(startDate)) startDate = null;
+        if (string.IsNullOrWhiteSpace(endDate)) endDate = null;
+
+        var days = new List<DayOfWeek>();
+        if (root.TryGetProperty("daysOfWeek", out var daysProp) && daysProp.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var elem in daysProp.EnumerateArray())
+            {
+                if (elem.ValueKind == JsonValueKind.String && Enum.TryParse<DayOfWeek>(elem.GetString(), ignoreCase: true, out var dow))
+                {
+                    if (!days.Contains(dow))
+                        days.Add(dow);
+                }
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(windowId) || string.IsNullOrWhiteSpace(startLocal) || string.IsNullOrWhiteSpace(endLocal) || days.Count == 0)
+        {
+            SendToast("Window ID, start/end times, and at least one day are required.", "warning");
+            return;
+        }
+
+        var existing = _config.ScheduleWindows
+            .FirstOrDefault(w => string.Equals(w.WindowId, windowId, StringComparison.OrdinalIgnoreCase));
+
+        var candidate = new ScheduleWindowConfig(
+            WindowId: windowId,
+            StartLocal: startLocal,
+            EndLocal: endLocal,
+            DaysOfWeek: days,
+            Enabled: enabled,
+            StartDate: startDate,
+            EndDate: endDate);
+
+        if (existing is not null && TamperGuard.IsScheduleLoosening(existing.ToDomainWindow(), candidate.ToDomainWindow()))
+        {
+            if (!EnforceTamperGuard(TamperSensitiveAction.LoosenSchedule, $"Loosen schedule window '{windowId}'"))
+                return;
+        }
+
+        var updatedWindows = _config.ScheduleWindows
+            .Where(w => !string.Equals(w.WindowId, windowId, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        updatedWindows.Add(candidate);
+
+        var updated = _config with { ScheduleWindows = updatedWindows };
+        var (valid, reason) = JsonConfigStore.Validate(updated);
+        if (!valid)
+        {
+            SendToast($"Schedule validation failed: {reason}", "error");
+            return;
+        }
+
+        _config = updated;
+        _configStore.Save(_config);
+        AppendSessionLog($"SCHEDULE-SAVE: Saved window '{windowId}' ({startLocal}-{endLocal}).");
+        PushScheduleList();
+        PushStateSnapshot();
+        SendToast($"Saved schedule window: {windowId}");
+    }
+
+    private void HandleScheduleRemove(JsonElement root)
+    {
+        var windowId = GetOptionalString(root, "windowId")?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(windowId))
+        {
+            SendToast("Select a schedule window to remove.", "warning");
+            return;
+        }
+
+        if (!EnforceTamperGuard(TamperSensitiveAction.LoosenSchedule, $"Remove schedule window '{windowId}'"))
+            return;
+
+        var remaining = _config.ScheduleWindows
+            .Where(w => !string.Equals(w.WindowId, windowId, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        if (remaining.Count == _config.ScheduleWindows.Count)
+        {
+            SendToast($"Window '{windowId}' not found.", "warning");
+            return;
+        }
+
+        _config = _config with { ScheduleWindows = remaining };
+        _configStore.Save(_config);
+        AppendSessionLog($"SCHEDULE-REMOVE: Removed window '{windowId}'.");
+        PushScheduleList();
+        PushStateSnapshot();
+        SendToast($"Removed schedule window: {windowId}");
+    }
+
+    private void PushSettingsData()
+    {
+        SendBridgeMessage("settings.data", new
+        {
+            positiveThreshold = _config.PositiveThresholdPlaceholder,
+            confirmationCount = _config.ConfirmationCountPlaceholder,
+            gracePeriodMs = _config.GracePeriodMsPlaceholder,
+            maxFrameAgeMs = _config.MaxFrameAgeMsPlaceholder,
+            queueCapacity = _config.QueueCapacityPlaceholder,
+            cpuThreadLimit = _config.CpuThreadLimitPlaceholder,
+            auditRetentionDays = _config.AuditRetentionDaysPlaceholder,
+            auditMaxEntries = _config.AuditMaxEntriesPlaceholder,
+            modelManifestPath = _config.ModelManifestPath ?? string.Empty,
+            startWithWindows = _config.StartWithWindows,
+            detectionSettingsLocked = IsDetectionSettingsLocked(),
+            modelReady = _classifier.IsModelReady,
+            modelStatusReason = _classifier.StatusReason,
+            modelSource = string.IsNullOrWhiteSpace(_config.ModelManifestPath) ? "bundled" : "configured"
+        });
+    }
+
+    private void HandleSettingsSave(JsonElement root)
+    {
+        var manifest = GetOptionalString(root, "modelManifestPath")?.Trim();
+        if (string.IsNullOrWhiteSpace(manifest))
+            manifest = null;
+
+        var updated = _config with
+        {
+            PositiveThresholdPlaceholder = GetOptionalDouble(root, "positiveThreshold", _config.PositiveThresholdPlaceholder),
+            ConfirmationCountPlaceholder = GetOptionalInt(root, "confirmationCount", _config.ConfirmationCountPlaceholder),
+            GracePeriodMsPlaceholder = GetOptionalInt(root, "gracePeriodMs", _config.GracePeriodMsPlaceholder),
+            MaxFrameAgeMsPlaceholder = GetOptionalInt(root, "maxFrameAgeMs", _config.MaxFrameAgeMsPlaceholder),
+            QueueCapacityPlaceholder = GetOptionalInt(root, "queueCapacity", _config.QueueCapacityPlaceholder),
+            CpuThreadLimitPlaceholder = GetOptionalInt(root, "cpuThreadLimit", _config.CpuThreadLimitPlaceholder),
+            AuditRetentionDaysPlaceholder = GetOptionalInt(root, "auditRetentionDays", _config.AuditRetentionDaysPlaceholder),
+            AuditMaxEntriesPlaceholder = GetOptionalInt(root, "auditMaxEntries", _config.AuditMaxEntriesPlaceholder),
+            ModelManifestPath = manifest,
+            StartWithWindows = GetOptionalBool(root, "startWithWindows", _config.StartWithWindows)
+        };
+
+        if (HasDetectionSettingsChanged(updated))
+        {
+            if (IsDetectionSettingsLocked())
+            {
+                SendToast("Detection settings are locked while monitoring or a schedule window is active.", "warning");
+                PushSettingsData();
+                return;
+            }
+
+            if (!EnforceTamperGuard(TamperSensitiveAction.ModifySettings, "Modify detection settings"))
+            {
+                PushSettingsData();
+                return;
+            }
+        }
+
+        var (valid, reason) = JsonConfigStore.Validate(updated);
+        if (!valid)
+        {
+            SendToast($"Settings validation failed: {reason}", "error");
+            return;
+        }
+
+        var startupChanged = updated.StartWithWindows != _config.StartWithWindows;
+        var detectionChanged = HasDetectionSettingsChanged(updated);
+
+        _config = updated;
+        _configStore.Save(_config);
+
+        if (startupChanged)
+        {
+            try
+            {
+                var exePath = Environment.ProcessPath ?? Application.ExecutablePath;
+                _startupHelper.SetEnabled(_config.StartWithWindows, $"\"{exePath}\" --autostart");
+            }
+            catch (Exception ex)
+            {
+                AppendSessionLog($"STARTUP-REG-ERROR: {ex.Message}");
+                SendToast($"Saved, but startup registration failed: {ex.Message}", "warning");
+            }
+        }
+
+        if (detectionChanged)
+            ReloadClassifier();
+
+        AppendSessionLog("SETTINGS-SAVE: Configuration saved locally.");
+        PushSettingsData();
+        PushStateSnapshot();
+        SendToast("Settings saved locally.");
+    }
+
+    private void HandleSettingsReverifyModel(JsonElement root)
+    {
+        var manifest = GetOptionalString(root, "modelManifestPath")?.Trim();
+        if (string.IsNullOrWhiteSpace(manifest))
+            manifest = null;
+
+        _config = _config with { ModelManifestPath = manifest };
+        ReloadClassifier();
+        PushSettingsData();
+        PushStateSnapshot();
+        SendToast(_classifier.IsModelReady
+            ? $"Model verified ({_classifier.StatusReason})"
+            : $"Model not ready ({_classifier.StatusReason})", _classifier.IsModelReady ? "info" : "warning");
+    }
+
+    private void PushPendingList()
+    {
+        var (isValid, state, _) = _tamperStateStore.Load();
+        var nowUtc = DateTimeOffset.UtcNow;
+
+        var items = isValid && state is not null
+            ? state.PendingChanges.Select(p => new
+            {
+                requestId = p.RequestId,
+                action = p.Action.ToString(),
+                targetId = p.TargetId,
+                requestedUtc = p.RequestedAtUtc.ToString("u"),
+                eligibleUtc = p.EligibleAtUtc.ToString("u"),
+                isReady = nowUtc >= p.EligibleAtUtc,
+                status = nowUtc >= p.EligibleAtUtc ? "Ready" : "Cooldown"
+            }).ToList()
+            : [];
+
+        SendBridgeMessage("pending.list", new { items });
+    }
+
+    private void HandlePendingCancel(JsonElement root)
+    {
+        var requestId = GetOptionalString(root, "requestId")?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(requestId))
+        {
+            SendToast("No pending request selected.", "warning");
+            return;
+        }
+
+        var (isValid, state, _) = _tamperStateStore.Load();
+        if (!isValid || state is null)
+        {
+            SendToast("Tamper guard state unavailable.", "warning");
+            return;
+        }
+
+        var remaining = state.PendingChanges
+            .Where(p => !string.Equals(p.RequestId, requestId, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        if (remaining.Count == state.PendingChanges.Count)
+        {
+            SendToast($"Pending request '{requestId}' not found.", "warning");
+            return;
+        }
+
+        _tamperStateStore.Save(state with { PendingChanges = remaining });
+        AppendSessionLog($"PENDING-CANCEL: Cancelled request {requestId}.");
+        PushPendingList();
+        PushStateSnapshot();
+        SendToast($"Cancelled pending request: {requestId}");
+    }
+
+    private void HandlePendingApply(JsonElement root)
+    {
+        var requestId = GetOptionalString(root, "requestId")?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(requestId))
+        {
+            SendToast("No pending request selected.", "warning");
+            return;
+        }
+
+        var (isValid, state, _) = _tamperStateStore.Load();
+        if (!isValid || state is null)
+        {
+            SendToast("Tamper guard state unavailable.", "warning");
+            return;
+        }
+
+        var target = state.PendingChanges
+            .FirstOrDefault(p => string.Equals(p.RequestId, requestId, StringComparison.OrdinalIgnoreCase));
+        if (target is null)
+        {
+            SendToast($"Pending request '{requestId}' not found.", "warning");
+            return;
+        }
+
+        if (DateTimeOffset.UtcNow < target.EligibleAtUtc)
+        {
+            SendToast($"Request '{requestId}' is still in cooldown until {target.EligibleAtUtc:u}.", "warning");
+            return;
+        }
+
+        var remaining = state.PendingChanges
+            .Where(p => !string.Equals(p.RequestId, requestId, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        _tamperStateStore.Save(state with { PendingChanges = remaining });
+        AppendSessionLog($"PENDING-APPLY: Marked eligible request {requestId} applied.");
+        PushPendingList();
+        PushStateSnapshot();
+        SendToast($"Applied ready request: {requestId}");
+    }
+
+    private void PushDiagnosticsStatus()
+    {
+        var (tamperValid, _, tamperReason) = _tamperStateStore.Load();
+        var scheduleActive = EvaluateScheduleActiveNow();
+        string heartbeatStatus;
+        long? heartbeatAgeMs = null;
+
+        if (_lastHeartbeatUtc is DateTimeOffset hb)
+        {
+            var age = DateTimeOffset.UtcNow - hb;
+            heartbeatAgeMs = (long)Math.Max(0, age.TotalMilliseconds);
+            heartbeatStatus = $"Last heartbeat {hb.ToLocalTime():HH:mm:ss} ({heartbeatAgeMs / 1000.0:F1}s ago)";
+        }
+        else
+        {
+            heartbeatStatus = _monitoringHost is { IsRunning: true }
+                ? "Monitoring starting — awaiting first tick"
+                : "Idle — no heartbeat recorded in session";
+        }
+
+        SendBridgeMessage("diagnostics.status", new
+        {
+            heartbeatStatus,
+            heartbeatAgeMs,
+            tamperValid,
+            tamperReason,
+            scheduleActive,
+            localOnly = true
+        });
+    }
 
     private ScheduleEngine BuildScheduleEngine()
     {
@@ -514,12 +1160,14 @@ public sealed class MainForm : Form
 
         try
         {
+            var nowUtc = DateTimeOffset.UtcNow;
             _heartbeatStore.Write(new AgentHeartbeat(
                 ProcessId: Environment.ProcessId,
-                LastHeartbeatUtc: DateTimeOffset.UtcNow,
+                LastHeartbeatUtc: nowUtc,
                 ScheduleActive: scheduleActiveNow,
                 ActiveWindowId: null,
                 Version: "lite"));
+            _lastHeartbeatUtc = nowUtc;
         }
         catch
         {
@@ -571,12 +1219,14 @@ public sealed class MainForm : Form
 
         try
         {
+            var nowUtc = DateTimeOffset.UtcNow;
             _heartbeatStore.Write(new AgentHeartbeat(
                 ProcessId: Environment.ProcessId,
-                LastHeartbeatUtc: DateTimeOffset.UtcNow,
+                LastHeartbeatUtc: nowUtc,
                 ScheduleActive: false,
                 ActiveWindowId: null,
                 Version: "lite"));
+            _lastHeartbeatUtc = nowUtc;
         }
         catch
         {
@@ -616,6 +1266,8 @@ public sealed class MainForm : Form
             BeginInvoke(() =>
             {
                 if (IsDisposed) return;
+
+                _lastHeartbeatUtc = snapshot.LastTickUtc;
 
                 var badgeState = !snapshot.IsRunning
                     ? TrayBadgeState.Inactive
