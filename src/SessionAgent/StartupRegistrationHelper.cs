@@ -41,7 +41,10 @@ public sealed class StartupRegistrationHelper : IStartupRegistration
         }
     }
 
-    public StartupOperationResult SetEnabled(string entryName, string executablePath, bool enabled)
+    public StartupOperationResult SetEnabled(string entryName, string executablePath, bool enabled) =>
+        SetEnabled(entryName, executablePath, enabled, arguments: null);
+
+    public StartupOperationResult SetEnabled(string entryName, string executablePath, bool enabled, string? arguments)
     {
         if (!OperatingSystem.IsWindows())
             return new StartupOperationResult(false, "startup_registration_requires_windows");
@@ -60,7 +63,10 @@ public sealed class StartupRegistrationHelper : IStartupRegistration
                 if (string.IsNullOrWhiteSpace(executablePath))
                     return new StartupOperationResult(false, "executable_path_required");
 
-                key.SetValue(entryName, $"\"{executablePath.Trim()}\"", RegistryValueKind.String);
+                var command = string.IsNullOrWhiteSpace(arguments)
+                    ? $"\"{executablePath.Trim()}\""
+                    : $"\"{executablePath.Trim()}\" {arguments.Trim()}";
+                key.SetValue(entryName, command, RegistryValueKind.String);
                 return new StartupOperationResult(true, "startup_enabled_hkcu");
             }
 
