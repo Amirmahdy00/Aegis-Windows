@@ -11,6 +11,7 @@ public sealed record ScheduleEvaluation(
 
 /// <summary>
 /// Deterministic local wall-clock scheduler supporting Windows/IANA timezone IDs,
+/// optional inclusive [StartDate, EndDate] date bounds,
 /// start-inclusive/end-exclusive [Start, End) intervals, overlap merging, overnight wrap-around,
 /// DST nonexistent-time forward shift, DST ambiguous-time earlier instant, and clock-change detection.
 /// </summary>
@@ -60,12 +61,16 @@ public sealed class ScheduleEngine
             for (var offset = -1; offset <= 1; offset++)
             {
                 var anchorDate = DateOnly.FromDateTime(localNow.AddDays(offset));
+                if (window.StartDate is { } startDate && anchorDate < startDate)
+                    continue;
+                if (window.EndDate is { } endDate && anchorDate > endDate)
+                    continue;
                 if (!window.DaysOfWeek.Contains(anchorDate.DayOfWeek))
                     continue;
 
                 var startDateTime = anchorDate.ToDateTime(window.StartLocal, DateTimeKind.Unspecified);
-                var endDate = window.EndLocal > window.StartLocal ? anchorDate : anchorDate.AddDays(1);
-                var endDateTime = endDate.ToDateTime(window.EndLocal, DateTimeKind.Unspecified);
+                var endDateLocal = window.EndLocal > window.StartLocal ? anchorDate : anchorDate.AddDays(1);
+                var endDateTime = endDateLocal.ToDateTime(window.EndLocal, DateTimeKind.Unspecified);
 
                 var (startUtc, startAdjusted) = ResolveLocalToUtc(startDateTime, tz);
                 var (endUtc, endAdjusted) = ResolveLocalToUtc(endDateTime, tz);

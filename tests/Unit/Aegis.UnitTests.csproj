@@ -24,6 +24,7 @@
     <ProjectReference Include="..\..\src\ProcessControl\Aegis.ProcessControl.csproj" />
     <ProjectReference Include="..\..\src\SessionAgent\Aegis.SessionAgent.csproj" />
     <ProjectReference Include="..\..\src\PolicyService\Aegis.PolicyService.csproj" />
+    <ProjectReference Include="..\..\src\WatchdogService\Aegis.WatchdogService.csproj" />
     <ProjectReference Include="..\..\src\Desktop\Aegis.Desktop.csproj" />
   </ItemGroup>
 </Project>

@@ -16,7 +16,8 @@ public sealed record MonitoringSnapshot(
 /// Cancellable background adaptive monitoring host wrapping SessionAgentOrchestrator.
 /// Selects windowed target processes first (skipping windowless helper PIDs when a windowed PID exists),
 /// surfaces highest-priority telemetry across all targets inspected in a tick,
-/// adjusts polling cadence based on tick-wide score/confirmation/grace state, and stops cleanly on pause/exit.
+/// adjusts polling cadence based on tick-wide score/confirmation/grace state, optionally writes
+/// metadata-only heartbeats for watchdog/uninstall-guard checks, and stops cleanly on pause/exit.
 /// </summary>
 public sealed class MonitoringHost : IAsyncDisposable
 {
@@ -29,6 +30,8 @@ public sealed class MonitoringHost : IAsyncDisposable
     private readonly TimeSpan _idleCadence;
     private readonly TimeSpan? _elevatedCadence;
     private readonly Func<DateTimeOffset> _clock;
+    private readonly HeartbeatFileStore? _heartbeatStore;
+    private readonly Func<bool>? _isScheduleActive;
     private readonly object _gate = new();
 
     private CancellationTokenSource? _cts;
@@ -42,7 +45,9 @@ public sealed class MonitoringHost : IAsyncDisposable
         IProcessEnumerator enumerator,
         TimeSpan cadence,
         Func<DateTimeOffset>? clock = null,
-        TimeSpan? elevatedCadence = null)
+        TimeSpan? elevatedCadence = null,
+        HeartbeatFileStore? heartbeatStore = null,
+        Func<bool>? isScheduleActive = null)
     {
         ArgumentNullException.ThrowIfNull(orchestrator);
         ArgumentNullException.ThrowIfNull(enumerator);
@@ -56,6 +61,8 @@ public sealed class MonitoringHost : IAsyncDisposable
         _idleCadence = cadence;
         _elevatedCadence = elevatedCadence;
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
+        _heartbeatStore = heartbeatStore;
+        _isScheduleActive = isScheduleActive;
     }
 
     public bool IsRunning
@@ -201,9 +208,11 @@ public sealed class MonitoringHost : IAsyncDisposable
         }
 
         _orchestrator.StopCapture();
+        var stopUtc = _clock();
+        TryWriteHeartbeat(stopUtc, scheduleActiveOverride: false);
         SnapshotUpdated?.Invoke(new MonitoringSnapshot(
             IsRunning: false,
-            LastTickUtc: _clock(),
+            LastTickUtc: stopUtc,
             LastDecision: null,
             Health: _orchestrator.CurrentHealth,
             TickCount: TickCount,
@@ -269,8 +278,30 @@ public sealed class MonitoringHost : IAsyncDisposable
             Telemetry: effectiveTelemetry,
             NextCadence: nextCadence);
 
+        TryWriteHeartbeat(nowUtc);
         SnapshotUpdated?.Invoke(snapshot);
         return snapshot;
+    }
+
+    private void TryWriteHeartbeat(DateTimeOffset nowUtc, bool? scheduleActiveOverride = null)
+    {
+        if (_heartbeatStore is null)
+            return;
+
+        try
+        {
+            var scheduleActive = scheduleActiveOverride ?? (_isScheduleActive?.Invoke() ?? false);
+            _heartbeatStore.Write(new AgentHeartbeat(
+                ProcessId: Environment.ProcessId,
+                LastHeartbeatUtc: nowUtc,
+                ScheduleActive: scheduleActive,
+                ActiveWindowId: null,
+                Version: "lite"));
+        }
+        catch
+        {
+            // Best-effort metadata heartbeat; never crash the monitoring loop on transient I/O errors.
+        }
     }
 
     private async Task RunLoopAsync(CancellationToken cancellationToken)

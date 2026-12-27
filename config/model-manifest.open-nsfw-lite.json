@@ -1,0 +1,19 @@
+{
+  "modelPath": "open_nsfw.onnx",
+  "expectedSha256": "COMPUTE_AND_PIN_AFTER_DOWNLOAD",
+  "inputWidth": 224,
+  "inputHeight": 224,
+  "labels": [
+    "sfw",
+    "nsfw"
+  ],
+  "license": "BSD-2-Clause (model weights, Yahoo Inc. 2016); MIT (ONNX packaging)",
+  "provenance": "Yahoo Open-NSFW (yahoo/open_nsfw) via bhky/opennsfw2 Keras port, ONNX export from Robinbinu/yahoo-open-nsfw-onnx (commit 835f53e93d178e4f4434700073306602d318ffac)",
+  "isApproved": false,
+  "normalization": "CaffeBgrMean",
+  "layout": "Nhwc",
+  "applySoftmax": false,
+  "positiveLabelIndex": 1,
+  "downloadUrl": "https://raw.githubusercontent.com/Robinbinu/yahoo-open-nsfw-onnx/835f53e93d178e4f4434700073306602d318ffac/src/yahoo_open_nsfw_onnx/open_nsfw.onnx",
+  "resizeBeforeCropSize": 256
+}

@@ -23,7 +23,7 @@ public sealed record AegisUserConfig(
     public static AegisUserConfig CreateConservativeDefaults() => new(
         SchemaVersion: 1,
         IsPlaceholder: true,
-        PositiveThresholdPlaceholder: 0.85,
+        PositiveThresholdPlaceholder: 0.5,
         ConfirmationCountPlaceholder: 3,
         GracePeriodMsPlaceholder: 3000,
         MaxFrameAgeMsPlaceholder: 5000,
@@ -43,7 +43,9 @@ public sealed record ScheduleWindowConfig(
     string EndLocal,
     List<DayOfWeek> DaysOfWeek,
     string TimeZoneId,
-    bool Enabled = true)
+    bool Enabled = true,
+    string? StartDate = null,
+    string? EndDate = null)
 {
     public ScheduleWindow ToDomainWindow()
     {
@@ -54,13 +56,34 @@ public sealed record ScheduleWindowConfig(
         if (start == end)
             throw new ArgumentException($"ScheduleWindow '{WindowId}' StartLocal and EndLocal cannot be equal.");
 
+        DateOnly? startDate = null;
+        if (!string.IsNullOrWhiteSpace(StartDate))
+        {
+            if (!DateOnly.TryParseExact(StartDate.Trim(), "yyyy-MM-dd", out var parsedStartDate))
+                throw new FormatException($"Invalid StartDate '{StartDate}'. Expected yyyy-MM-dd.");
+            startDate = parsedStartDate;
+        }
+
+        DateOnly? endDate = null;
+        if (!string.IsNullOrWhiteSpace(EndDate))
+        {
+            if (!DateOnly.TryParseExact(EndDate.Trim(), "yyyy-MM-dd", out var parsedEndDate))
+                throw new FormatException($"Invalid EndDate '{EndDate}'. Expected yyyy-MM-dd.");
+            endDate = parsedEndDate;
+        }
+
+        if (startDate is { } s && endDate is { } e && e < s)
+            throw new ArgumentException($"ScheduleWindow '{WindowId}' EndDate ({EndDate}) cannot be earlier than StartDate ({StartDate}).");
+
         return new ScheduleWindow(
             WindowId,
             start,
             end,
             DaysOfWeek.ToHashSet(),
             string.IsNullOrWhiteSpace(TimeZoneId) ? "UTC" : TimeZoneId,
-            Enabled);
+            Enabled,
+            startDate,
+            endDate);
     }
 }
 

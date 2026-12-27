@@ -19,7 +19,13 @@ public sealed record ModelManifest(
     string Layout = "Nchw",
     bool ApplySoftmax = false,
     int PositiveLabelIndex = 1,
-    string? DownloadUrl = null);
+    string? DownloadUrl = null,
+    int? ResizeBeforeCropSize = null,
+    string ResizeMode = "Stretch",
+    string OutputFormat = "Classification",
+    int[]? TargetLabelIndices = null,
+    float DetectionConfidenceThreshold = 0.25f,
+    float NmsIouThreshold = 0.45f);
 
 public sealed record ModelVerificationResult(
     bool IsVerified,

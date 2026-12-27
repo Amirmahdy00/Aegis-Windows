@@ -8,9 +8,10 @@ internal static class Program
         ApplicationConfiguration.Initialize();
 
         var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        // Separate app data directory so Aegis-Windows Lite never collides with the main Falconsai config/audit files.
         var baseDir = Path.Combine(
             string.IsNullOrWhiteSpace(localAppData) ? AppContext.BaseDirectory : localAppData,
-            "AegisWindows");
+            "AegisWindowsLite");
         Directory.CreateDirectory(baseDir);
 
         var configPath = Path.Combine(baseDir, "config.json");
@@ -23,8 +24,8 @@ internal static class Program
         catch (Exception ex)
         {
             MessageBox.Show(
-                $"Aegis-Windows encountered an unexpected startup error:\n\n{ex.Message}",
-                "Aegis-Windows Error",
+                $"Aegis-Windows Lite encountered an unexpected startup error:\n\n{ex.Message}",
+                "Aegis-Windows Lite Error",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error);
         }

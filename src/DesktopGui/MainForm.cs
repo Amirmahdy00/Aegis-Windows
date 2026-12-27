@@ -15,6 +15,8 @@ public sealed class MainForm : Form
     private readonly string _configPath;
     private readonly string _auditPath;
     private readonly JsonConfigStore _configStore;
+    private readonly TamperGuardStateStore _tamperStateStore;
+    private readonly HeartbeatFileStore _heartbeatStore;
     private readonly RunningProcessEnumerator _processEnumerator = new();
     private readonly Win32WindowDiscovery _windowDiscovery = new();
     private readonly StartupRegistrationHelper _startupHelper = new();
@@ -46,6 +48,8 @@ public sealed class MainForm : Form
     private readonly TextBox _txtStart = new();
     private readonly TextBox _txtEnd = new();
     private readonly TextBox _txtTimeZone = new();
+    private readonly DateTimePicker _dtpStartDate = new();
+    private readonly DateTimePicker _dtpEndDate = new();
     private readonly Dictionary<DayOfWeek, CheckBox> _dayCheckboxes = new();
 
     private readonly NumericUpDown _numThreshold = new();
@@ -57,8 +61,11 @@ public sealed class MainForm : Form
     private readonly NumericUpDown _numRetentionDays = new();
     private readonly NumericUpDown _numMaxAuditEntries = new();
     private readonly TextBox _txtModelManifestPath = new();
+    private readonly Button _btnBrowseManifest = new();
     private readonly Label _lblModelVerifyStatus = new();
     private readonly CheckBox _chkStartWithWindows = new();
+    private readonly ListView _lvPendingChanges = new();
+    private readonly Label _lblPendingStatus = new();
 
     private readonly ListView _lvAudit = new();
 
@@ -72,6 +79,13 @@ public sealed class MainForm : Form
         _configPath = configPath;
         _auditPath = auditPath;
         _configStore = new JsonConfigStore(configPath);
+
+        var stateDir = Path.GetDirectoryName(_configPath);
+        if (string.IsNullOrWhiteSpace(stateDir))
+            stateDir = AppContext.BaseDirectory;
+        _tamperStateStore = new TamperGuardStateStore(Path.Combine(stateDir, "tamper-guard.json"));
+        _heartbeatStore = new HeartbeatFileStore(Path.Combine(stateDir, "heartbeat.json"));
+
         _captureAdapter = OperatingSystem.IsWindows()
             ? new Win32WindowCaptureAdapter(_windowDiscovery)
             : new WindowsGraphicsCaptureAdapterStub();
@@ -104,8 +118,15 @@ public sealed class MainForm : Form
         };
         _trayIcon.DoubleClick += (_, _) => ShowAndActivate();
 
-        FormClosing += (_, _) =>
+        FormClosing += (_, e) =>
         {
+            var isOsForcedClose = e.CloseReason is CloseReason.WindowsShutDown or CloseReason.TaskManagerClosing;
+            if (!isOsForcedClose && !EnforceTamperGuard(TamperSensitiveAction.ExitApplication, "Exit application"))
+            {
+                e.Cancel = true;
+                return;
+            }
+
             if (_monitoringHost is not null)
             {
                 var host = _monitoringHost;
@@ -130,6 +151,16 @@ public sealed class MainForm : Form
             _currentTrayIcon = null;
         };
 
+        Shown += (_, _) =>
+        {
+            var hasAutoStartArg = Environment.GetCommandLineArgs()
+                .Any(a => string.Equals(a, "--autostart", StringComparison.OrdinalIgnoreCase));
+            if (hasAutoStartArg || EvaluateScheduleActiveNow())
+            {
+                StartMonitoring();
+            }
+        };
+
         LoadConfigSafe();
         ReloadClassifier();
         LoadSettingsControls();
@@ -138,6 +169,74 @@ public sealed class MainForm : Form
         RefreshTargetsList();
         RefreshWindowsList();
         RefreshAuditList();
+        RefreshPendingChangesList();
+    }
+
+    private ScheduleEngine BuildScheduleEngine()
+    {
+        var engine = new ScheduleEngine();
+        engine.SetWindows(_config.ScheduleWindows.Select(w => w.ToDomainWindow()));
+        return engine;
+    }
+
+    private bool EvaluateScheduleActiveNow()
+    {
+        try
+        {
+            return BuildScheduleEngine().Evaluate(DateTimeOffset.UtcNow).IsActive;
+        }
+        catch
+        {
+            // Fail closed if schedule evaluation throws.
+            return true;
+        }
+    }
+
+    private bool IsDetectionSettingsLocked() =>
+        _monitoringHost is { IsRunning: true } || EvaluateScheduleActiveNow();
+
+    private void UpdateSensitivityControlsLockState()
+    {
+        var enabled = !IsDetectionSettingsLocked();
+        _numThreshold.Enabled = enabled;
+        _numConfirmCount.Enabled = enabled;
+        _numGraceMs.Enabled = enabled;
+        _numMaxFrameAgeMs.Enabled = enabled;
+        _numQueueCapacity.Enabled = enabled;
+        _numCpuThreads.Enabled = enabled;
+        _txtModelManifestPath.Enabled = enabled;
+        _btnBrowseManifest.Enabled = enabled;
+    }
+
+    private bool HasDetectionSettingsChanged(AegisUserConfig updated) =>
+        Math.Abs(updated.PositiveThresholdPlaceholder - _config.PositiveThresholdPlaceholder) > 0.0001 ||
+        updated.ConfirmationCountPlaceholder != _config.ConfirmationCountPlaceholder ||
+        updated.GracePeriodMsPlaceholder != _config.GracePeriodMsPlaceholder ||
+        updated.MaxFrameAgeMsPlaceholder != _config.MaxFrameAgeMsPlaceholder ||
+        updated.QueueCapacityPlaceholder != _config.QueueCapacityPlaceholder ||
+        updated.CpuThreadLimitPlaceholder != _config.CpuThreadLimitPlaceholder ||
+        !string.Equals(updated.ModelManifestPath ?? string.Empty, _config.ModelManifestPath ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+    private TamperGuard CreateTamperGuard()
+    {
+        var (isValid, state, _) = _tamperStateStore.Load();
+        var pending = isValid && state is not null ? state.PendingChanges : null;
+        return new TamperGuard(BuildScheduleEngine(), initialPendingChanges: pending);
+    }
+
+    private bool EnforceTamperGuard(TamperSensitiveAction action, string actionLabel)
+    {
+        var guard = CreateTamperGuard();
+        var result = guard.EvaluateAction(action, DateTimeOffset.UtcNow);
+        if (result.Allowed)
+            return true;
+
+        var windowLabel = string.IsNullOrWhiteSpace(result.ActiveWindowId) ? "active" : result.ActiveWindowId;
+        var msg = $"Action blocked during active enforcement window '{windowLabel}': {actionLabel} ({result.ReasonCode}). " +
+                  "Loosening or removal changes can be tracked under Settings -> Pending Cooldown Requests.";
+        AppendSessionLog($"TAMPER-GUARD: {msg}");
+        MessageBox.Show(msg, "Aegis-Windows — Locked During Active Window", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        return false;
     }
 
     private void UpdateTrayBadge(TrayBadgeState state, string text)
@@ -409,7 +508,7 @@ public sealed class MainForm : Form
 
         var header = new Label
         {
-            Text = "Local Wall-Clock Enforcement Windows — Start-Inclusive, End-Exclusive [Start, End). Overnight supported.",
+            Text = "Local Wall-Clock Enforcement Windows — Start-Inclusive, End-Exclusive [Start, End). Optional inclusive dates; overnight supported.",
             Dock = DockStyle.Top,
             Height = 24
         };
@@ -417,14 +516,21 @@ public sealed class MainForm : Form
         _lvWindows.Dock = DockStyle.Fill;
         _lvWindows.View = View.Details;
         _lvWindows.FullRowSelect = true;
-        _lvWindows.Columns.Add("Window ID", 130);
-        _lvWindows.Columns.Add("Start", 70);
-        _lvWindows.Columns.Add("End", 70);
-        _lvWindows.Columns.Add("Days", 260);
-        _lvWindows.Columns.Add("Time Zone", 200);
-        _lvWindows.Columns.Add("Enabled", 70);
+        _lvWindows.Columns.Add("Window ID", 120);
+        _lvWindows.Columns.Add("Start", 60);
+        _lvWindows.Columns.Add("End", 60);
+        _lvWindows.Columns.Add("Date Range", 160);
+        _lvWindows.Columns.Add("Days", 210);
+        _lvWindows.Columns.Add("Time Zone", 160);
+        _lvWindows.Columns.Add("Enabled", 60);
 
-        var editor = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 100, Padding = new Padding(0, 8, 0, 0) };
+        var editor = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom,
+            AutoSize = true,
+            WrapContents = true,
+            Padding = new Padding(0, 8, 0, 0)
+        };
         editor.Controls.Add(new Label { Text = "ID:", AutoSize = true, Padding = new Padding(0, 6, 0, 0) });
         _txtWindowId.Width = 90;
         _txtWindowId.Text = "workday";
@@ -445,7 +551,26 @@ public sealed class MainForm : Form
         _txtTimeZone.Text = TimeZoneInfo.Local.Id;
         editor.Controls.Add(_txtTimeZone);
 
-        var daysPanel = new FlowLayoutPanel { Width = 860, Height = 28 };
+        var datePanel = new FlowLayoutPanel { AutoSize = true, WrapContents = true, Padding = new Padding(0, 4, 0, 0) };
+        _dtpStartDate.Format = DateTimePickerFormat.Custom;
+        _dtpStartDate.CustomFormat = "yyyy-MM-dd";
+        _dtpStartDate.ShowCheckBox = true;
+        _dtpStartDate.Checked = false;
+        _dtpStartDate.Width = 120;
+
+        _dtpEndDate.Format = DateTimePickerFormat.Custom;
+        _dtpEndDate.CustomFormat = "yyyy-MM-dd";
+        _dtpEndDate.ShowCheckBox = true;
+        _dtpEndDate.Checked = false;
+        _dtpEndDate.Width = 120;
+
+        datePanel.Controls.Add(new Label { Text = "Start Date (optional):", AutoSize = true, Padding = new Padding(0, 5, 0, 0) });
+        datePanel.Controls.Add(_dtpStartDate);
+        datePanel.Controls.Add(new Label { Text = "End Date (optional):", AutoSize = true, Padding = new Padding(10, 5, 0, 0) });
+        datePanel.Controls.Add(_dtpEndDate);
+        editor.Controls.Add(datePanel);
+
+        var daysPanel = new FlowLayoutPanel { Width = 780, Height = 28 };
         foreach (DayOfWeek day in Enum.GetValues<DayOfWeek>())
         {
             var cb = new CheckBox
@@ -475,8 +600,16 @@ public sealed class MainForm : Form
 
     private TabPage BuildSettingsTab()
     {
-        var page = new TabPage("Settings");
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14), ColumnCount = 2, RowCount = 13 };
+        var page = new TabPage("Settings") { AutoScroll = true };
+        var layout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = new Padding(14),
+            ColumnCount = 2,
+            RowCount = 14
+        };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 290));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
@@ -536,10 +669,11 @@ public sealed class MainForm : Form
 
         var manifestPanel = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight };
         _txtModelManifestPath.Width = 340;
-        var btnBrowseManifest = new Button { Text = "Browse...", AutoSize = true };
-        btnBrowseManifest.Click += (_, _) => BrowseModelManifest();
+        _btnBrowseManifest.Text = "Browse...";
+        _btnBrowseManifest.AutoSize = true;
+        _btnBrowseManifest.Click += (_, _) => BrowseModelManifest();
         manifestPanel.Controls.Add(_txtModelManifestPath);
-        manifestPanel.Controls.Add(btnBrowseManifest);
+        manifestPanel.Controls.Add(_btnBrowseManifest);
         layout.Controls.Add(new Label { Text = "Override Model Manifest (.json):", AutoSize = true, Anchor = AnchorStyles.Left, Padding = new Padding(0, 6, 0, 6) }, 0, 9);
         layout.Controls.Add(manifestPanel, 1, 9);
 
@@ -556,8 +690,152 @@ public sealed class MainForm : Form
         btnSave.Click += (_, _) => SaveSettings();
         layout.Controls.Add(btnSave, 1, 12);
 
+        var pendingGroup = new GroupBox
+        {
+            Text = "Pending Cooldown Requests (Metadata Only)",
+            Dock = DockStyle.Top,
+            Height = 190,
+            Padding = new Padding(8),
+            Margin = new Padding(0, 12, 0, 0)
+        };
+
+        _lvPendingChanges.Dock = DockStyle.Fill;
+        _lvPendingChanges.View = View.Details;
+        _lvPendingChanges.FullRowSelect = true;
+        _lvPendingChanges.MultiSelect = false;
+        _lvPendingChanges.Columns.Add("Request ID", 100);
+        _lvPendingChanges.Columns.Add("Action", 130);
+        _lvPendingChanges.Columns.Add("Target ID", 110);
+        _lvPendingChanges.Columns.Add("Requested (UTC)", 145);
+        _lvPendingChanges.Columns.Add("Eligible (UTC)", 145);
+        _lvPendingChanges.Columns.Add("Status", 75);
+
+        _lblPendingStatus.AutoSize = true;
+        _lblPendingStatus.Padding = new Padding(8, 6, 0, 0);
+        _lblPendingStatus.ForeColor = Color.DimGray;
+
+        var pendingControls = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom,
+            AutoSize = true,
+            WrapContents = true,
+            Padding = new Padding(0, 6, 0, 0)
+        };
+
+        var btnRefreshPending = new Button { Text = "Refresh Pending", AutoSize = true };
+        btnRefreshPending.Click += (_, _) => RefreshPendingChangesList();
+
+        var btnCancelPending = new Button { Text = "Cancel Selected", AutoSize = true };
+        btnCancelPending.Click += (_, _) => CancelSelectedPendingChange();
+
+        var btnApplyPending = new Button { Text = "Apply Ready Change", AutoSize = true };
+        btnApplyPending.Click += (_, _) => ApplySelectedPendingChange();
+
+        pendingControls.Controls.Add(btnRefreshPending);
+        pendingControls.Controls.Add(btnCancelPending);
+        pendingControls.Controls.Add(btnApplyPending);
+        pendingControls.Controls.Add(_lblPendingStatus);
+
+        pendingGroup.Controls.Add(_lvPendingChanges);
+        pendingGroup.Controls.Add(pendingControls);
+
+        layout.Controls.Add(pendingGroup, 0, 13);
+        layout.SetColumnSpan(pendingGroup, 2);
+
         page.Controls.Add(layout);
         return page;
+    }
+
+    private void RefreshPendingChangesList()
+    {
+        _lvPendingChanges.Items.Clear();
+
+        var (isValid, state, reasonCode) = _tamperStateStore.Load();
+        if (!isValid || state is null)
+        {
+            _lblPendingStatus.Text = $"State unavailable ({reasonCode})";
+            _lblPendingStatus.ForeColor = Color.DarkRed;
+            return;
+        }
+
+        var nowUtc = DateTimeOffset.UtcNow;
+        var ordered = state.PendingChanges
+            .OrderBy(p => p.AppliesAtUtc)
+            .ThenBy(p => p.RequestedAtUtc)
+            .ToList();
+
+        foreach (var pending in ordered)
+        {
+            var isReady = nowUtc >= pending.AppliesAtUtc;
+            var shortId = pending.ChangeId.ToString("N")[..8];
+            var item = new ListViewItem(shortId) { Tag = pending };
+            item.SubItems.Add(pending.Action.ToString());
+            item.SubItems.Add(pending.TargetId ?? "-");
+            item.SubItems.Add(pending.RequestedAtUtc.ToString("yyyy-MM-dd HH:mm"));
+            item.SubItems.Add(pending.AppliesAtUtc.ToString("yyyy-MM-dd HH:mm"));
+            item.SubItems.Add(isReady ? "Ready" : "Waiting");
+            _lvPendingChanges.Items.Add(item);
+        }
+
+        _lblPendingStatus.Text = ordered.Count == 0
+            ? "No pending cooldown requests."
+            : $"{ordered.Count} pending request(s).";
+        _lblPendingStatus.ForeColor = Color.DimGray;
+    }
+
+    private void CancelSelectedPendingChange()
+    {
+        if (_lvPendingChanges.SelectedItems.Count == 0 ||
+            _lvPendingChanges.SelectedItems[0].Tag is not PendingPolicyChange selected)
+        {
+            MessageBox.Show("Select a pending cooldown request first.", "Pending Cooldown Requests", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var nowUtc = DateTimeOffset.UtcNow;
+        var guard = CreateTamperGuard();
+        if (!guard.CancelPendingChange(selected.ChangeId))
+        {
+            RefreshPendingChangesList();
+            MessageBox.Show("Selected request was not found in persisted state.", "Pending Cooldown Requests", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        _tamperStateStore.Save(guard.SnapshotState(nowUtc));
+        AppendSessionLog($"TAMPER-GUARD: Cancelled pending cooldown request {selected.ChangeId:N} ({selected.Action}).");
+        RefreshPendingChangesList();
+    }
+
+    private void ApplySelectedPendingChange()
+    {
+        if (_lvPendingChanges.SelectedItems.Count == 0 ||
+            _lvPendingChanges.SelectedItems[0].Tag is not PendingPolicyChange selected)
+        {
+            MessageBox.Show("Select a pending cooldown request first.", "Pending Cooldown Requests", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var nowUtc = DateTimeOffset.UtcNow;
+        var guard = CreateTamperGuard();
+        var result = guard.TryApplyPendingChange(selected.ChangeId, nowUtc);
+        if (!result.Allowed)
+        {
+            var remainingText = result.RemainingCooldown is { } remaining && remaining > TimeSpan.Zero
+                ? $" Remaining cooldown: {remaining.TotalMinutes:F0} min."
+                : string.Empty;
+            var msg = $"Cannot apply pending change ({selected.Action}): {result.ReasonCode}.{remainingText}";
+            AppendSessionLog($"TAMPER-GUARD: {msg}");
+            MessageBox.Show(msg, "Pending Cooldown Requests", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            RefreshPendingChangesList();
+            return;
+        }
+
+        _tamperStateStore.Save(guard.SnapshotState(nowUtc));
+        var appliedMsg = $"Cooldown elapsed and pending request cleared: {selected.Action}" +
+                         (string.IsNullOrWhiteSpace(selected.TargetId) ? "." : $" (target: {selected.TargetId}).");
+        AppendSessionLog($"TAMPER-GUARD: {appliedMsg} ({result.ReasonCode})");
+        RefreshPendingChangesList();
+        MessageBox.Show(appliedMsg, "Pending Cooldown Requests", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     private static void AddSettingRow(TableLayoutPanel table, int row, string labelText, Control input)
@@ -627,6 +905,7 @@ public sealed class MainForm : Form
         _numMaxAuditEntries.Value = Math.Clamp(_config.AuditMaxEntriesPlaceholder, (int)_numMaxAuditEntries.Minimum, (int)_numMaxAuditEntries.Maximum);
         _txtModelManifestPath.Text = _config.ModelManifestPath ?? string.Empty;
         _chkStartWithWindows.Checked = _config.StartWithWindows;
+        UpdateSensitivityControlsLockState();
     }
 
     private void SaveSettings()
@@ -646,6 +925,22 @@ public sealed class MainForm : Form
             StartWithWindows = _chkStartWithWindows.Checked
         };
 
+        var detectionChanged = HasDetectionSettingsChanged(updated);
+        if (detectionChanged && IsDetectionSettingsLocked())
+        {
+            if (!EnforceTamperGuard(TamperSensitiveAction.DisableProtection, "Change detection sensitivity / model settings"))
+            {
+                LoadSettingsControls();
+                return;
+            }
+
+            var msg = "Detection sensitivity and model settings cannot be changed while monitoring is active.";
+            AppendSessionLog($"TAMPER-GUARD: {msg}");
+            MessageBox.Show(msg, "Aegis-Windows — Sensitivity Locked", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            LoadSettingsControls();
+            return;
+        }
+
         var error = JsonConfigStore.Validate(updated);
         if (error is not null)
         {
@@ -655,7 +950,8 @@ public sealed class MainForm : Form
 
         _configStore.Save(updated);
         _config = updated;
-        ReloadClassifier();
+        if (detectionChanged)
+            ReloadClassifier();
 
         if (_startupHelper.IsSupported)
         {
@@ -664,7 +960,11 @@ public sealed class MainForm : Form
         }
 
         RefreshStatus();
-        MessageBox.Show("Settings saved and model verification updated.", "Aegis-Windows", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        MessageBox.Show(
+            detectionChanged ? "Settings saved and model verification updated." : "Settings saved.",
+            "Aegis-Windows",
+            MessageBoxButtons.OK,
+            MessageBoxIcon.Information);
     }
 
     private TabPage BuildAuditTab()
@@ -706,8 +1006,7 @@ public sealed class MainForm : Form
 
     private SessionAgentOrchestrator CreateOrchestrator()
     {
-        var schedule = new ScheduleEngine();
-        schedule.SetWindows(_config.ScheduleWindows.Select(w => w.ToDomainWindow()));
+        var schedule = BuildScheduleEngine();
 
         var registry = new TargetRegistry();
         foreach (var t in _config.Targets)
@@ -734,9 +1033,25 @@ public sealed class MainForm : Form
             CreateOrchestrator(),
             _processEnumerator,
             MonitoringHost.DefaultIdleCadence,
-            elevatedCadence: MonitoringHost.DefaultElevatedCadence);
+            elevatedCadence: MonitoringHost.DefaultElevatedCadence,
+            heartbeatStore: _heartbeatStore,
+            isScheduleActive: EvaluateScheduleActiveNow);
         _monitoringHost.SnapshotUpdated += OnMonitoringSnapshot;
         _monitoringHost.Start();
+
+        try
+        {
+            _heartbeatStore.Write(new AgentHeartbeat(
+                ProcessId: Environment.ProcessId,
+                LastHeartbeatUtc: DateTimeOffset.UtcNow,
+                ScheduleActive: EvaluateScheduleActiveNow(),
+                ActiveWindowId: null,
+                Version: "lite"));
+        }
+        catch
+        {
+            // Best-effort initial heartbeat; MonitoringHost continues refreshing every tick.
+        }
 
         _btnStart.Enabled = false;
         _btnPause.Enabled = true;
@@ -745,10 +1060,14 @@ public sealed class MainForm : Form
         var label = _classifier.IsModelReady ? "Active" : "Active (Fail-Closed)";
         _lblMonitoringState.Text = $"Monitoring Loop: {label}";
         UpdateTrayBadge(state, $"Aegis-Windows ({label})");
+        UpdateSensitivityControlsLockState();
     }
 
     private async Task PauseMonitoringAsync()
     {
+        if (!EnforceTamperGuard(TamperSensitiveAction.PauseMonitoring, "Pause monitoring"))
+            return;
+
         if (_monitoringHost is not null)
         {
             await _monitoringHost.StopAsync();
@@ -759,6 +1078,7 @@ public sealed class MainForm : Form
         _btnPause.Enabled = false;
         _lblMonitoringState.Text = "Monitoring Loop: Inactive";
         UpdateTrayBadge(TrayBadgeState.Inactive, "Aegis-Windows (Inactive — Fail-Closed)");
+        UpdateSensitivityControlsLockState();
     }
 
     private void OnMonitoringSnapshot(MonitoringSnapshot snapshot)
@@ -799,15 +1119,14 @@ public sealed class MainForm : Form
 
     private void RefreshStatus()
     {
-        var engine = new ScheduleEngine();
-        engine.SetWindows(_config.ScheduleWindows.Select(w => w.ToDomainWindow()));
-        var eval = engine.Evaluate(DateTimeOffset.UtcNow);
+        var eval = BuildScheduleEngine().Evaluate(DateTimeOffset.UtcNow);
 
         var captureName = _captureAdapter.GetType().Name;
         _lblScheduleState.Text = $"Schedule Active: {(eval.IsActive ? "YES" : "NO")} ({eval.ReasonCode}) — Window: {eval.ActiveWindowId ?? "none"}";
         _lblCaptureState.Text = $"Capture Adapter: {captureName} (Whole-desktop fallback: {_captureAdapter.AllowWholeDesktopFallback})";
         _lblModelState.Text = $"ONNX Model Ready: {_classifier.IsModelReady} ({_classifier.StatusReason})";
         _lblCounts.Text = $"Targets: {_config.Targets.Count} | Schedule Windows: {_config.ScheduleWindows.Count} | Config: {_configPath}";
+        UpdateSensitivityControlsLockState();
     }
 
     private void RefreshTargetsSource()
@@ -953,6 +1272,9 @@ public sealed class MainForm : Form
         if (_lvTargets.SelectedItems.Count == 0 || _lvTargets.SelectedItems[0].Tag is not TargetPolicy target)
             return;
 
+        if (!EnforceTamperGuard(TamperSensitiveAction.RemoveTarget, $"Remove target '{target.PolicyId}'"))
+            return;
+
         _config = _configStore.RemoveTarget(_config, target.PolicyId);
         RefreshTargetsList();
         RefreshStatus();
@@ -963,9 +1285,18 @@ public sealed class MainForm : Form
         _lvWindows.Items.Clear();
         foreach (var w in _config.ScheduleWindows)
         {
+            var dateRange = (w.StartDate, w.EndDate) switch
+            {
+                (null or "", null or "") => "Always",
+                (var s, null or "") => $"From {s}",
+                (null or "", var e) => $"Until {e}",
+                (var s, var e) => $"{s} to {e}"
+            };
+
             var item = new ListViewItem(w.WindowId) { Tag = w };
             item.SubItems.Add(w.StartLocal);
             item.SubItems.Add(w.EndLocal);
+            item.SubItems.Add(dateRange);
             item.SubItems.Add(string.Join(", ", w.DaysOfWeek.Select(d => d.ToString()[..3])));
             item.SubItems.Add(w.TimeZoneId);
             item.SubItems.Add(w.Enabled ? "Yes" : "No");
@@ -976,17 +1307,36 @@ public sealed class MainForm : Form
     private void AddWindow()
     {
         var days = _dayCheckboxes.Where(kv => kv.Value.Checked).Select(kv => kv.Key).ToList();
+        var startDate = _dtpStartDate.Checked ? DateOnly.FromDateTime(_dtpStartDate.Value).ToString("yyyy-MM-dd") : null;
+        var endDate = _dtpEndDate.Checked ? DateOnly.FromDateTime(_dtpEndDate.Value).ToString("yyyy-MM-dd") : null;
+
         var window = new ScheduleWindowConfig(
             _txtWindowId.Text.Trim(),
             _txtStart.Text.Trim(),
             _txtEnd.Text.Trim(),
             days,
             string.IsNullOrWhiteSpace(_txtTimeZone.Text) ? TimeZoneInfo.Local.Id : _txtTimeZone.Text.Trim(),
-            Enabled: true);
+            Enabled: true,
+            StartDate: startDate,
+            EndDate: endDate);
 
         try
         {
             _ = window.ToDomainWindow();
+
+            var currentDomain = _config.ScheduleWindows.Select(w => w.ToDomainWindow()).ToList();
+            var proposedDomain = _config.ScheduleWindows
+                .Where(w => !string.Equals(w.WindowId, window.WindowId, StringComparison.OrdinalIgnoreCase))
+                .Append(window)
+                .Select(w => w.ToDomainWindow())
+                .ToList();
+
+            if (TamperGuard.IsScheduleLoosening(currentDomain, proposedDomain) &&
+                !EnforceTamperGuard(TamperSensitiveAction.LoosenSchedule, $"Loosen schedule window '{window.WindowId}'"))
+            {
+                return;
+            }
+
             _config = _configStore.AddOrUpdateWindow(_config, window);
             RefreshWindowsList();
             RefreshStatus();
@@ -1000,6 +1350,9 @@ public sealed class MainForm : Form
     private void RemoveSelectedWindow()
     {
         if (_lvWindows.SelectedItems.Count == 0 || _lvWindows.SelectedItems[0].Tag is not ScheduleWindowConfig window)
+            return;
+
+        if (!EnforceTamperGuard(TamperSensitiveAction.LoosenSchedule, $"Remove schedule window '{window.WindowId}'"))
             return;
 
         _config = _configStore.RemoveWindow(_config, window.WindowId);

@@ -30,6 +30,17 @@ public sealed class Win32WindowCaptureAdapter : IWindowCaptureAdapter
     public const double DefaultUnchangedMaxMad = 2.0;
     public const int DefaultUnchangedMaxDiff = 10;
 
+    // Motion ROI grid (32x18 = 576 bytes, strictly numeric/in-memory, zero persistence).
+    public const int MotionGridWidth = 32;
+    public const int MotionGridHeight = 18;
+    public const int MotionGridLength = MotionGridWidth * MotionGridHeight;
+    public const int DefaultMotionCellDiffThreshold = 12;
+    public const double MinMotionAreaFraction = 0.05;
+    public const double MaxMotionAreaFraction = 0.75;
+    public const int MinMotionRoiDimension = 64;
+    public const int MotionRoiPaddingCells = 1;
+    public const int PeriodicFullScanInterval = 4;
+
     private const uint PwRenderFullContent = 0x00000002;
     private const uint DibRgbColors = 0;
 
@@ -107,7 +118,7 @@ public sealed class Win32WindowCaptureAdapter : IWindowCaptureAdapter
         IntPtr hbmp,
         uint uStartScan,
         uint cScanLines,
-        [Out] byte[] lpvBits,
+        byte[] lpvBits,
         ref BITMAPINFO lpbi,
         uint uUsage);
 
@@ -126,21 +137,36 @@ public sealed class Win32WindowCaptureAdapter : IWindowCaptureAdapter
     /// Computes a tiny 16x16 sampled grayscale byte signature strictly in memory.
     /// Used only to skip redundant ONNX inference for unchanged frames and never persisted to disk.
     /// </summary>
-    public static byte[] ComputeGrayscaleSignature(ReadOnlySpan<byte> bgraPixels, int width, int height)
-    {
-        var signature = new byte[SignatureLength];
-        if (width <= 0 || height <= 0 || bgraPixels.Length < width * height * 4)
-            return signature;
+    public static byte[] ComputeGrayscaleSignature(ReadOnlySpan<byte> bgraPixels, int width, int height) =>
+        ComputeGrayscaleGrid(bgraPixels, width, height, SignatureGridSize, SignatureGridSize);
 
-        for (var gy = 0; gy < SignatureGridSize; gy++)
+    /// <summary>
+    /// Computes a tiny 32x18 sampled grayscale grid (576 bytes) strictly in memory for Motion ROI detection.
+    /// Cleared from cache on Stop/ClearFrameCache/Dispose and never persisted to disk.
+    /// </summary>
+    public static byte[] ComputeMotionGrid(ReadOnlySpan<byte> bgraPixels, int width, int height) =>
+        ComputeGrayscaleGrid(bgraPixels, width, height, MotionGridWidth, MotionGridHeight);
+
+    private static byte[] ComputeGrayscaleGrid(
+        ReadOnlySpan<byte> bgraPixels,
+        int width,
+        int height,
+        int gridWidth,
+        int gridHeight)
+    {
+        var grid = new byte[gridWidth * gridHeight];
+        if (width <= 0 || height <= 0 || bgraPixels.Length < width * height * 4)
+            return grid;
+
+        for (var gy = 0; gy < gridHeight; gy++)
         {
-            var srcY = (int)(((gy + 0.5) * height) / SignatureGridSize);
+            var srcY = (int)(((gy + 0.5) * height) / gridHeight);
             if (srcY >= height) srcY = height - 1;
             var rowOffset = srcY * width * 4;
 
-            for (var gx = 0; gx < SignatureGridSize; gx++)
+            for (var gx = 0; gx < gridWidth; gx++)
             {
-                var srcX = (int)(((gx + 0.5) * width) / SignatureGridSize);
+                var srcX = (int)(((gx + 0.5) * width) / gridWidth);
                 if (srcX >= width) srcX = width - 1;
 
                 var idx = rowOffset + srcX * 4;
@@ -148,11 +174,11 @@ public sealed class Win32WindowCaptureAdapter : IWindowCaptureAdapter
                 var g = bgraPixels[idx + 1];
                 var r = bgraPixels[idx + 2];
                 var luma = (int)Math.Round(0.299 * r + 0.587 * g + 0.114 * b);
-                signature[gy * SignatureGridSize + gx] = (byte)Math.Clamp(luma, 0, 255);
+                grid[gy * gridWidth + gx] = (byte)Math.Clamp(luma, 0, 255);
             }
         }
 
-        return signature;
+        return grid;
     }
 
     /// <summary>
@@ -179,6 +205,86 @@ public sealed class Win32WindowCaptureAdapter : IWindowCaptureAdapter
 
         var meanAbsDiff = (double)sumAbsDiff / previous.Length;
         return meanAbsDiff < maxMeanAbsDiff && maxDiff < maxSingleDiff;
+    }
+
+    /// <summary>
+    /// Compares the previous and current 32x18 grayscale grids to isolate a changing region-of-interest
+    /// with ~1 cell of padding. Returns true when the padded ROI covers 5%..75% of the frame and is at least
+    /// 64x64 px; otherwise returns false so callers fall back to Uniform Border Auto-Crop / full frame.
+    /// </summary>
+    public static bool TryComputeMotionRoi(
+        ReadOnlySpan<byte> previousGrid,
+        ReadOnlySpan<byte> currentGrid,
+        int frameWidth,
+        int frameHeight,
+        out CropRect roi,
+        int gridWidth = MotionGridWidth,
+        int gridHeight = MotionGridHeight,
+        int cellDiffThreshold = DefaultMotionCellDiffThreshold,
+        int paddingCells = MotionRoiPaddingCells)
+    {
+        roi = default;
+        var expectedLength = gridWidth * gridHeight;
+        if (frameWidth < MinMotionRoiDimension ||
+            frameHeight < MinMotionRoiDimension ||
+            previousGrid.Length != expectedLength ||
+            currentGrid.Length != expectedLength)
+        {
+            return false;
+        }
+
+        var minGx = gridWidth;
+        var maxGx = -1;
+        var minGy = gridHeight;
+        var maxGy = -1;
+
+        for (var gy = 0; gy < gridHeight; gy++)
+        {
+            var rowOffset = gy * gridWidth;
+            for (var gx = 0; gx < gridWidth; gx++)
+            {
+                var idx = rowOffset + gx;
+                if (Math.Abs(currentGrid[idx] - previousGrid[idx]) > cellDiffThreshold)
+                {
+                    if (gx < minGx) minGx = gx;
+                    if (gx > maxGx) maxGx = gx;
+                    if (gy < minGy) minGy = gy;
+                    if (gy > maxGy) maxGy = gy;
+                }
+            }
+        }
+
+        if (maxGx < 0 || maxGy < 0)
+            return false; // Static frame (no changed cells).
+
+        var pad = Math.Max(0, paddingCells);
+        var x0Cell = Math.Max(0, minGx - pad);
+        var y0Cell = Math.Max(0, minGy - pad);
+        var x1Cell = Math.Min(gridWidth - 1, maxGx + pad);
+        var y1Cell = Math.Min(gridHeight - 1, maxGy + pad);
+
+        var pxX0 = (int)Math.Floor((double)x0Cell * frameWidth / gridWidth);
+        var pxY0 = (int)Math.Floor((double)y0Cell * frameHeight / gridHeight);
+        var pxX1 = (int)Math.Ceiling((double)(x1Cell + 1) * frameWidth / gridWidth);
+        var pxY1 = (int)Math.Ceiling((double)(y1Cell + 1) * frameHeight / gridHeight);
+
+        pxX0 = Math.Clamp(pxX0, 0, frameWidth - 1);
+        pxY0 = Math.Clamp(pxY0, 0, frameHeight - 1);
+        pxX1 = Math.Clamp(pxX1, pxX0 + 1, frameWidth);
+        pxY1 = Math.Clamp(pxY1, pxY0 + 1, frameHeight);
+
+        var roiW = pxX1 - pxX0;
+        var roiH = pxY1 - pxY0;
+        if (roiW < MinMotionRoiDimension || roiH < MinMotionRoiDimension)
+            return false;
+
+        var totalArea = (double)frameWidth * frameHeight;
+        var roiAreaFraction = ((double)roiW * roiH) / totalArea;
+        if (roiAreaFraction < MinMotionAreaFraction || roiAreaFraction > MaxMotionAreaFraction)
+            return false;
+
+        roi = new CropRect(pxX0, pxY0, roiW, roiH);
+        return true;
     }
 
     /// <summary>
