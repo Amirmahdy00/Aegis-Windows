@@ -67,7 +67,9 @@ public sealed class MainForm : Form
     private readonly ListView _lvPendingChanges = new();
     private readonly Label _lblPendingStatus = new();
 
-    private readonly ListView _lvAudit = new();
+    private readonly TabControl _tabs = new() { Dock = DockStyle.Fill };
+    private TabPage? _statusTab;
+    private bool _sessionLogDirty;
 
     private AegisUserConfig _config = AegisUserConfig.CreateConservativeDefaults();
     private IReadOnlyList<ProcessInstanceId> _lastRunning = Array.Empty<ProcessInstanceId>();
@@ -96,13 +98,25 @@ public sealed class MainForm : Form
         MinimumSize = new Size(820, 560);
         StartPosition = FormStartPosition.CenterScreen;
 
-        var tabs = new TabControl { Dock = DockStyle.Fill };
-        tabs.TabPages.Add(BuildStatusTab());
-        tabs.TabPages.Add(BuildTargetsTab());
-        tabs.TabPages.Add(BuildScheduleTab());
-        tabs.TabPages.Add(BuildSettingsTab());
-        tabs.TabPages.Add(BuildAuditTab());
-        Controls.Add(tabs);
+        _statusTab = BuildStatusTab();
+        _tabs.TabPages.Add(_statusTab);
+        _tabs.TabPages.Add(BuildTargetsTab());
+        _tabs.TabPages.Add(BuildScheduleTab());
+        _tabs.TabPages.Add(BuildSettingsTab());
+        _tabs.SelectedIndexChanged += (_, _) =>
+        {
+            if (_tabs.SelectedTab == _statusTab)
+            {
+                RenderSessionLogIfDirty();
+            }
+            else if (_txtRunOutput.TextLength > 0)
+            {
+                // Release rendered TextBox buffer when leaving the tab to keep memory light.
+                _txtRunOutput.Clear();
+                _sessionLogDirty = _sessionLogEntries.Count > 0;
+            }
+        };
+        Controls.Add(_tabs);
 
         var trayMenu = new ContextMenuStrip();
         trayMenu.Items.Add("Open Aegis-Windows", null, (_, _) => ShowAndActivate());
@@ -168,7 +182,6 @@ public sealed class MainForm : Form
         RefreshTargetsSource();
         RefreshTargetsList();
         RefreshWindowsList();
-        RefreshAuditList();
         RefreshPendingChangesList();
     }
 
@@ -258,7 +271,22 @@ public sealed class MainForm : Form
         while (_sessionLogEntries.Count > MaxSessionLogEntries)
             _sessionLogEntries.RemoveLast();
 
-        _txtRunOutput.Text = string.Join("\r\n------------------------------------------------------------\r\n", _sessionLogEntries);
+        _sessionLogDirty = true;
+        if (Visible && WindowState != FormWindowState.Minimized && _tabs.SelectedTab == _statusTab)
+        {
+            RenderSessionLogIfDirty();
+        }
+    }
+
+    private void RenderSessionLogIfDirty(bool force = false)
+    {
+        if (!force && !_sessionLogDirty)
+            return;
+
+        _txtRunOutput.Text = _sessionLogEntries.Count == 0
+            ? string.Empty
+            : string.Join("\r\n------------------------------------------------------------\r\n", _sessionLogEntries);
+        _sessionLogDirty = false;
     }
 
     private string? ResolveEffectiveManifestPath()
@@ -355,11 +383,14 @@ public sealed class MainForm : Form
         var btnRun = new Button { Text = "Run Single Check", AutoSize = true };
         btnRun.Click += async (_, _) => await RunSingleCheckAsync();
 
+        var btnRefreshLog = new Button { Text = "Refresh Log", AutoSize = true };
+        btnRefreshLog.Click += (_, _) => RenderSessionLogIfDirty(force: true);
+
         var btnCopyLog = new Button { Text = "Copy Log", AutoSize = true };
         btnCopyLog.Click += (_, _) =>
         {
-            if (!string.IsNullOrEmpty(_txtRunOutput.Text))
-                Clipboard.SetText(_txtRunOutput.Text);
+            if (_sessionLogEntries.Count > 0)
+                Clipboard.SetText(string.Join("\r\n------------------------------------------------------------\r\n", _sessionLogEntries));
         };
 
         var btnClearLog = new Button { Text = "Clear Log", AutoSize = true };
@@ -367,12 +398,14 @@ public sealed class MainForm : Form
         {
             _sessionLogEntries.Clear();
             _txtRunOutput.Clear();
+            _sessionLogDirty = false;
         };
 
         btnPanel.Controls.Add(_btnStart);
         btnPanel.Controls.Add(_btnPause);
         btnPanel.Controls.Add(btnRefresh);
         btnPanel.Controls.Add(btnRun);
+        btnPanel.Controls.Add(btnRefreshLog);
         btnPanel.Controls.Add(btnCopyLog);
         btnPanel.Controls.Add(btnClearLog);
 
@@ -967,43 +1000,6 @@ public sealed class MainForm : Form
             MessageBoxIcon.Information);
     }
 
-    private TabPage BuildAuditTab()
-    {
-        var page = new TabPage("Audit & Privacy");
-        var layout = new Panel { Dock = DockStyle.Fill, Padding = new Padding(10) };
-
-        var privacyNote = new Label
-        {
-            Text = "Metadata-Only Audit Store: Zero frames, screenshots, window titles, URLs, thumbnails, or embeddings are stored.",
-            Dock = DockStyle.Top,
-            Height = 24,
-            ForeColor = Color.DarkGreen
-        };
-
-        _lvAudit.Dock = DockStyle.Fill;
-        _lvAudit.View = View.Details;
-        _lvAudit.FullRowSelect = true;
-        _lvAudit.Columns.Add("Timestamp (UTC)", 190);
-        _lvAudit.Columns.Add("Event Type", 190);
-        _lvAudit.Columns.Add("Reason Code", 250);
-        _lvAudit.Columns.Add("Policy", 110);
-        _lvAudit.Columns.Add("PID", 70);
-
-        var controls = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 36, Padding = new Padding(0, 6, 0, 0) };
-        var btnRefreshAudit = new Button { Text = "Refresh Audit", AutoSize = true };
-        btnRefreshAudit.Click += (_, _) => RefreshAuditList();
-        var btnPrune = new Button { Text = "Prune Old Records", AutoSize = true };
-        btnPrune.Click += (_, _) => PruneAudit();
-        controls.Controls.Add(btnRefreshAudit);
-        controls.Controls.Add(btnPrune);
-
-        layout.Controls.Add(_lvAudit);
-        layout.Controls.Add(controls);
-        layout.Controls.Add(privacyNote);
-        page.Controls.Add(layout);
-        return page;
-    }
-
     private SessionAgentOrchestrator CreateOrchestrator()
     {
         var schedule = BuildScheduleEngine();
@@ -1108,7 +1104,6 @@ public sealed class MainForm : Form
                 }
 
                 RefreshStatus();
-                RefreshAuditList();
             });
         }
         catch (ObjectDisposedException)
@@ -1363,27 +1358,6 @@ public sealed class MainForm : Form
     private JsonLinesAuditStore CreateAuditStore() =>
         new(_auditPath, new AuditStoreOptions(TimeSpan.FromDays(_config.AuditRetentionDaysPlaceholder), _config.AuditMaxEntriesPlaceholder));
 
-    private void RefreshAuditList()
-    {
-        _lvAudit.Items.Clear();
-        foreach (var e in CreateAuditStore().ReadAll().OrderByDescending(x => x.TimestampUtc).Take(500))
-        {
-            var item = new ListViewItem(e.TimestampUtc.ToString("O"));
-            item.SubItems.Add(e.EventType.ToString());
-            item.SubItems.Add(e.ReasonCode);
-            item.SubItems.Add(e.PolicyId ?? "-");
-            item.SubItems.Add(e.ProcessId?.ToString() ?? "-");
-            _lvAudit.Items.Add(item);
-        }
-    }
-
-    private void PruneAudit()
-    {
-        var removed = CreateAuditStore().Prune(DateTimeOffset.UtcNow);
-        RefreshAuditList();
-        MessageBox.Show($"Pruned {removed} expired or excess metadata audit record(s).", "Audit Pruned", MessageBoxButtons.OK, MessageBoxIcon.Information);
-    }
-
     private async Task RunSingleCheckAsync()
     {
         var nowUtc = DateTimeOffset.UtcNow;
@@ -1413,7 +1387,6 @@ public sealed class MainForm : Form
         AppendSessionLog(FormatCheckOutput("Check completed at", nowUtc, last, orchestrator.CurrentHealth, orchestrator.LastTelemetry));
 
         RefreshStatus();
-        RefreshAuditList();
     }
 
     private static string FormatCheckOutput(
