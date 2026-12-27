@@ -1076,7 +1076,7 @@ public sealed class MainForm : Form
         if (_startupHelper.IsSupported)
         {
             var exePath = Environment.ProcessPath ?? Application.ExecutablePath;
-            _startupHelper.SetEnabled(StartupRegistrationHelper.DefaultEntryName, exePath, updated.StartWithWindows);
+            _startupHelper.SetEnabled(StartupRegistrationHelper.DefaultEntryName, exePath, updated.StartWithWindows, "--autostart");
         }
 
         RefreshStatus();
