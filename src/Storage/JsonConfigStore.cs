@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Aegis.SharedContracts;
@@ -49,9 +50,9 @@ public sealed record ScheduleWindowConfig(
 {
     public ScheduleWindow ToDomainWindow()
     {
-        if (!TimeOnly.TryParseExact(StartLocal, "HH:mm", out var start))
+        if (!TimeOnly.TryParseExact(StartLocal, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var start))
             throw new FormatException($"Invalid StartLocal '{StartLocal}'. Expected HH:mm.");
-        if (!TimeOnly.TryParseExact(EndLocal, "HH:mm", out var end))
+        if (!TimeOnly.TryParseExact(EndLocal, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var end))
             throw new FormatException($"Invalid EndLocal '{EndLocal}'. Expected HH:mm.");
         if (start == end)
             throw new ArgumentException($"ScheduleWindow '{WindowId}' StartLocal and EndLocal cannot be equal.");
@@ -59,7 +60,7 @@ public sealed record ScheduleWindowConfig(
         DateOnly? startDate = null;
         if (!string.IsNullOrWhiteSpace(StartDate))
         {
-            if (!DateOnly.TryParseExact(StartDate.Trim(), "yyyy-MM-dd", out var parsedStartDate))
+            if (!DateOnly.TryParseExact(StartDate.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsedStartDate))
                 throw new FormatException($"Invalid StartDate '{StartDate}'. Expected yyyy-MM-dd.");
             startDate = parsedStartDate;
         }
@@ -67,7 +68,7 @@ public sealed record ScheduleWindowConfig(
         DateOnly? endDate = null;
         if (!string.IsNullOrWhiteSpace(EndDate))
         {
-            if (!DateOnly.TryParseExact(EndDate.Trim(), "yyyy-MM-dd", out var parsedEndDate))
+            if (!DateOnly.TryParseExact(EndDate.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsedEndDate))
                 throw new FormatException($"Invalid EndDate '{EndDate}'. Expected yyyy-MM-dd.");
             endDate = parsedEndDate;
         }
