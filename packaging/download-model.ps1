@@ -21,8 +21,41 @@ $configFile = Join-Path $baseDir "config.json"
 
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 
+$maxAttempts = 5
+$backoffSeconds = @(3, 6, 12, 20)
+
 Write-Host "Downloading NudeNet v3 320n.onnx (YOLOv8n, ~11.6 MiB, AGPL-3.0) to $modelFile..."
-Invoke-WebRequest -Uri $modelUrl -OutFile $modelFile -UseBasicParsing
+for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+    try {
+        if ($attempt -gt 1) {
+            Write-Host "Download attempt $attempt of $maxAttempts..."
+        }
+        Invoke-WebRequest -Uri $modelUrl -OutFile $modelFile -UseBasicParsing
+        break
+    } catch {
+        if (Test-Path $modelFile) {
+            Remove-Item -Path $modelFile -Force -ErrorAction SilentlyContinue
+        }
+
+        $statusCode = $null
+        if ($_.Exception.Response -and $null -ne $_.Exception.Response.StatusCode) {
+            $statusCode = [int]$_.Exception.Response.StatusCode
+        }
+        $msg = $_.Exception.Message
+        $isTransient = ($statusCode -eq 429) -or
+            ($null -ne $statusCode -and $statusCode -ge 500 -and $statusCode -le 599) -or
+            ($msg -match 'Backend\.max_conn|503|429|timeout|timed out|connection.*reset|temporarily unavailable')
+
+        if (-not $isTransient -or $attempt -eq $maxAttempts) {
+            throw
+        }
+
+        $delay = $backoffSeconds[[Math]::Min($attempt - 1, $backoffSeconds.Count - 1)]
+        $codeLabel = if ($null -ne $statusCode) { "HTTP $statusCode" } else { "transient error" }
+        Write-Warning "Attempt $attempt/$maxAttempts failed (${codeLabel}: $msg). Retrying in ${delay}s..."
+        Start-Sleep -Seconds $delay
+    }
+}
 
 $fileInfo = Get-Item -Path $modelFile
 if ($fileInfo.Length -ne $expectedBytes) {
