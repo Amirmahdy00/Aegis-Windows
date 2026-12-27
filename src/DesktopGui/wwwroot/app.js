@@ -783,6 +783,44 @@ const stepStartBtn = document.getElementById('stepStartBtn');
 const stepEndBtn = document.getElementById('stepEndBtn');
 const summaryStart = document.getElementById('summaryStart');
 const summaryEnd = document.getElementById('summaryEnd');
+const startTimeInput = document.getElementById('startTimeInput');
+const endTimeInput = document.getElementById('endTimeInput');
+const scheduleFormStatus = document.getElementById('scheduleFormStatus');
+let pendingSaveWindowId = null;
+
+function setScheduleFormStatus(msg, level = 'info') {
+  if (!scheduleFormStatus) return;
+  if (!msg) {
+    scheduleFormStatus.hidden = true;
+    scheduleFormStatus.textContent = '';
+    return;
+  }
+  scheduleFormStatus.textContent = msg;
+  scheduleFormStatus.className = 'rounded-md border px-3 py-2 font-body text-body-sm';
+  if (level === 'error') {
+    scheduleFormStatus.classList.add('bg-error-container', 'border-error', 'text-on-surface');
+  } else if (level === 'warning') {
+    scheduleFormStatus.classList.add('bg-warning-container', 'border-warning-border', 'text-on-warning-container');
+  } else if (level === 'success') {
+    scheduleFormStatus.classList.add('bg-success-container', 'border-success-border', 'text-on-success-container');
+  } else {
+    scheduleFormStatus.classList.add('bg-surface-container-lowest', 'border-primary', 'text-on-surface');
+  }
+  scheduleFormStatus.hidden = false;
+}
+
+function formatHm(t) {
+  return `${String(t.hour).padStart(2, '0')}:${String(t.minute).padStart(2, '0')}`;
+}
+
+function generateWindowId(startLocal, endLocal) {
+  const base = `window-${startLocal.replace(':', '')}-${endLocal.replace(':', '')}`;
+  const existing = new Set(scheduleWindows.map(w => String(w.windowId || '').toLowerCase()));
+  if (!existing.has(base.toLowerCase())) return base;
+  let n = 2;
+  while (existing.has(`${base}-${n}`.toLowerCase())) n++;
+  return `${base}-${n}`;
+}
 const pickerActiveLabel = document.getElementById('pickerActiveLabel');
 const pickerHourBtn = document.getElementById('pickerHourBtn');
 const pickerMinBtn = document.getElementById('pickerMinBtn');
@@ -807,8 +845,12 @@ function renderUnifiedPicker() {
   if (!stepStartBtn || !stepEndBtn || !summaryStart || !summaryEnd || !pickerActiveLabel || !pickerHourBtn || !pickerMinBtn || !clockNumbers) return;
   const step = pickerState.activeStep;
   const cur = pickerState[step];
-  summaryStart.textContent = `${String(pickerState.start.hour).padStart(2, '0')}:${String(pickerState.start.minute).padStart(2, '0')}`;
-  summaryEnd.textContent = `${String(pickerState.end.hour).padStart(2, '0')}:${String(pickerState.end.minute).padStart(2, '0')}`;
+  const startHm = formatHm(pickerState.start);
+  const endHm = formatHm(pickerState.end);
+  summaryStart.textContent = startHm;
+  summaryEnd.textContent = endHm;
+  if (startTimeInput && document.activeElement !== startTimeInput) startTimeInput.value = startHm;
+  if (endTimeInput && document.activeElement !== endTimeInput) endTimeInput.value = endHm;
   stepStartBtn.setAttribute('aria-selected', step === 'start' ? 'true' : 'false');
   stepEndBtn.setAttribute('aria-selected', step === 'end' ? 'true' : 'false');
   const activeTabCls = 'flex items-center justify-between gap-2 px-3 py-2 rounded bg-primary-deep border border-primary text-on-primary-deep font-label text-label-sm transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-tint';
@@ -918,10 +960,35 @@ if (pickerNextOkBtn) {
       pickerState.start.savedMinute = pickerState.start.minute;
       pickerState.end.savedHour = pickerState.end.hour;
       pickerState.end.savedMinute = pickerState.end.minute;
-      notify(`Window time set: ${summaryStart.textContent} → ${summaryEnd.textContent}`);
+      const startHm = formatHm(pickerState.start);
+      const endHm = formatHm(pickerState.end);
+      setScheduleFormStatus(`Time selected: ${startHm} → ${endHm}. Click Save Window to add it to Configured windows.`, 'info');
+      notify(`Window time set: ${startHm} → ${endHm}`);
     }
   });
 }
+
+function bindTimeInput(inputEl, targetKey) {
+  if (!inputEl) return;
+  const sync = () => {
+    const raw = String(inputEl.value || '').trim();
+    const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(raw);
+    if (!match) return;
+    clearTimeout(stepAdvanceTimer);
+    const h = parseInt(match[1], 10);
+    const m = parseInt(match[2], 10);
+    pickerState[targetKey].hour = h;
+    pickerState[targetKey].minute = m;
+    pickerState[targetKey].savedHour = h;
+    pickerState[targetKey].savedMinute = m;
+    pickerState.activeStep = targetKey;
+    renderUnifiedPicker();
+  };
+  inputEl.addEventListener('input', sync);
+  inputEl.addEventListener('change', sync);
+}
+bindTimeInput(startTimeInput, 'start');
+bindTimeInput(endTimeInput, 'end');
 renderUnifiedPicker();
 
 const nowDate = new Date();
@@ -1082,6 +1149,7 @@ function resetWindowEditor() {
   document.querySelectorAll('.day-pill').forEach(pill => setDayPillState(pill, weekdays.has(pill.dataset.day)));
   if (chkWindowEnabled) chkWindowEnabled.checked = true;
   if (removeWindowBtn) removeWindowBtn.disabled = true;
+  setScheduleFormStatus('');
   if (windowIdInput) windowIdInput.focus();
 }
 
@@ -1203,6 +1271,15 @@ function renderScheduleList(data) {
   const enabledCount = scheduleWindows.filter(w => w.enabled !== false).length;
   const badge = document.getElementById('scheduleCountBadge');
   if (badge) badge.textContent = `${enabledCount} enabled window${enabledCount === 1 ? '' : 's'}`;
+  if (healthWindowsCount) healthWindowsCount.textContent = `${scheduleWindows.length} configured`;
+  if (quickScheduleSubtitle) quickScheduleSubtitle.textContent = `${scheduleWindows.length} local enforcement window${scheduleWindows.length === 1 ? '' : 's'}`;
+
+  if (pendingSaveWindowId && scheduleWindows.some(w => w.windowId === pendingSaveWindowId)) {
+    const savedId = pendingSaveWindowId;
+    pendingSaveWindowId = null;
+    selectedScheduleId = savedId;
+    setScheduleFormStatus(`Saved window "${savedId}" — now listed in Configured windows above.`, 'success');
+  }
 
   if (scheduleWindows.length === 0) {
     selectedScheduleId = null;
@@ -1235,32 +1312,87 @@ if (newWindowBtn) {
   });
 }
 
+function normalizeIsoDateOrNull(val) {
+  if (!val) return null;
+  const s = String(val).trim();
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null;
+}
+
 if (saveWindowBtn) {
   saveWindowBtn.addEventListener('click', () => {
-    const id = windowIdInput ? windowIdInput.value.trim() : '';
-    if (!id) {
-      notify('Enter a Window ID before saving', 'warning');
-      if (windowIdInput) windowIdInput.focus();
+    // Sync from direct time inputs right before saving in case an input event hasn't flushed
+    if (startTimeInput) {
+      const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(startTimeInput.value || '').trim());
+      if (m) {
+        pickerState.start.hour = parseInt(m[1], 10);
+        pickerState.start.minute = parseInt(m[2], 10);
+      }
+    }
+    if (endTimeInput) {
+      const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(endTimeInput.value || '').trim());
+      if (m) {
+        pickerState.end.hour = parseInt(m[1], 10);
+        pickerState.end.minute = parseInt(m[2], 10);
+      }
+    }
+
+    const startLocal = formatHm(pickerState.start);
+    const endLocal = formatHm(pickerState.end);
+    if (startLocal === endLocal) {
+      const msg = 'Start time and End time cannot be identical.';
+      setScheduleFormStatus(msg, 'warning');
+      notify(msg, 'warning');
       return;
     }
-    const startLocal = `${String(pickerState.start.hour).padStart(2, '0')}:${String(pickerState.start.minute).padStart(2, '0')}`;
-    const endLocal = `${String(pickerState.end.hour).padStart(2, '0')}:${String(pickerState.end.minute).padStart(2, '0')}`;
+
+    let id = windowIdInput ? windowIdInput.value.trim() : '';
+    let autoGenerated = false;
+    if (!id) {
+      id = generateWindowId(startLocal, endLocal);
+      autoGenerated = true;
+      if (windowIdInput) windowIdInput.value = id;
+      if (selectedWindowLabel) selectedWindowLabel.textContent = `Editing window: ${id}`;
+    }
+
     const daysOfWeek = getSelectedDays();
     if (daysOfWeek.length === 0) {
-      notify('Select at least one day of the week', 'warning');
+      const msg = 'Select at least one day of the week.';
+      setScheduleFormStatus(msg, 'warning');
+      notify(msg, 'warning');
       return;
     }
+
+    let startDate = normalizeIsoDateOrNull(datePickerState.start);
+    let endDate = normalizeIsoDateOrNull(datePickerState.end);
+    if (startDate && endDate && endDate < startDate) {
+      const tmp = startDate;
+      startDate = endDate;
+      endDate = tmp;
+    }
+
     if (!hasWebView) {
-      notify('Saving windows requires the Windows desktop app');
+      const msg = `Preview mode: window "${id}" (${startLocal} → ${endLocal}) validated.`;
+      setScheduleFormStatus(msg, 'info');
+      notify(msg);
       return;
     }
+
+    pickerState.start.savedHour = pickerState.start.hour;
+    pickerState.start.savedMinute = pickerState.start.minute;
+    pickerState.end.savedHour = pickerState.end.hour;
+    pickerState.end.savedMinute = pickerState.end.minute;
     selectedScheduleId = id;
+    pendingSaveWindowId = id;
+    const msg = autoGenerated
+      ? `Saving window "${id}" (auto-named, ${startLocal} → ${endLocal})…`
+      : `Saving window "${id}" (${startLocal} → ${endLocal})…`;
+    setScheduleFormStatus(msg, 'info');
     sendHost('schedule.save', {
       windowId: id,
       startLocal,
       endLocal,
-      startDate: datePickerState.start || null,
-      endDate: datePickerState.end || null,
+      startDate,
+      endDate,
       daysOfWeek,
       enabled: chkWindowEnabled ? chkWindowEnabled.checked : true
     });
@@ -1621,7 +1753,14 @@ if (hasWebView) {
         renderDiagnosticsStatus(msg.payload);
         break;
       case 'toast':
-        if (msg.payload?.message) notify(msg.payload.message, msg.payload.level || 'info');
+        if (msg.payload?.message) {
+          const lvl = msg.payload.level || 'info';
+          notify(msg.payload.message, lvl);
+          if (pendingSaveWindowId && (lvl === 'error' || lvl === 'warning')) {
+            setScheduleFormStatus(msg.payload.message, lvl);
+            pendingSaveWindowId = null;
+          }
+        }
         break;
     }
   });
