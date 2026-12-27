@@ -159,3 +159,30 @@ public sealed record HealthState(
     long DroppedQueueFrames,
     string StatusCode,
     DateTimeOffset UpdatedAtUtc);
+
+/// <summary>
+/// Shared canonical normalization for executable paths across policy matching, storage, and GUI.
+/// </summary>
+public static class PathNormalizer
+{
+    public static string NormalizeExecutablePath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return string.Empty;
+
+        var trimmed = path.Trim();
+        try
+        {
+            if (OperatingSystem.IsWindows() && Path.IsPathRooted(trimmed))
+            {
+                trimmed = Path.GetFullPath(trimmed);
+            }
+        }
+        catch
+        {
+            // Fall back to canonical slash/casing normalization when path cannot be resolved.
+        }
+
+        return trimmed.Replace('/', '\\').TrimEnd('\\').ToUpperInvariant();
+    }
+}

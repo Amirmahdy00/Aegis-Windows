@@ -126,4 +126,12 @@ public sealed class JsonConfigStoreTests
         var error = JsonConfigStore.Validate(cfg);
         Assert.NotNull(error);
     }
+
+    [Fact]
+    public void PathNormalizer_NormalizesSlashesCasingAndTrailingSeparators()
+    {
+        var a = PathNormalizer.NormalizeExecutablePath(@"  c:/Program Files/App/app.exe\  ");
+        var b = PathNormalizer.NormalizeExecutablePath(@"C:\PROGRAM FILES\APP\APP.EXE");
+        Assert.Equal(b, a);
+    }
 }

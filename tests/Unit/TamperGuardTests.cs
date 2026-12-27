@@ -27,10 +27,12 @@ public sealed class TamperGuardTests
         Assert.False(guard.EvaluateAction(TamperSensitiveAction.RemoveTarget, activeNow).Allowed);
         Assert.False(guard.EvaluateAction(TamperSensitiveAction.LoosenSchedule, activeNow).Allowed);
         Assert.False(guard.EvaluateAction(TamperSensitiveAction.DisableProtection, activeNow).Allowed);
+        Assert.False(guard.EvaluateAction(TamperSensitiveAction.ModifySettings, activeNow).Allowed);
         Assert.False(guard.CheckUninstallAllowed(activeNow).Allowed);
 
         Assert.Equal("locked_active_window_pause", guard.EvaluateAction(TamperSensitiveAction.PauseMonitoring, activeNow).ReasonCode);
         Assert.Equal("locked_active_window_exit", guard.EvaluateAction(TamperSensitiveAction.ExitApplication, activeNow).ReasonCode);
+        Assert.Equal("locked_active_window_modify_settings", guard.EvaluateAction(TamperSensitiveAction.ModifySettings, activeNow).ReasonCode);
         Assert.Equal("locked_active_window_uninstall", guard.CheckUninstallAllowed(activeNow).ReasonCode);
     }
 
@@ -102,6 +104,27 @@ public sealed class TamperGuardTests
         Assert.True(TamperGuard.IsScheduleLoosening(current, [current[0] with { Enabled = false }]));
         Assert.True(TamperGuard.IsScheduleLoosening(current, [current[0] with { EndLocal = new TimeOnly(18, 0) }]));
         Assert.False(TamperGuard.IsScheduleLoosening(current, [current[0] with { EndLocal = new TimeOnly(22, 0) }]));
+        // Splitting one window into two contiguous windows preserves combined coverage.
+        Assert.False(TamperGuard.IsScheduleLoosening(current,
+        [
+            new("w1-a", new TimeOnly(8, 0), new TimeOnly(14, 0), AllDays, "UTC", Enabled: true),
+            new("w1-b", new TimeOnly(14, 0), new TimeOnly(20, 0), AllDays, "UTC", Enabled: true)
+        ]));
+        // Leaving a gap between split windows loosens coverage.
+        Assert.True(TamperGuard.IsScheduleLoosening(current,
+        [
+            new("w1-a", new TimeOnly(8, 0), new TimeOnly(13, 0), AllDays, "UTC", Enabled: true),
+            new("w1-b", new TimeOnly(14, 0), new TimeOnly(20, 0), AllDays, "UTC", Enabled: true)
+        ]));
+        // Removing a redundant sub-window covered by a wider window is not loosening.
+        var overlapping = new List<ScheduleWindow>
+        {
+            new("wide", new TimeOnly(8, 0), new TimeOnly(20, 0), AllDays, "UTC", Enabled: true),
+            new("sub", new TimeOnly(10, 0), new TimeOnly(12, 0), AllDays, "UTC", Enabled: true)
+        };
+        Assert.False(TamperGuard.IsScheduleLoosening(overlapping, [overlapping[0]]));
+        // Narrowing an unbounded window with a date bound loosens coverage.
+        Assert.True(TamperGuard.IsScheduleLoosening(current, [current[0] with { StartDate = new DateOnly(2027, 1, 1) }]));
     }
 
     [Fact]
@@ -112,7 +135,12 @@ public sealed class TamperGuardTests
         {
             var store = new TamperGuardStateStore(path);
             var t0 = new DateTimeOffset(2026, 12, 24, 12, 0, 0, TimeSpan.Zero);
-            var pending = new PendingPolicyChange(Guid.NewGuid(), TamperSensitiveAction.PauseMonitoring, t0, t0.AddHours(24));
+            var pending = new PendingPolicyChange(
+                Guid.NewGuid(),
+                TamperSensitiveAction.ModifySettings,
+                t0,
+                t0.AddHours(24),
+                PayloadJson: "{\"positiveThreshold\":0.8}");
 
             store.Save(new TamperGuardState(1, [pending], t0));
             var (ok, loaded, reason) = store.Load();
@@ -120,6 +148,7 @@ public sealed class TamperGuardTests
             Assert.Equal("state_loaded", reason);
             Assert.Single(loaded!.PendingChanges);
             Assert.Equal(pending.ChangeId, loaded.PendingChanges[0].ChangeId);
+            Assert.Equal(pending.PayloadJson, loaded.PendingChanges[0].PayloadJson);
 
             File.WriteAllText(path, "{corrupt json");
             var (okBad, stateBad, reasonBad) = store.Load();

@@ -611,10 +611,11 @@ function renderSavedTargets(items) {
 
   savedTargetsTableBody.innerHTML = savedTargetItems.map(t => {
     const isSel = t.policyId === selectedSavedPolicyId;
+    const enabled = t.enabled !== false;
     const signerText = t.signerSubjectContains ? t.signerSubjectContains : '(none)';
     const termText = t.allowSingleProcessTermination ? 'Opt-in Terminate' : 'Graceful Only';
     return `
-      <tr class="saved-target-row cursor-pointer ${isSel ? 'bg-primary-deep/40' : 'hover:bg-surface-container-high'}" data-policy-id="${escapeHtml(t.policyId)}">
+      <tr class="saved-target-row cursor-pointer ${isSel ? 'bg-primary-deep/40' : 'hover:bg-surface-container-high'} ${enabled ? '' : 'opacity-70'}" data-policy-id="${escapeHtml(t.policyId)}">
         <td class="px-4 py-3 font-mono text-mono-sm text-on-surface-variant" data-design-text-token="mono-sm">${escapeHtml(t.policyId)}</td>
         <td class="px-4 py-3 font-label text-label-md text-on-surface" data-design-text-token="label-md">${escapeHtml(t.displayName || t.policyId)}</td>
         <td class="px-4 py-3 font-mono text-mono-sm text-on-surface-variant break-all" data-design-text-token="mono-sm">${escapeHtml(t.executablePath || '')}</td>
@@ -622,7 +623,7 @@ function renderSavedTargets(items) {
         <td class="px-4 py-3 font-body text-body-sm text-on-surface-variant" data-design-text-token="body-sm">${escapeHtml(termText)}</td>
         <td class="px-4 py-3 text-right whitespace-nowrap">
           <div class="inline-flex items-center gap-2">
-            <span class="inline-flex items-center px-2 py-1 rounded-sm ${isSel ? 'bg-primary text-on-primary' : 'bg-success-container border border-success-border text-on-success-container'} font-label text-label-sm">${isSel ? 'Selected' : 'Saved'}</span>
+            <button type="button" class="toggle-target-btn px-2.5 py-1 rounded-sm ${enabled ? 'bg-success-container border border-success-border text-on-success-container' : 'bg-surface-container-high border border-outline-variant text-outline'} font-label text-label-sm" data-policy-id="${escapeHtml(t.policyId)}">${enabled ? 'Enabled' : 'Disabled'}</button>
             <button type="button" class="remove-target-row-btn px-2.5 py-1 rounded-sm bg-surface-container-high border border-outline-variant text-on-surface-variant hover:text-on-surface hover:border-warning font-label text-label-sm" data-policy-id="${escapeHtml(t.policyId)}">Remove</button>
           </div>
         </td>
@@ -633,6 +634,21 @@ function renderSavedTargets(items) {
     row.addEventListener('click', () => {
       selectedSavedPolicyId = row.dataset.policyId;
       renderSavedTargets(savedTargetItems);
+    });
+  });
+
+  savedTargetsTableBody.querySelectorAll('.toggle-target-btn').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const policyId = btn.dataset.policyId;
+      const target = savedTargetItems.find(item => item.policyId === policyId);
+      if (!policyId || !target) return;
+      const nextEnabled = target.enabled === false;
+      if (!hasWebView) {
+        notify(`Would ${nextEnabled ? 'enable' : 'disable'} target: ${policyId}`);
+        return;
+      }
+      sendHost('targets.toggle', { policyId, enabled: nextEnabled });
     });
   });
 

@@ -10,7 +10,8 @@ public enum TamperSensitiveAction
     RemoveTarget = 2,
     LoosenSchedule = 3,
     DisableProtection = 4,
-    UninstallApplication = 5
+    UninstallApplication = 5,
+    ModifySettings = 6
 }
 
 public sealed record TamperGuardConfig(
@@ -34,7 +35,8 @@ public sealed record PendingPolicyChange(
     DateTimeOffset RequestedAtUtc,
     DateTimeOffset AppliesAtUtc,
     string? TargetId = null,
-    string ReasonCode = "cooldown_pending");
+    string ReasonCode = "cooldown_pending",
+    string? PayloadJson = null);
 
 public sealed record TamperGuardState(
     int SchemaVersion,
@@ -128,7 +130,8 @@ public sealed class TamperGuard
     public TamperGuardResult RequestDelayedChange(
         TamperSensitiveAction action,
         DateTimeOffset nowUtc,
-        string? targetId = null)
+        string? targetId = null,
+        string? payloadJson = null)
     {
         var appliesAt = nowUtc + _config.EffectiveCooldown;
         var pending = new PendingPolicyChange(
@@ -137,7 +140,8 @@ public sealed class TamperGuard
             RequestedAtUtc: nowUtc,
             AppliesAtUtc: appliesAt,
             TargetId: string.IsNullOrWhiteSpace(targetId) ? null : targetId.Trim(),
-            ReasonCode: "cooldown_pending");
+            ReasonCode: "cooldown_pending",
+            PayloadJson: string.IsNullOrWhiteSpace(payloadJson) ? null : payloadJson);
 
         lock (_gate)
         {
@@ -215,7 +219,8 @@ public sealed class TamperGuard
 
     /// <summary>
     /// Detects whether a proposed schedule change loosens enforcement compared to the current schedule
-    /// (removes/disables an existing window, shrinks active days, or narrows [Start, End) duration).
+    /// by comparing combined minute-of-week coverage across all enabled windows (including overlapping
+    /// windows, overnight wrap-around, timezones, and optional [StartDate, EndDate] bounds).
     /// </summary>
     public static bool IsScheduleLoosening(
         IReadOnlyList<ScheduleWindow> currentWindows,
@@ -224,31 +229,92 @@ public sealed class TamperGuard
         ArgumentNullException.ThrowIfNull(currentWindows);
         ArgumentNullException.ThrowIfNull(proposedWindows);
 
-        var proposedById = proposedWindows.ToDictionary(w => w.WindowId, StringComparer.OrdinalIgnoreCase);
+        const int MinutesPerDay = 24 * 60;
+        const int MinutesPerWeek = 7 * MinutesPerDay;
 
-        foreach (var current in currentWindows.Where(w => w.Enabled))
+        var currentEnabled = currentWindows.Where(w => w.Enabled && w.StartLocal != w.EndLocal && w.DaysOfWeek.Count > 0).ToList();
+        if (currentEnabled.Count == 0)
+            return false;
+
+        var proposedEnabled = proposedWindows.Where(w => w.Enabled && w.StartLocal != w.EndLocal && w.DaysOfWeek.Count > 0).ToList();
+        if (proposedEnabled.Count == 0)
+            return true;
+
+        var proposedByTz = proposedEnabled
+            .GroupBy(w => string.IsNullOrWhiteSpace(w.TimeZoneId) ? "UTC" : w.TimeZoneId.Trim(), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
+
+        foreach (var currentGroup in currentEnabled
+            .GroupBy(w => string.IsNullOrWhiteSpace(w.TimeZoneId) ? "UTC" : w.TimeZoneId.Trim(), StringComparer.OrdinalIgnoreCase))
         {
-            if (!proposedById.TryGetValue(current.WindowId, out var proposed) || !proposed.Enabled)
+            if (!proposedByTz.TryGetValue(currentGroup.Key, out var proposedInTz))
                 return true;
 
-            if (!string.Equals(current.TimeZoneId, proposed.TimeZoneId, StringComparison.OrdinalIgnoreCase))
-                return true;
-
-            foreach (var day in current.DaysOfWeek)
+            var proposedCoverage = new bool[MinutesPerWeek];
+            var allProposedUnbounded = true;
+            foreach (var p in proposedInTz)
             {
-                if (!proposed.DaysOfWeek.Contains(day))
-                    return true;
+                if (p.StartDate is not null || p.EndDate is not null)
+                    allProposedUnbounded = false;
+                MarkWindowMinutes(p, proposedCoverage, MinutesPerDay, MinutesPerWeek);
             }
 
-            if (proposed.StartLocal != current.StartLocal || proposed.EndLocal != current.EndLocal)
+            // Fast path: check combined minute-of-week union when no proposed window has date bounds.
+            if (allProposedUnbounded)
             {
-                var currentDuration = ComputeWindowDuration(current.StartLocal, current.EndLocal);
-                var proposedDuration = ComputeWindowDuration(proposed.StartLocal, proposed.EndLocal);
-                if (proposedDuration < currentDuration ||
-                    proposed.StartLocal > current.StartLocal ||
-                    proposed.EndLocal < current.EndLocal)
+                var currentCoverage = new bool[MinutesPerWeek];
+                foreach (var c in currentGroup)
+                    MarkWindowMinutes(c, currentCoverage, MinutesPerDay, MinutesPerWeek);
+
+                for (var m = 0; m < MinutesPerWeek; m++)
                 {
-                    return true;
+                    if (currentCoverage[m] && !proposedCoverage[m])
+                        return true;
+                }
+
+                continue;
+            }
+
+            // Exact per-minute date-range check when one or more proposed windows have [StartDate, EndDate] bounds.
+            foreach (var c in currentGroup)
+            {
+                var cStart = c.StartDate ?? DateOnly.MinValue;
+                var cEnd = c.EndDate ?? DateOnly.MaxValue;
+                if (cEnd < cStart)
+                    continue;
+
+                var cMinutes = new bool[MinutesPerWeek];
+                MarkWindowMinutes(c, cMinutes, MinutesPerDay, MinutesPerWeek);
+
+                var coveringRanges = new List<(DateOnly Start, DateOnly End)>();
+                var proposedWithMinutes = proposedInTz.Select(p =>
+                {
+                    var pMinutes = new bool[MinutesPerWeek];
+                    MarkWindowMinutes(p, pMinutes, MinutesPerDay, MinutesPerWeek);
+                    return (Window: p, Minutes: pMinutes);
+                }).ToList();
+
+                for (var m = 0; m < MinutesPerWeek; m++)
+                {
+                    if (!cMinutes[m])
+                        continue;
+
+                    if (!proposedCoverage[m])
+                        return true;
+
+                    coveringRanges.Clear();
+                    foreach (var pm in proposedWithMinutes)
+                    {
+                        if (!pm.Minutes[m])
+                            continue;
+                        var ps = pm.Window.StartDate ?? DateOnly.MinValue;
+                        var pe = pm.Window.EndDate ?? DateOnly.MaxValue;
+                        if (pe >= ps)
+                            coveringRanges.Add((ps, pe));
+                    }
+
+                    if (!DateRangesCover(coveringRanges, cStart, cEnd))
+                        return true;
                 }
             }
         }
@@ -256,14 +322,60 @@ public sealed class TamperGuard
         return false;
     }
 
-    private static TimeSpan ComputeWindowDuration(TimeOnly start, TimeOnly end)
+    private static void MarkWindowMinutes(ScheduleWindow window, bool[] target, int minutesPerDay, int minutesPerWeek)
     {
-        if (start == end)
-            return TimeSpan.Zero;
+        var startMin = window.StartLocal.Hour * 60 + window.StartLocal.Minute;
+        var endMin = window.EndLocal.Hour * 60 + window.EndLocal.Minute;
+        var duration = endMin > startMin
+            ? endMin - startMin
+            : (minutesPerDay - startMin) + endMin;
 
-        return end > start
-            ? end - start
-            : (TimeSpan.FromHours(24) - start.ToTimeSpan()) + end.ToTimeSpan();
+        foreach (var day in window.DaysOfWeek)
+        {
+            var baseOffset = (int)day * minutesPerDay + startMin;
+            for (var i = 0; i < duration; i++)
+            {
+                target[(baseOffset + i) % minutesPerWeek] = true;
+            }
+        }
+    }
+
+    private static bool DateRangesCover(List<(DateOnly Start, DateOnly End)> ranges, DateOnly targetStart, DateOnly targetEnd)
+    {
+        if (ranges.Count == 0)
+            return false;
+
+        ranges.Sort((a, b) => a.Start.CompareTo(b.Start));
+        var coveredThrough = targetStart;
+        var started = false;
+
+        foreach (var (s, e) in ranges)
+        {
+            if (e < targetStart)
+                continue;
+            if (s > targetEnd)
+                break;
+
+            if (!started)
+            {
+                if (s > targetStart)
+                    return false;
+                coveredThrough = e;
+                started = true;
+            }
+            else
+            {
+                if (s > coveredThrough && (coveredThrough == DateOnly.MaxValue || s > coveredThrough.AddDays(1)))
+                    return false;
+                if (e > coveredThrough)
+                    coveredThrough = e;
+            }
+
+            if (coveredThrough >= targetEnd)
+                return true;
+        }
+
+        return started && coveredThrough >= targetEnd;
     }
 
     private ScheduleEvaluation EvaluateScheduleFailClosed(DateTimeOffset nowUtc, out bool failedClosed)
@@ -288,6 +400,7 @@ public sealed class TamperGuard
         TamperSensitiveAction.LoosenSchedule => "locked_active_window_loosen_schedule",
         TamperSensitiveAction.DisableProtection => "locked_active_window_disable_protection",
         TamperSensitiveAction.UninstallApplication => "locked_active_window_uninstall",
+        TamperSensitiveAction.ModifySettings => "locked_active_window_modify_settings",
         _ => "locked_active_window"
     };
 }

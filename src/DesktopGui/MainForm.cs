@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Aegis.Capture;
 using Aegis.Inference;
@@ -41,6 +44,7 @@ public sealed class MainForm : Form
 
     private readonly NotifyIcon _trayIcon;
     private readonly ToolStripMenuItem _trayStatusItem = new("Status: Inactive") { Enabled = false };
+    private Icon? _baseAppIcon;
     private Icon? _currentTrayIcon;
     private bool _wasScheduleActiveInSession;
     private bool _isAutoExitingAfterSchedule;
@@ -77,18 +81,10 @@ public sealed class MainForm : Form
         MinimumSize = new Size(920, 620);
         StartPosition = FormStartPosition.CenterScreen;
 
-        if (OperatingSystem.IsWindows())
+        _baseAppIcon = LoadBaseAppIcon();
+        if (_baseAppIcon is not null)
         {
-            try
-            {
-                var appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-                if (appIcon is not null)
-                    Icon = appIcon;
-            }
-            catch
-            {
-                // Ignore icon extraction errors; executable resource remains embedded.
-            }
+            Icon = (Icon)_baseAppIcon.Clone();
         }
 
         Controls.Add(_webView);
@@ -99,7 +95,7 @@ public sealed class MainForm : Form
         trayMenu.Items.Add(new ToolStripSeparator());
         trayMenu.Items.Add("Exit", null, (_, _) => Close());
 
-        _currentTrayIcon = TrayIconFactory.CreateShieldIcon(TrayBadgeState.Inactive);
+        _currentTrayIcon = CreateTrayIconForState(TrayBadgeState.Inactive);
         _trayIcon = new NotifyIcon
         {
             Icon = _currentTrayIcon,
@@ -153,6 +149,8 @@ public sealed class MainForm : Form
             _trayIcon.Dispose();
             _currentTrayIcon?.Dispose();
             _currentTrayIcon = null;
+            _baseAppIcon?.Dispose();
+            _baseAppIcon = null;
         };
 
         Shown += async (_, _) =>
@@ -352,6 +350,10 @@ public sealed class MainForm : Form
                     HandleTargetsRemove(root);
                     break;
 
+                case "targets.toggle":
+                    HandleTargetsToggle(root);
+                    break;
+
                 case "schedule.list":
                     PushScheduleList();
                     break;
@@ -469,6 +471,7 @@ public sealed class MainForm : Form
             displayName = t.DisplayLabel,
             executablePath = t.NormalizedExecutablePath,
             signerSubjectContains = t.RequiredSignerThumbprint,
+            enabled = t.Enabled,
             allowSingleProcessTermination = t.AllowSingleProcessTermination
         }).ToList();
 
@@ -593,8 +596,17 @@ public sealed class MainForm : Form
                 allowSingleTerminate = false;
         }
 
-        var normalizedPath = Path.GetFullPath(exePath);
-        if (_config.Targets.Any(t => string.Equals(t.NormalizedExecutablePath, normalizedPath, StringComparison.OrdinalIgnoreCase)))
+        var normalizedPath = PathNormalizer.NormalizeExecutablePath(exePath);
+        if (string.IsNullOrWhiteSpace(normalizedPath))
+        {
+            SendToast("Executable path is invalid.", "warning");
+            return;
+        }
+
+        if (_config.Targets.Any(t => string.Equals(
+                PathNormalizer.NormalizeExecutablePath(t.NormalizedExecutablePath),
+                normalizedPath,
+                StringComparison.OrdinalIgnoreCase)))
         {
             SendToast($"'{displayName}' is already in saved targets.", "warning");
             return;
@@ -606,7 +618,9 @@ public sealed class MainForm : Form
             .ToArray());
         if (string.IsNullOrWhiteSpace(baseSlug))
             baseSlug = "target";
-        var policyId = $"{baseSlug}-{Math.Abs(normalizedPath.GetHashCode() % 10000):D4}";
+        var pathHash = SHA256.HashData(Encoding.UTF8.GetBytes(normalizedPath));
+        var hashSuffix = Convert.ToHexString(pathHash, 0, 4).ToLowerInvariant();
+        var policyId = $"{baseSlug}-{hashSuffix}";
 
         var policy = new TargetPolicy(
             PolicyId: policyId,
@@ -664,6 +678,56 @@ public sealed class MainForm : Form
         SendToast($"Removed target: {policyId}");
     }
 
+    private void HandleTargetsToggle(JsonElement root)
+    {
+        var policyId = GetOptionalString(root, "policyId")?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(policyId))
+        {
+            SendToast("No target selected to toggle.", "warning");
+            return;
+        }
+
+        var existing = _config.Targets
+            .FirstOrDefault(t => string.Equals(t.PolicyId, policyId, StringComparison.OrdinalIgnoreCase));
+        if (existing is null)
+        {
+            SendToast($"Target '{policyId}' not found.", "warning");
+            return;
+        }
+
+        var nextEnabled = root.TryGetProperty("enabled", out var enabledProp) &&
+                          enabledProp.ValueKind is JsonValueKind.True or JsonValueKind.False
+            ? enabledProp.GetBoolean()
+            : !existing.Enabled;
+
+        if (existing.Enabled && !nextEnabled)
+        {
+            if (!EnforceTamperGuard(TamperSensitiveAction.DisableProtection, $"Disable target '{policyId}'"))
+                return;
+        }
+
+        var updatedTargets = _config.Targets
+            .Select(t => string.Equals(t.PolicyId, policyId, StringComparison.OrdinalIgnoreCase)
+                ? t with { Enabled = nextEnabled }
+                : t)
+            .ToList();
+
+        var updated = _config with { Targets = updatedTargets };
+        var validationError = JsonConfigStore.Validate(updated);
+        if (validationError is not null)
+        {
+            SendToast($"Target validation failed: {validationError}", "error");
+            return;
+        }
+
+        _config = updated;
+        _configStore.Save(_config);
+        AppendSessionLog($"TARGET-TOGGLE: {(nextEnabled ? "Enabled" : "Disabled")} {policyId}.");
+        PushTargetsList();
+        PushStateSnapshot();
+        SendToast($"{(nextEnabled ? "Enabled" : "Disabled")} target: {existing.DisplayLabel}");
+    }
+
     private void PushScheduleList()
     {
         var items = _config.ScheduleWindows.Select(w => new
@@ -717,9 +781,6 @@ public sealed class MainForm : Form
             return;
         }
 
-        var existing = _config.ScheduleWindows
-            .FirstOrDefault(w => string.Equals(w.WindowId, windowId, StringComparison.OrdinalIgnoreCase));
-
         var candidate = new ScheduleWindowConfig(
             WindowId: windowId,
             StartLocal: startLocal,
@@ -730,16 +791,29 @@ public sealed class MainForm : Form
             StartDate: startDate,
             EndDate: endDate);
 
-        if (existing is not null && TamperGuard.IsScheduleLoosening([existing.ToDomainWindow()], [candidate.ToDomainWindow()]))
-        {
-            if (!EnforceTamperGuard(TamperSensitiveAction.LoosenSchedule, $"Loosen schedule window '{windowId}'"))
-                return;
-        }
-
         var updatedWindows = _config.ScheduleWindows
             .Where(w => !string.Equals(w.WindowId, windowId, StringComparison.OrdinalIgnoreCase))
             .ToList();
         updatedWindows.Add(candidate);
+
+        bool isLoosening;
+        try
+        {
+            var currentDomain = _config.ScheduleWindows.Select(w => w.ToDomainWindow()).ToList();
+            var proposedDomain = updatedWindows.Select(w => w.ToDomainWindow()).ToList();
+            isLoosening = TamperGuard.IsScheduleLoosening(currentDomain, proposedDomain);
+        }
+        catch (Exception ex) when (ex is FormatException or ArgumentException)
+        {
+            SendToast($"Schedule validation failed: {ex.Message}", "error");
+            return;
+        }
+
+        if (isLoosening)
+        {
+            if (!EnforceTamperGuard(TamperSensitiveAction.LoosenSchedule, $"Loosen schedule window '{windowId}'"))
+                return;
+        }
 
         var updated = _config with { ScheduleWindows = updatedWindows };
         var validationError = JsonConfigStore.Validate(updated);
@@ -837,7 +911,7 @@ public sealed class MainForm : Form
                 return;
             }
 
-            if (!EnforceTamperGuard(TamperSensitiveAction.DisableProtection, "Modify detection settings"))
+            if (!EnforceTamperGuard(TamperSensitiveAction.ModifySettings, "Modify detection settings"))
             {
                 PushSettingsData();
                 return;
@@ -857,7 +931,7 @@ public sealed class MainForm : Form
         _config = updated;
         _configStore.Save(_config);
 
-        if (startupChanged)
+        if (startupChanged && _startupHelper.IsSupported)
         {
             try
             {
@@ -869,6 +943,10 @@ public sealed class MainForm : Form
                 AppendSessionLog($"STARTUP-REG-ERROR: {ex.Message}");
                 SendToast($"Saved, but startup registration failed: {ex.Message}", "warning");
             }
+        }
+        else if (startupChanged)
+        {
+            AppendSessionLog("STARTUP-REG: Skipped startup registration (not supported on this platform).");
         }
 
         if (detectionChanged)
@@ -906,8 +984,8 @@ public sealed class MainForm : Form
                 requestId = p.ChangeId.ToString("N"),
                 action = p.Action.ToString(),
                 targetId = p.TargetId,
-                requestedUtc = p.RequestedAtUtc.ToString("u"),
-                eligibleUtc = p.AppliesAtUtc.ToString("u"),
+                requestedUtc = p.RequestedAtUtc.ToString("u", CultureInfo.InvariantCulture),
+                eligibleUtc = p.AppliesAtUtc.ToString("u", CultureInfo.InvariantCulture),
                 isReady = nowUtc >= p.AppliesAtUtc,
                 status = nowUtc >= p.AppliesAtUtc ? "Ready" : "Cooldown"
             }).ToList()
@@ -954,7 +1032,7 @@ public sealed class MainForm : Form
         SendToast($"Cancelled pending request: {requestId}");
     }
 
-    private void HandlePendingApply(JsonElement root)
+    private async void HandlePendingApply(JsonElement root)
     {
         var requestId = GetOptionalString(root, "requestId")?.Trim() ?? string.Empty;
         if (string.IsNullOrWhiteSpace(requestId))
@@ -978,20 +1056,240 @@ public sealed class MainForm : Form
             return;
         }
 
-        if (DateTimeOffset.UtcNow < target.AppliesAtUtc)
+        var nowUtc = DateTimeOffset.UtcNow;
+        if (nowUtc < target.AppliesAtUtc)
         {
-            SendToast($"Request '{requestId}' is still in cooldown until {target.AppliesAtUtc:u}.", "warning");
+            SendToast($"Request '{requestId}' is still in cooldown until {target.AppliesAtUtc.ToString("u", CultureInfo.InvariantCulture)}.", "warning");
+            return;
+        }
+
+        if (EvaluateScheduleActiveNow())
+        {
+            SendToast($"Request '{requestId}' cooldown elapsed, waiting for active schedule window to end.", "warning");
+            return;
+        }
+
+        // Fail closed: apply the requested policy/config change BEFORE removing from PendingChanges.
+        var (applied, applyError) = await ApplyPendingPolicyChangeAsync(target);
+        if (!applied)
+        {
+            var errMsg = $"Failed to apply pending request '{requestId}': {applyError}";
+            AppendSessionLog($"PENDING-APPLY-FAILED: {errMsg}");
+            SendToast(errMsg, "error");
             return;
         }
 
         var remaining = state.PendingChanges
             .Where(p => !MatchesPendingChangeId(p.ChangeId, requestId))
             .ToList();
-        _tamperStateStore.Save(state with { PendingChanges = remaining });
-        AppendSessionLog($"PENDING-APPLY: Marked eligible request {requestId} applied.");
+        _tamperStateStore.Save(state with { PendingChanges = remaining, UpdatedAtUtc = nowUtc });
+        AppendSessionLog($"PENDING-APPLY: Applied request {requestId} ({target.Action}).");
+        PushTargetsList();
+        PushScheduleList();
+        PushSettingsData();
         PushPendingList();
         PushStateSnapshot();
         SendToast($"Applied ready request: {requestId}");
+    }
+
+    private async Task<(bool Success, string? Error)> ApplyPendingPolicyChangeAsync(PendingPolicyChange change)
+    {
+        try
+        {
+            switch (change.Action)
+            {
+                case TamperSensitiveAction.RemoveTarget:
+                {
+                    if (string.IsNullOrWhiteSpace(change.TargetId))
+                        return (false, "Missing target policy ID.");
+
+                    var remaining = _config.Targets
+                        .Where(t => !string.Equals(t.PolicyId, change.TargetId, StringComparison.OrdinalIgnoreCase))
+                        .ToList();
+                    if (remaining.Count == _config.Targets.Count)
+                        return (false, $"Target '{change.TargetId}' not found.");
+
+                    var updated = _config with { Targets = remaining };
+                    var validationError = JsonConfigStore.Validate(updated);
+                    if (validationError is not null)
+                        return (false, validationError);
+
+                    _config = updated;
+                    _configStore.Save(_config);
+                    return (true, null);
+                }
+
+                case TamperSensitiveAction.LoosenSchedule:
+                {
+                    if (!string.IsNullOrWhiteSpace(change.PayloadJson))
+                    {
+                        var window = JsonSerializer.Deserialize<ScheduleWindowConfig>(change.PayloadJson, new JsonSerializerOptions
+                        {
+                            PropertyNameCaseInsensitive = true
+                        });
+                        if (window is null)
+                            return (false, "Schedule payload deserialized to null.");
+
+                        var updatedWindows = _config.ScheduleWindows
+                            .Where(w => !string.Equals(w.WindowId, window.WindowId, StringComparison.OrdinalIgnoreCase))
+                            .ToList();
+                        updatedWindows.Add(window);
+
+                        var updated = _config with { ScheduleWindows = updatedWindows };
+                        var validationError = JsonConfigStore.Validate(updated);
+                        if (validationError is not null)
+                            return (false, validationError);
+
+                        _config = updated;
+                        _configStore.Save(_config);
+                        return (true, null);
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(change.TargetId))
+                    {
+                        var remaining = _config.ScheduleWindows
+                            .Where(w => !string.Equals(w.WindowId, change.TargetId, StringComparison.OrdinalIgnoreCase))
+                            .ToList();
+                        if (remaining.Count == _config.ScheduleWindows.Count)
+                            return (false, $"Schedule window '{change.TargetId}' not found.");
+
+                        var updated = _config with { ScheduleWindows = remaining };
+                        var validationError = JsonConfigStore.Validate(updated);
+                        if (validationError is not null)
+                            return (false, validationError);
+
+                        _config = updated;
+                        _configStore.Save(_config);
+                        return (true, null);
+                    }
+
+                    return (false, "Missing schedule payload or window ID.");
+                }
+
+                case TamperSensitiveAction.ModifySettings:
+                {
+                    if (string.IsNullOrWhiteSpace(change.PayloadJson))
+                        return (false, "Missing settings payload.");
+
+                    using var doc = JsonDocument.Parse(change.PayloadJson);
+                    var payload = doc.RootElement;
+                    if (payload.ValueKind != JsonValueKind.Object)
+                        return (false, "Settings payload must be a JSON object.");
+
+                    var manifest = payload.TryGetProperty("modelManifestPath", out var manifestProp)
+                        ? (manifestProp.ValueKind == JsonValueKind.String ? manifestProp.GetString()?.Trim() : null)
+                        : _config.ModelManifestPath;
+                    if (string.IsNullOrWhiteSpace(manifest))
+                        manifest = null;
+
+                    var updated = _config with
+                    {
+                        PositiveThresholdPlaceholder = GetOptionalDouble(payload, "positiveThreshold",
+                            GetOptionalDouble(payload, "PositiveThresholdPlaceholder", _config.PositiveThresholdPlaceholder)),
+                        ConfirmationCountPlaceholder = GetOptionalInt(payload, "confirmationCount",
+                            GetOptionalInt(payload, "ConfirmationCountPlaceholder", _config.ConfirmationCountPlaceholder)),
+                        GracePeriodMsPlaceholder = GetOptionalInt(payload, "gracePeriodMs",
+                            GetOptionalInt(payload, "GracePeriodMsPlaceholder", _config.GracePeriodMsPlaceholder)),
+                        MaxFrameAgeMsPlaceholder = GetOptionalInt(payload, "maxFrameAgeMs",
+                            GetOptionalInt(payload, "MaxFrameAgeMsPlaceholder", _config.MaxFrameAgeMsPlaceholder)),
+                        QueueCapacityPlaceholder = GetOptionalInt(payload, "queueCapacity",
+                            GetOptionalInt(payload, "QueueCapacityPlaceholder", _config.QueueCapacityPlaceholder)),
+                        CpuThreadLimitPlaceholder = GetOptionalInt(payload, "cpuThreadLimit",
+                            GetOptionalInt(payload, "CpuThreadLimitPlaceholder", _config.CpuThreadLimitPlaceholder)),
+                        AuditRetentionDaysPlaceholder = GetOptionalInt(payload, "auditRetentionDays",
+                            GetOptionalInt(payload, "AuditRetentionDaysPlaceholder", _config.AuditRetentionDaysPlaceholder)),
+                        AuditMaxEntriesPlaceholder = GetOptionalInt(payload, "auditMaxEntries",
+                            GetOptionalInt(payload, "AuditMaxEntriesPlaceholder", _config.AuditMaxEntriesPlaceholder)),
+                        ModelManifestPath = manifest,
+                        StartWithWindows = GetOptionalBool(payload, "startWithWindows",
+                            GetOptionalBool(payload, "StartWithWindows", _config.StartWithWindows))
+                    };
+
+                    var validationError = JsonConfigStore.Validate(updated);
+                    if (validationError is not null)
+                        return (false, validationError);
+
+                    var startupChanged = updated.StartWithWindows != _config.StartWithWindows;
+                    var detectionChanged = HasDetectionSettingsChanged(updated);
+
+                    _config = updated;
+                    _configStore.Save(_config);
+
+                    if (startupChanged && _startupHelper.IsSupported)
+                    {
+                        var exePath = Environment.ProcessPath ?? Application.ExecutablePath;
+                        _startupHelper.SetEnabled(StartupRegistrationHelper.DefaultEntryName, exePath, _config.StartWithWindows, "--autostart");
+                    }
+
+                    if (detectionChanged)
+                        ReloadClassifier();
+
+                    return (true, null);
+                }
+
+                case TamperSensitiveAction.DisableProtection:
+                {
+                    if (!string.IsNullOrWhiteSpace(change.TargetId))
+                    {
+                        var found = _config.Targets.Any(t => string.Equals(t.PolicyId, change.TargetId, StringComparison.OrdinalIgnoreCase));
+                        if (!found)
+                            return (false, $"Target '{change.TargetId}' not found.");
+
+                        var updatedTargets = _config.Targets
+                            .Select(t => string.Equals(t.PolicyId, change.TargetId, StringComparison.OrdinalIgnoreCase)
+                                ? t with { Enabled = false }
+                                : t)
+                            .ToList();
+                        var updated = _config with { Targets = updatedTargets };
+                        var validationError = JsonConfigStore.Validate(updated);
+                        if (validationError is not null)
+                            return (false, validationError);
+
+                        _config = updated;
+                        _configStore.Save(_config);
+                        return (true, null);
+                    }
+
+                    if (_monitoringHost is not null)
+                    {
+                        await _monitoringHost.StopAsync();
+                        _monitoringHost = null;
+                        UpdateTrayBadge(TrayBadgeState.Inactive, "Aegis-Windows (Inactive — Fail-Closed)");
+                    }
+
+                    return (true, null);
+                }
+
+                case TamperSensitiveAction.PauseMonitoring:
+                {
+                    if (_monitoringHost is not null)
+                    {
+                        await _monitoringHost.StopAsync();
+                        _monitoringHost = null;
+                    }
+
+                    UpdateTrayBadge(TrayBadgeState.Inactive, "Aegis-Windows (Inactive — Fail-Closed)");
+                    return (true, null);
+                }
+
+                case TamperSensitiveAction.ExitApplication:
+                {
+                    BeginInvoke(() =>
+                    {
+                        _isAutoExitingAfterSchedule = true;
+                        Close();
+                    });
+                    return (true, null);
+                }
+
+                default:
+                    return (false, $"Unsupported pending action '{change.Action}'.");
+            }
+        }
+        catch (Exception ex) when (ex is JsonException or FormatException or ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException)
+        {
+            return (false, ex.Message);
+        }
     }
 
     private void PushDiagnosticsStatus()
@@ -1079,11 +1377,56 @@ public sealed class MainForm : Form
         return false;
     }
 
+    private static Icon? LoadBaseAppIcon()
+    {
+        try
+        {
+            var icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "aegis.ico");
+            if (File.Exists(icoPath))
+                return new Icon(icoPath);
+        }
+        catch
+        {
+            // Fall back to associated executable icon or generated shield icon.
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                return Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+            }
+            catch
+            {
+                // Fall back to generated shield icon.
+            }
+        }
+
+        return null;
+    }
+
+    private Icon CreateTrayIconForState(TrayBadgeState state)
+    {
+        if (state == TrayBadgeState.Inactive && _baseAppIcon is not null)
+        {
+            try
+            {
+                return (Icon)_baseAppIcon.Clone();
+            }
+            catch
+            {
+                // Fall back to generated shield icon.
+            }
+        }
+
+        return TrayIconFactory.CreateShieldIcon(state);
+    }
+
     private void UpdateTrayBadge(TrayBadgeState state, string text)
     {
         if (IsDisposed) return;
 
-        var nextIcon = TrayIconFactory.CreateShieldIcon(state);
+        var nextIcon = CreateTrayIconForState(state);
         var previous = _currentTrayIcon;
         _currentTrayIcon = nextIcon;
         _trayIcon.Icon = nextIcon;
@@ -1394,12 +1737,12 @@ public sealed class MainForm : Form
     {
         var scoreText = telemetry?.LastScore is double s
             ? $"{s:F4} (threshold: {telemetry.Threshold:F2})"
-            : $"n/a (threshold: {telemetry?.Threshold.ToString("F2") ?? "n/a"})";
+            : $"n/a (threshold: {telemetry?.Threshold.ToString("F2", CultureInfo.InvariantCulture) ?? "n/a"})";
         var confirmText = telemetry is not null
             ? $"{telemetry.ConsecutivePositives}/{telemetry.ConfirmationCount}"
             : "0/0";
         var targetText = telemetry?.MatchedPolicyId is not null
-            ? $"{telemetry.MatchedPolicyId} (PID {telemetry.MatchedProcessId?.ToString() ?? "?"}) — {telemetry.EnforcementMode}"
+            ? $"{telemetry.MatchedPolicyId} (PID {telemetry.MatchedProcessId?.ToString(CultureInfo.InvariantCulture) ?? "?"}) — {telemetry.EnforcementMode}"
             : "none";
         var captureText = telemetry is not null && telemetry.InspectedWindowCount > 0
             ? $"{telemetry.CaptureStatus} ({telemetry.InspectedWindowCount} window{(telemetry.InspectedWindowCount == 1 ? "" : "s")} inspected)"

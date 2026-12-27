@@ -90,9 +90,6 @@ public sealed class TargetRegistry
         return new TargetMatchResult(false, null, lastFailureReason ?? "policy_mismatch");
     }
 
-    public static string NormalizePath(string path)
-    {
-        if (string.IsNullOrWhiteSpace(path)) return string.Empty;
-        return path.Trim().Replace('/', '\\').TrimEnd('\\').ToUpperInvariant();
-    }
+    public static string NormalizePath(string path) =>
+        PathNormalizer.NormalizeExecutablePath(path);
 }

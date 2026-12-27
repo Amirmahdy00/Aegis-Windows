@@ -177,7 +177,7 @@ public sealed class JsonConfigStore
         ArgumentNullException.ThrowIfNull(current);
         ArgumentNullException.ThrowIfNull(target);
 
-        var normalized = target.NormalizedExecutablePath.Trim().Replace('/', '\\').TrimEnd('\\').ToUpperInvariant();
+        var normalized = PathNormalizer.NormalizeExecutablePath(target.NormalizedExecutablePath);
         var updated = current.Targets
             .Where(t => !string.Equals(t.PolicyId, target.PolicyId, StringComparison.OrdinalIgnoreCase))
             .ToList();
