@@ -7,7 +7,7 @@ function sendHost(type, payload) {
     window.chrome.webview.postMessage({ type, ...(payload || {}) });
     return true;
   } catch (err) {
-    notify(`Bridge error: ${err.message}`);
+    notify(`Bridge error: ${err.message}`, 'error');
     return false;
   }
 }
@@ -21,12 +21,33 @@ function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
+// Toast feedback
+let toastTimer;
+function notify(msg, level = 'info') {
+  const toast = document.getElementById('toast');
+  if (!toast) return;
+  toast.textContent = msg;
+  toast.classList.remove('border-primary', 'border-warning', 'border-error', 'text-on-surface');
+  if (level === 'error') {
+    toast.classList.add('border-error', 'text-on-surface');
+  } else if (level === 'warning') {
+    toast.classList.add('border-warning', 'text-on-surface');
+  } else {
+    toast.classList.add('border-primary', 'text-on-surface');
+  }
+  toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toast.hidden = true; }, 2800);
+}
+
 // Unified Tab Router
 const tabOrder = ['dashboard', 'targets', 'schedule', 'settings'];
 function switchTab(name) {
+  if (!tabOrder.includes(name)) return;
   tabOrder.forEach(t => {
     const btn = document.getElementById(`tab-${t}`);
     const panel = document.getElementById(`panel-${t}`);
+    if (!btn || !panel) return;
     const pill = btn.querySelector('.tab-active-pill');
     const isActive = t === name;
 
@@ -54,7 +75,9 @@ function switchTab(name) {
   });
 
   if (hasWebView) {
-    if (name === 'targets') {
+    if (name === 'dashboard') {
+      sendHost('state.refresh');
+    } else if (name === 'targets') {
       sendHost('targets.list');
       requestDiscover();
     } else if (name === 'schedule') {
@@ -62,8 +85,30 @@ function switchTab(name) {
     } else if (name === 'settings') {
       sendHost('settings.get');
       sendHost('pending.list');
+      sendHost('diagnostics.check');
     }
   }
+}
+
+tabOrder.forEach(t => {
+  const btn = document.getElementById(`tab-${t}`);
+  if (btn) btn.addEventListener('click', () => switchTab(t));
+});
+
+const quickNavTargets = document.getElementById('quickNavTargets');
+if (quickNavTargets) {
+  quickNavTargets.addEventListener('click', () => switchTab('targets'));
+  quickNavTargets.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); switchTab('targets'); }
+  });
+}
+
+const quickNavSchedule = document.getElementById('quickNavSchedule');
+if (quickNavSchedule) {
+  quickNavSchedule.addEventListener('click', () => switchTab('schedule'));
+  quickNavSchedule.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); switchTab('schedule'); }
+  });
 }
 
 // Dashboard refs
@@ -72,6 +117,12 @@ const pauseBtn = document.getElementById('pauseBtn');
 const pauseBtnText = document.getElementById('pauseBtnText');
 const refreshStatusBtn = document.getElementById('refreshStatusBtn');
 const runSingleCheckBtn = document.getElementById('runSingleCheckBtn');
+const toggleLogsBtn = document.getElementById('toggleLogsBtn');
+const toggleLogsBtnText = document.getElementById('toggleLogsBtnText');
+const sessionLogsCard = document.getElementById('sessionLogsCard');
+const sessionLogsOutput = document.getElementById('sessionLogsOutput');
+const copyLogsBtn = document.getElementById('copyLogsBtn');
+const clearLogsBtn = document.getElementById('clearLogsBtn');
 const shieldActive = document.getElementById('shieldActiveIcon');
 const shieldStopped = document.getElementById('shieldStoppedIcon');
 const heroTitle = document.getElementById('heroTitle');
@@ -105,58 +156,101 @@ const timedLockLabel = document.getElementById('timedLockLabel');
 const lockProgressFill = document.getElementById('lockProgressFill');
 const lockProgressText = document.getElementById('lockProgressText');
 
-let isPaused = false;
+let isPaused = true;
 let lastTickCount = 0;
 let lastHealthOverall = 'Healthy';
-let lastStateSnapshot = null;
-let progressVal = 68;
+const sessionLogEntries = [];
+
+function appendLogEntry(entry) {
+  if (!entry) return;
+  sessionLogEntries.unshift(String(entry));
+  if (sessionLogEntries.length > 100) sessionLogEntries.length = 100;
+  if (sessionLogsCard && !sessionLogsCard.hidden && sessionLogsOutput) {
+    sessionLogsOutput.textContent = sessionLogEntries.join('\n────────────────────────────────────────\n');
+  }
+}
+
+if (toggleLogsBtn && sessionLogsCard) {
+  toggleLogsBtn.addEventListener('click', () => {
+    const show = sessionLogsCard.hidden;
+    sessionLogsCard.hidden = !show;
+    if (toggleLogsBtnText) toggleLogsBtnText.textContent = show ? 'Hide Logs' : 'Show Logs';
+    if (show && sessionLogsOutput) {
+      sessionLogsOutput.textContent = sessionLogEntries.length > 0
+        ? sessionLogEntries.join('\n────────────────────────────────────────\n')
+        : 'No monitoring ticks recorded yet in this session.';
+    }
+  });
+}
+
+if (copyLogsBtn) {
+  copyLogsBtn.addEventListener('click', () => {
+    const text = sessionLogEntries.join('\n────────────────────────────────────────\n');
+    if (!text) { notify('No logs to copy'); return; }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(() => notify('Session logs copied')).catch(() => notify('Copy failed', 'warning'));
+    } else {
+      notify('Clipboard unavailable', 'warning');
+    }
+  });
+}
+
+if (clearLogsBtn) {
+  clearLogsBtn.addEventListener('click', () => {
+    sessionLogEntries.length = 0;
+    if (sessionLogsOutput) sessionLogsOutput.textContent = 'No monitoring ticks recorded yet in this session.';
+    notify('Session logs cleared');
+  });
+}
 
 function applyHeroVisualState(mode, titleText, descText, statusText, headerText, loopVal, loopNote, footerText) {
   const isActive = mode === 'active';
   const isFailClosed = mode === 'fail-closed';
 
-  shieldActive.hidden = !isActive;
-  shieldStopped.hidden = isActive;
+  if (shieldActive) shieldActive.hidden = !isActive;
+  if (shieldStopped) shieldStopped.hidden = isActive;
 
-  heroCard.classList.remove('hero-card-pop');
-  void heroCard.offsetWidth;
-  heroCard.classList.add('hero-card-pop');
+  if (heroCard) {
+    heroCard.classList.remove('hero-card-pop');
+    void heroCard.offsetWidth;
+    heroCard.classList.add('hero-card-pop');
+  }
+  if (heroDesc) {
+    heroDesc.classList.remove('hero-desc-swap');
+    void heroDesc.offsetWidth;
+    heroDesc.classList.add('hero-desc-swap');
+  }
 
-  heroDesc.classList.remove('hero-desc-swap');
-  void heroDesc.offsetWidth;
-  heroDesc.classList.add('hero-desc-swap');
-
-  pauseBtnText.textContent = isActive || isFailClosed ? 'Pause Monitoring' : 'Resume Monitoring';
-  heroTitle.textContent = titleText;
-  heroDesc.textContent = descText;
-  heroStatusText.textContent = statusText;
-  headerStatusText.textContent = headerText;
-  statLoopValue.textContent = loopVal;
-  statLoopNote.textContent = loopNote;
-  footerStatus.textContent = footerText;
+  if (pauseBtnText) pauseBtnText.textContent = isActive || isFailClosed ? 'Pause Monitoring' : 'Start Monitoring';
+  if (heroTitle) heroTitle.textContent = titleText;
+  if (heroDesc) heroDesc.textContent = descText;
+  if (heroStatusText) heroStatusText.textContent = statusText;
+  if (headerStatusText) headerStatusText.textContent = headerText;
+  if (statLoopValue) statLoopValue.textContent = loopVal;
+  if (statLoopNote) statLoopNote.textContent = loopNote;
+  if (footerStatus) footerStatus.textContent = footerText;
 
   if (isActive) {
-    heroCard.className = 'hero-card-transition hero-card-pop h-full lg:col-span-7 bg-gradient-to-br from-surface-container-highest to-surface-container border border-outline-variant rounded-xl p-5 flex flex-col justify-between gap-5';
-    heroStatusPill.className = 'hero-card-transition inline-flex items-center self-start gap-2 bg-success-container border border-success-border text-on-success-container rounded-full px-3 py-1';
-    heroStatusDot.className = 'hero-card-transition w-2 h-2 rounded-full bg-success';
-    headerStatusPill.className = 'inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-success-container border border-success-border text-on-success-container';
-    headerStatusDot.className = 'w-2 h-2 rounded-full bg-success';
-    statLoopNote.className = 'font-body text-body-sm text-success tabular-nums';
-    footerDot.className = 'w-2 h-2 rounded-full bg-success';
+    if (heroCard) heroCard.className = 'hero-card-transition hero-card-pop h-full lg:col-span-7 bg-gradient-to-br from-surface-container-highest to-surface-container border border-outline-variant rounded-xl p-5 flex flex-col justify-between gap-5';
+    if (heroStatusPill) heroStatusPill.className = 'hero-card-transition inline-flex items-center self-start gap-2 bg-success-container border border-success-border text-on-success-container rounded-full px-3 py-1';
+    if (heroStatusDot) heroStatusDot.className = 'hero-card-transition w-2 h-2 rounded-full bg-success';
+    if (headerStatusPill) headerStatusPill.className = 'inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-success-container border border-success-border text-on-success-container';
+    if (headerStatusDot) headerStatusDot.className = 'w-2 h-2 rounded-full bg-success';
+    if (statLoopNote) statLoopNote.className = 'font-body text-body-sm text-success tabular-nums';
+    if (footerDot) footerDot.className = 'w-2 h-2 rounded-full bg-success';
   } else {
-    heroCard.className = 'hero-card-transition hero-card-pop h-full lg:col-span-7 bg-gradient-to-br from-surface-container-highest to-surface-container border border-warning-border rounded-xl p-5 flex flex-col justify-between gap-5';
-    heroStatusPill.className = 'hero-card-transition inline-flex items-center self-start gap-2 bg-warning-container border border-warning-border text-on-warning-container rounded-full px-3 py-1';
-    heroStatusDot.className = 'hero-card-transition w-2 h-2 rounded-full bg-warning';
-    headerStatusPill.className = 'inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-warning-container border border-warning-border text-on-warning-container';
-    headerStatusDot.className = 'w-2 h-2 rounded-full bg-warning';
-    statLoopNote.className = 'font-body text-body-sm text-warning tabular-nums';
-    footerDot.className = 'w-2 h-2 rounded-full bg-warning';
+    if (heroCard) heroCard.className = 'hero-card-transition hero-card-pop h-full lg:col-span-7 bg-gradient-to-br from-surface-container-highest to-surface-container border border-warning-border rounded-xl p-5 flex flex-col justify-between gap-5';
+    if (heroStatusPill) heroStatusPill.className = 'hero-card-transition inline-flex items-center self-start gap-2 bg-warning-container border border-warning-border text-on-warning-container rounded-full px-3 py-1';
+    if (heroStatusDot) heroStatusDot.className = 'hero-card-transition w-2 h-2 rounded-full bg-warning';
+    if (headerStatusPill) headerStatusPill.className = 'inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-warning-container border border-warning-border text-on-warning-container';
+    if (headerStatusDot) headerStatusDot.className = 'w-2 h-2 rounded-full bg-warning';
+    if (statLoopNote) statLoopNote.className = 'font-body text-body-sm text-warning tabular-nums';
+    if (footerDot) footerDot.className = 'w-2 h-2 rounded-full bg-warning';
   }
 }
 
 function renderStateSnapshot(snap) {
   if (!snap) return;
-  lastStateSnapshot = snap;
 
   const running = !!snap.monitoringRunning;
   const modelReady = !!snap.modelReady;
@@ -168,37 +262,49 @@ function renderStateSnapshot(snap) {
 
   isPaused = !running;
 
-  statTargetsValue.textContent = String(targetCount);
-  statCaptureValue.textContent = shortAdapter;
-  statCaptureNote.textContent = snap.allowWholeDesktopFallback ? 'Fallback allowed' : 'Window capture only';
+  if (statTargetsValue) statTargetsValue.textContent = String(targetCount);
+  if (statCaptureValue) statCaptureValue.textContent = shortAdapter;
+  if (statCaptureNote) statCaptureNote.textContent = snap.allowWholeDesktopFallback ? 'Fallback allowed' : 'Window capture only';
 
-  statModelValue.textContent = modelReady ? 'Ready' : 'Fail-Closed';
-  statModelValue.className = modelReady
-    ? 'font-headline text-headline-md text-success'
-    : 'font-headline text-headline-md text-warning';
-  statModelNote.textContent = `${snap.modelSource === 'configured' ? 'Custom' : 'Bundled'} · ${snap.modelStatusReason || 'unknown'}`;
+  if (statModelValue) {
+    statModelValue.textContent = modelReady ? 'Ready' : 'Fail-Closed';
+    statModelValue.className = modelReady
+      ? 'font-headline text-headline-md text-success'
+      : 'font-headline text-headline-md text-warning';
+  }
+  if (statModelNote) {
+    statModelNote.textContent = `${snap.modelSource === 'configured' ? 'Custom' : 'Bundled'} · ${snap.modelStatusReason || 'unknown'}`;
+  }
 
-  healthScheduleState.textContent = `${scheduleActive ? 'Active' : 'Inactive'} · ${snap.scheduleReasonCode || 'unknown'}`;
-  healthScheduleState.className = scheduleActive
-    ? 'font-label text-label-md text-success'
-    : 'font-label text-label-md text-warning';
-  healthActiveWindow.textContent = snap.activeWindowId || 'None';
-  healthCaptureAdapter.textContent = adapterName;
-  healthDesktopFallback.textContent = snap.allowWholeDesktopFallback ? 'True' : 'False';
-  healthDesktopFallback.className = snap.allowWholeDesktopFallback
-    ? 'font-label text-label-md text-warning'
-    : 'font-label text-label-md text-success';
-  healthWindowsCount.textContent = `${windowCount} configured`;
+  if (healthScheduleState) {
+    healthScheduleState.textContent = `${scheduleActive ? 'Active' : 'Inactive'} · ${snap.scheduleReasonCode || 'unknown'}`;
+    healthScheduleState.className = scheduleActive
+      ? 'font-label text-label-md text-success'
+      : 'font-label text-label-md text-warning';
+  }
+  if (healthActiveWindow) healthActiveWindow.textContent = snap.activeWindowId || 'None';
+  if (healthCaptureAdapter) healthCaptureAdapter.textContent = adapterName;
+  if (healthDesktopFallback) {
+    healthDesktopFallback.textContent = snap.allowWholeDesktopFallback ? 'True' : 'False';
+    healthDesktopFallback.className = snap.allowWholeDesktopFallback
+      ? 'font-label text-label-md text-warning'
+      : 'font-label text-label-md text-success';
+  }
+  if (healthWindowsCount) healthWindowsCount.textContent = `${windowCount} configured`;
   if (healthTimeZone) {
     healthTimeZone.textContent = snap.timeZoneDisplayName || snap.timeZoneId || 'System local';
   }
 
-  quickTargetsSubtitle.textContent = `${targetCount} saved target${targetCount === 1 ? '' : 's'} · Manage target policies`;
-  quickScheduleSubtitle.textContent = `${windowCount} local enforcement window${windowCount === 1 ? '' : 's'}`;
+  if (quickTargetsSubtitle) {
+    quickTargetsSubtitle.textContent = `${targetCount} saved target${targetCount === 1 ? '' : 's'} · Manage target policies`;
+  }
+  if (quickScheduleSubtitle) {
+    quickScheduleSubtitle.textContent = `${windowCount} local enforcement window${windowCount === 1 ? '' : 's'}`;
+  }
 
   const tzText = document.getElementById('timeZoneText');
-  if (tzText && snap.timeZoneDisplayName) {
-    tzText.textContent = snap.timeZoneDisplayName;
+  if (tzText && (snap.timeZoneDisplayName || snap.timeZoneId)) {
+    tzText.textContent = snap.timeZoneDisplayName || snap.timeZoneId;
   }
 
   const targetsCountBadge = document.getElementById('targetsCountBadge');
@@ -233,7 +339,7 @@ function renderStateSnapshot(snap) {
     applyHeroVisualState(
       'paused',
       'Protection is paused',
-      'Monitoring loop is paused. Selected applications are not being checked until you resume.',
+      'Monitoring loop is paused. Selected applications are not being checked until you start monitoring.',
       'Monitoring loop · Paused',
       'Monitoring Paused',
       'Paused',
@@ -242,20 +348,15 @@ function renderStateSnapshot(snap) {
     );
   }
 
-  if (scheduleActive && snap.activeWindowId) {
-    timedLockCard.hidden = false;
-    timedLockCard.classList.remove('timed-lock-enter');
-    void timedLockCard.offsetWidth;
-    timedLockCard.classList.add('timed-lock-enter');
-    if (timedLockLabel) {
-      timedLockLabel.textContent = `Active timed lock · ${snap.activeWindowId}`;
+  if (timedLockCard) {
+    if (scheduleActive && snap.activeWindowId) {
+      timedLockCard.hidden = false;
+      if (timedLockLabel) timedLockLabel.textContent = `Active timed lock · ${snap.activeWindowId}`;
+      if (lockProgressFill) lockProgressFill.style.width = '100%';
+      if (lockProgressText) lockProgressText.textContent = 'Enforced';
+    } else {
+      timedLockCard.hidden = true;
     }
-    lockProgressFill.style.width = `${progressVal}%`;
-    lockProgressText.textContent = `${progressVal}%`;
-  } else if (running && hasWebView) {
-    timedLockCard.hidden = true;
-  } else if (!running) {
-    timedLockCard.hidden = true;
   }
 
   const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -271,10 +372,14 @@ function renderMonitoringSnapshot(snap) {
   lastTickCount = Number(snap.tickCount ?? lastTickCount);
   lastHealthOverall = snap.healthOverall || 'Healthy';
 
+  if (snap.lastLogEntry) {
+    appendLogEntry(snap.lastLogEntry);
+  }
+
   if (snap.isRunning) {
-    statLoopNote.textContent = `${lastHealthOverall} · ${lastTickCount} tick${lastTickCount === 1 ? '' : 's'}`;
-    heroStatusText.textContent = `Monitoring loop · ${snap.statusLabel || `Active-${lastHealthOverall}`}`;
-    footerStatus.textContent = `Monitoring loop: ${snap.statusLabel || `Active-${lastHealthOverall}`}`;
+    if (statLoopNote) statLoopNote.textContent = `${lastHealthOverall} · ${lastTickCount} tick${lastTickCount === 1 ? '' : 's'}`;
+    if (heroStatusText) heroStatusText.textContent = `Monitoring loop · ${snap.statusLabel || `Active-${lastHealthOverall}`}`;
+    if (footerStatus) footerStatus.textContent = `Monitoring loop: ${snap.statusLabel || `Active-${lastHealthOverall}`}`;
   }
   const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   if (footerLastRefresh) {
@@ -282,64 +387,31 @@ function renderMonitoringSnapshot(snap) {
   }
 }
 
-function refreshWithProgress() {
-  if (hasWebView) {
-    sendHost('state.refresh');
-    notify('Refreshing protection status…');
-    return;
-  }
-  progressVal = progressVal >= 96 ? 42 : progressVal + 12;
-  lockProgressFill.style.width = progressVal + '%';
-  lockProgressText.textContent = progressVal + '%';
-  notify('Status refreshed in this preview');
-}
-
-pauseBtn.addEventListener('click', () => {
-  if (hasWebView) {
+if (pauseBtn) {
+  pauseBtn.addEventListener('click', () => {
+    if (!hasWebView) {
+      notify('Monitoring toggle requires the Windows desktop app');
+      return;
+    }
     if (isPaused) {
       sendHost('monitoring.start');
       notify('Starting monitoring…');
     } else {
       sendHost('monitoring.pause');
+      notify('Pausing monitoring…');
     }
-    return;
-  }
-
-  isPaused = !isPaused;
-  if (isPaused) {
-    applyHeroVisualState(
-      'paused',
-      'Protection is paused',
-      'Monitoring loop is paused. Selected applications are not being checked until you resume.',
-      'Monitoring loop · Paused',
-      'Monitoring Paused',
-      'Paused',
-      'Standby · manual pause',
-      'Monitoring loop: Paused'
-    );
-    timedLockCard.hidden = true;
-    notify('Monitoring paused in this preview');
-  } else {
-    applyHeroVisualState(
-      'active',
-      'Protection is running',
-      'The monitoring loop is healthy. Only selected applications are checked while they are actively in use.',
-      'Monitoring loop · Active-Healthy',
-      'Monitoring Active',
-      'Active',
-      'Healthy · 5 ticks',
-      'Monitoring loop: Active-Healthy'
-    );
-    timedLockCard.hidden = false;
-    timedLockCard.classList.remove('timed-lock-enter');
-    void timedLockCard.offsetWidth;
-    timedLockCard.classList.add('timed-lock-enter');
-    notify('Monitoring resumed in this preview');
-  }
-});
+  });
+}
 
 if (refreshStatusBtn) {
-  refreshStatusBtn.addEventListener('click', refreshWithProgress);
+  refreshStatusBtn.addEventListener('click', () => {
+    if (hasWebView) {
+      sendHost('state.refresh');
+      notify('Refreshing protection status…');
+    } else {
+      notify('Status refreshed (preview mode)');
+    }
+  });
 }
 
 if (runSingleCheckBtn) {
@@ -348,7 +420,7 @@ if (runSingleCheckBtn) {
       sendHost('monitoring.runSingleCheck');
       notify('Running single check…');
     } else {
-      notify('Single check requested in this preview');
+      notify('Single check requires the Windows desktop app');
     }
   });
 }
@@ -359,75 +431,125 @@ const checkSvg = '<svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="t
 let discoverMode = 'running';
 let discoveredItems = [];
 let selectedDiscoveredIndex = -1;
+let savedTargetItems = [];
 let selectedSavedPolicyId = null;
 
 const appsTableBody = document.getElementById('appsTableBody');
 const savedTargetsTableBody = document.getElementById('savedTargetsTableBody');
 const chkOnlyWithWindows = document.getElementById('chkOnlyWithWindows');
+const onlyWithWindowsLabel = document.getElementById('onlyWithWindowsLabel');
 const chkSingleTerminate = document.getElementById('chkSingleTerminate');
 const inputSigner = document.getElementById('inputSigner');
 const browseExeBtn = document.getElementById('browseExeBtn');
+const refreshAppsBtn = document.getElementById('refreshAppsBtn');
 const addTargetBtn = document.getElementById('addTargetBtn');
 const removeTargetBtn = document.getElementById('removeTargetBtn');
 const appSearch = document.getElementById('appSearch');
+const selectedDiscoveredHint = document.getElementById('selectedDiscoveredHint');
+
+function updateSelectedDiscoveredHint() {
+  if (!selectedDiscoveredHint) return;
+  const item = selectedDiscoveredIndex >= 0 ? discoveredItems[selectedDiscoveredIndex] : null;
+  selectedDiscoveredHint.textContent = item
+    ? `Selected: ${item.displayName || item.executablePath}`
+    : 'No app selected';
+}
+
+function updateRemoveTargetButtonState() {
+  if (!removeTargetBtn) return;
+  removeTargetBtn.disabled = !selectedSavedPolicyId;
+}
+
+function updateDiscoverModeUi() {
+  document.querySelectorAll('.segment-btn').forEach(btn => {
+    const isCurrent = btn.dataset.mode === discoverMode;
+    btn.className = isCurrent
+      ? 'segment-btn is-popping px-3 py-1.5 rounded-sm bg-primary-deep text-on-primary-deep font-label text-label-sm'
+      : 'segment-btn px-3 py-1.5 rounded-sm text-outline hover:text-on-surface font-label text-label-sm';
+    btn.setAttribute('aria-pressed', isCurrent ? 'true' : 'false');
+  });
+  if (onlyWithWindowsLabel) {
+    onlyWithWindowsLabel.hidden = discoverMode === 'installed';
+  }
+}
+
+function requestDiscover() {
+  if (!hasWebView) return;
+  if (appsTableBody) {
+    appsTableBody.innerHTML = `<tr><td colspan="4" class="px-4 py-6 text-center font-body text-body-sm text-outline" data-design-text-token="body-sm">Loading ${discoverMode === 'installed' ? 'installed' : 'running'} applications…</td></tr>`;
+  }
+  sendHost('targets.discover', {
+    mode: discoverMode,
+    onlyWithWindows: discoverMode === 'installed' ? false : (chkOnlyWithWindows ? chkOnlyWithWindows.checked : true)
+  });
+}
 
 function bindDiscoverRowSelection() {
-  document.querySelectorAll('#appsTable .app-row').forEach((row, idx) => {
+  if (!appsTableBody) return;
+  appsTableBody.querySelectorAll('.app-row').forEach(row => {
     row.addEventListener('click', () => {
+      const idx = parseInt(row.dataset.index || '-1', 10);
+      if (idx < 0 || idx >= discoveredItems.length) return;
       selectedDiscoveredIndex = idx;
-      document.querySelectorAll('#appsTable .app-row').forEach(r => {
-        r.dataset.selected = 'false';
-        r.className = 'app-row hover:bg-surface-container-high cursor-pointer';
+
+      appsTableBody.querySelectorAll('.app-row').forEach(r => {
+        const isSel = parseInt(r.dataset.index || '-1', 10) === selectedDiscoveredIndex;
+        r.dataset.selected = isSel ? 'true' : 'false';
+        r.className = isSel
+          ? 'app-row bg-primary-deep/40 hover:bg-surface-container-high cursor-pointer'
+          : 'app-row hover:bg-surface-container-high cursor-pointer';
         const iconBox = r.querySelector('.app-icon-box');
-        if (iconBox) iconBox.className = 'app-icon-box w-8 h-8 shrink-0 rounded-sm bg-surface-container-high border border-outline-variant text-primary-tint grid place-items-center font-headline text-label-md';
+        if (iconBox) {
+          iconBox.className = isSel
+            ? 'app-icon-box w-8 h-8 shrink-0 rounded-sm bg-primary-deep border border-primary text-primary-tint grid place-items-center font-headline text-label-md'
+            : 'app-icon-box w-8 h-8 shrink-0 rounded-sm bg-surface-container-high border border-outline-variant text-primary-tint grid place-items-center font-headline text-label-md';
+        }
         const pill = r.querySelector('.state-pill');
         if (pill) {
-          pill.className = 'state-pill inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm bg-surface-container-high border border-outline-variant text-on-surface-variant font-label text-label-sm';
-          pill.innerHTML = '<span data-design-text-token="label-sm">Available</span>';
+          pill.className = isSel
+            ? 'state-pill inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm bg-primary text-on-primary font-label text-label-sm'
+            : 'state-pill inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm bg-surface-container-high border border-outline-variant text-on-surface-variant font-label text-label-sm';
+          pill.innerHTML = `<span data-design-text-token="label-sm">${isSel ? 'Selected' : 'Available'}</span>`;
         }
         const indicator = r.querySelector('.select-indicator');
         if (indicator) {
-          indicator.className = 'select-indicator w-6 h-6 rounded-sm bg-surface-container border border-outline-variant grid place-items-center';
-          indicator.innerHTML = '';
+          indicator.className = isSel
+            ? 'select-indicator w-6 h-6 rounded-sm bg-primary border border-primary grid place-items-center'
+            : 'select-indicator w-6 h-6 rounded-sm bg-surface-container border border-outline-variant grid place-items-center';
+          indicator.innerHTML = isSel ? checkSvg : '';
         }
       });
-      row.dataset.selected = 'true';
-      row.className = 'app-row bg-primary-deep/40 hover:bg-surface-container-high cursor-pointer';
-      const iconBox = row.querySelector('.app-icon-box');
-      if (iconBox) iconBox.className = 'app-icon-box w-8 h-8 shrink-0 rounded-sm bg-primary-deep border border-primary text-primary-tint grid place-items-center font-headline text-label-md';
-      const pill = row.querySelector('.state-pill');
-      if (pill) {
-        pill.className = 'state-pill inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm bg-primary text-on-primary font-label text-label-sm';
-        pill.innerHTML = '<span data-design-text-token="label-sm">Selected</span>';
-      }
-      const indicator = row.querySelector('.select-indicator');
-      if (indicator) {
-        indicator.className = 'select-indicator w-6 h-6 rounded-sm bg-primary border border-primary grid place-items-center';
-        indicator.innerHTML = checkSvg;
-      }
+
+      updateSelectedDiscoveredHint();
     });
   });
 }
 
 function applyAppSearchFilter() {
-  const q = appSearch.value.trim().toLowerCase();
-  document.querySelectorAll('#appsTable .app-row').forEach(row => {
+  if (!appsTableBody) return;
+  const q = appSearch ? appSearch.value.trim().toLowerCase() : '';
+  appsTableBody.querySelectorAll('.app-row').forEach(row => {
     row.hidden = q !== '' && !row.innerText.toLowerCase().includes(q);
   });
 }
 
-function renderDiscoveredApps(items) {
+function renderDiscoveredApps(items, mode) {
+  if (mode === 'installed' || mode === 'running') {
+    discoverMode = mode;
+    updateDiscoverModeUi();
+  }
   discoveredItems = Array.isArray(items) ? items : [];
   selectedDiscoveredIndex = discoveredItems.length > 0 ? 0 : -1;
 
   if (!appsTableBody) return;
   if (discoveredItems.length === 0) {
-    appsTableBody.innerHTML = '<tr><td colspan="4" class="px-4 py-6 text-center font-body text-body-sm text-outline" data-design-text-token="body-sm">No matching applications found.</td></tr>';
+    appsTableBody.innerHTML = `<tr><td colspan="4" class="px-4 py-6 text-center font-body text-body-sm text-outline" data-design-text-token="body-sm">No matching ${discoverMode === 'installed' ? 'installed' : 'running'} applications found.</td></tr>`;
+    updateSelectedDiscoveredHint();
     return;
   }
 
   appsTableBody.innerHTML = discoveredItems.map((item, idx) => {
-    const selected = idx === 0;
+    const selected = idx === selectedDiscoveredIndex;
     const name = item.displayName || item.executablePath || 'Unknown';
     const initial = name.trim().charAt(0).toUpperCase() || '?';
     const subParts = [];
@@ -442,7 +564,7 @@ function renderDiscoveredApps(items) {
     const pidLabel = item.processId ? String(item.processId) : '—';
 
     return `
-      <tr class="app-row ${selected ? 'bg-primary-deep/40' : ''} hover:bg-surface-container-high cursor-pointer" data-selected="${selected ? 'true' : 'false'}">
+      <tr class="app-row ${selected ? 'bg-primary-deep/40' : ''} hover:bg-surface-container-high cursor-pointer" data-index="${idx}" data-selected="${selected ? 'true' : 'false'}">
         <td class="px-4 py-3">
           <div class="flex items-center gap-3">
             <div class="app-icon-box w-8 h-8 shrink-0 rounded-sm ${selected ? 'bg-primary-deep border border-primary' : 'bg-surface-container-high border border-outline-variant'} text-primary-tint grid place-items-center font-headline text-label-md">${escapeHtml(initial)}</div>
@@ -453,7 +575,7 @@ function renderDiscoveredApps(items) {
           </div>
         </td>
         <td class="px-4 py-3 font-mono text-mono-sm text-on-surface-variant tabular-nums" data-design-text-token="mono-sm">${escapeHtml(pidLabel)}</td>
-        <td class="px-4 py-3 font-mono text-mono-sm text-on-surface-variant" data-design-text-token="mono-sm">${escapeHtml(item.executablePath || '')}</td>
+        <td class="px-4 py-3 font-mono text-mono-sm text-on-surface-variant break-all" data-design-text-token="mono-sm">${escapeHtml(item.executablePath || '')}</td>
         <td class="px-4 py-3 text-right">
           <div class="inline-flex items-center justify-end gap-2.5">
             <span class="state-pill inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm ${selected ? 'bg-primary text-on-primary' : 'bg-surface-container-high border border-outline-variant text-on-surface-variant'} font-label text-label-sm">
@@ -467,25 +589,27 @@ function renderDiscoveredApps(items) {
 
   bindDiscoverRowSelection();
   applyAppSearchFilter();
+  updateSelectedDiscoveredHint();
 }
 
 function renderSavedTargets(items) {
-  const list = Array.isArray(items) ? items : [];
+  savedTargetItems = Array.isArray(items) ? items : [];
   const badge = document.getElementById('targetsCountBadge');
-  if (badge) badge.textContent = `${list.length} saved target${list.length === 1 ? '' : 's'}`;
+  if (badge) badge.textContent = `${savedTargetItems.length} saved target${savedTargetItems.length === 1 ? '' : 's'}`;
 
   if (!savedTargetsTableBody) return;
-  if (list.length === 0) {
+  if (savedTargetItems.length === 0) {
     selectedSavedPolicyId = null;
     savedTargetsTableBody.innerHTML = '<tr><td colspan="6" class="px-4 py-6 text-center font-body text-body-sm text-outline" data-design-text-token="body-sm">No saved target policies yet.</td></tr>';
+    updateRemoveTargetButtonState();
     return;
   }
 
-  if (!selectedSavedPolicyId || !list.some(t => t.policyId === selectedSavedPolicyId)) {
-    selectedSavedPolicyId = list[0].policyId;
+  if (!selectedSavedPolicyId || !savedTargetItems.some(t => t.policyId === selectedSavedPolicyId)) {
+    selectedSavedPolicyId = savedTargetItems[0].policyId;
   }
 
-  savedTargetsTableBody.innerHTML = list.map(t => {
+  savedTargetsTableBody.innerHTML = savedTargetItems.map(t => {
     const isSel = t.policyId === selectedSavedPolicyId;
     const signerText = t.signerSubjectContains ? t.signerSubjectContains : '(none)';
     const termText = t.allowSingleProcessTermination ? 'Opt-in Terminate' : 'Graceful Only';
@@ -493,11 +617,14 @@ function renderSavedTargets(items) {
       <tr class="saved-target-row cursor-pointer ${isSel ? 'bg-primary-deep/40' : 'hover:bg-surface-container-high'}" data-policy-id="${escapeHtml(t.policyId)}">
         <td class="px-4 py-3 font-mono text-mono-sm text-on-surface-variant" data-design-text-token="mono-sm">${escapeHtml(t.policyId)}</td>
         <td class="px-4 py-3 font-label text-label-md text-on-surface" data-design-text-token="label-md">${escapeHtml(t.displayName || t.policyId)}</td>
-        <td class="px-4 py-3 font-mono text-mono-sm text-on-surface-variant" data-design-text-token="mono-sm">${escapeHtml(t.executablePath || '')}</td>
+        <td class="px-4 py-3 font-mono text-mono-sm text-on-surface-variant break-all" data-design-text-token="mono-sm">${escapeHtml(t.executablePath || '')}</td>
         <td class="px-4 py-3 font-body text-body-sm text-outline" data-design-text-token="body-sm">${escapeHtml(signerText)}</td>
         <td class="px-4 py-3 font-body text-body-sm text-on-surface-variant" data-design-text-token="body-sm">${escapeHtml(termText)}</td>
-        <td class="px-4 py-3 text-right">
-          <span class="inline-flex items-center px-2.5 py-1 rounded-sm bg-success-container border border-success-border text-on-success-container font-label text-label-sm" data-design-text-token="label-sm">Saved</span>
+        <td class="px-4 py-3 text-right whitespace-nowrap">
+          <div class="inline-flex items-center gap-2">
+            <span class="inline-flex items-center px-2 py-1 rounded-sm ${isSel ? 'bg-primary text-on-primary' : 'bg-success-container border border-success-border text-on-success-container'} font-label text-label-sm">${isSel ? 'Selected' : 'Saved'}</span>
+            <button type="button" class="remove-target-row-btn px-2.5 py-1 rounded-sm bg-surface-container-high border border-outline-variant text-on-surface-variant hover:text-on-surface hover:border-warning font-label text-label-sm" data-policy-id="${escapeHtml(t.policyId)}">Remove</button>
+          </div>
         </td>
       </tr>`;
   }).join('');
@@ -505,37 +632,44 @@ function renderSavedTargets(items) {
   savedTargetsTableBody.querySelectorAll('.saved-target-row').forEach(row => {
     row.addEventListener('click', () => {
       selectedSavedPolicyId = row.dataset.policyId;
-      savedTargetsTableBody.querySelectorAll('.saved-target-row').forEach(r => {
-        r.className = r.dataset.policyId === selectedSavedPolicyId
-          ? 'saved-target-row cursor-pointer bg-primary-deep/40'
-          : 'saved-target-row cursor-pointer hover:bg-surface-container-high';
-      });
+      renderSavedTargets(savedTargetItems);
     });
   });
-}
 
-function requestDiscover() {
-  if (!hasWebView) return;
-  sendHost('targets.discover', {
-    mode: discoverMode,
-    onlyWithWindows: chkOnlyWithWindows ? chkOnlyWithWindows.checked : true
+  savedTargetsTableBody.querySelectorAll('.remove-target-row-btn').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const policyId = btn.dataset.policyId;
+      if (!policyId) return;
+      if (!hasWebView) {
+        notify(`Would remove target: ${policyId}`);
+        return;
+      }
+      sendHost('targets.remove', { policyId });
+    });
   });
+
+  updateRemoveTargetButtonState();
 }
 
 document.querySelectorAll('.segment-btn').forEach(btn => {
   btn.addEventListener('click', () => {
-    document.querySelectorAll('.segment-btn').forEach(b => {
-      b.className = 'segment-btn px-3 py-1.5 rounded-sm text-outline hover:text-on-surface font-label text-label-sm';
-    });
-    btn.className = 'segment-btn is-popping px-3 py-1.5 rounded-sm bg-primary-deep text-on-primary-deep font-label text-label-sm';
     discoverMode = btn.dataset.mode === 'installed' ? 'installed' : 'running';
+    updateDiscoverModeUi();
     if (hasWebView) {
       requestDiscover();
     } else {
-      notify(discoverMode === 'running' ? 'Showing running applications' : 'Showing installed applications');
+      notify(discoverMode === 'running' ? 'Showing running applications (preview)' : 'Showing installed applications (preview)');
     }
   });
 });
+
+if (refreshAppsBtn) {
+  refreshAppsBtn.addEventListener('click', () => {
+    if (hasWebView) requestDiscover();
+    else notify('Refreshed apps (preview)');
+  });
+}
 
 if (chkOnlyWithWindows) {
   chkOnlyWithWindows.addEventListener('change', () => {
@@ -550,7 +684,7 @@ if (browseExeBtn) {
     if (hasWebView) {
       sendHost('targets.browseExe');
     } else {
-      notify('File picker would open in the Windows app');
+      notify('File picker opens in the Windows desktop app');
     }
   });
 }
@@ -558,12 +692,12 @@ if (browseExeBtn) {
 if (addTargetBtn) {
   addTargetBtn.addEventListener('click', () => {
     if (!hasWebView) {
-      notify('Selected application added to target policies');
+      notify('Adding targets requires the Windows desktop app');
       return;
     }
     const item = selectedDiscoveredIndex >= 0 ? discoveredItems[selectedDiscoveredIndex] : null;
     if (!item || !item.executablePath) {
-      notify('Select an application first');
+      notify('Select an application from the list first', 'warning');
       return;
     }
     sendHost('targets.add', {
@@ -579,32 +713,34 @@ if (addTargetBtn) {
 if (removeTargetBtn) {
   removeTargetBtn.addEventListener('click', () => {
     if (!hasWebView) {
-      notify('Selected target policy removed in this preview');
+      notify('Removing targets requires the Windows desktop app');
       return;
     }
     if (!selectedSavedPolicyId) {
-      notify('Select a saved target policy to remove');
+      notify('Select a saved target policy to remove', 'warning');
       return;
     }
     sendHost('targets.remove', { policyId: selectedSavedPolicyId });
   });
 }
 
-bindDiscoverRowSelection();
-appSearch.addEventListener('input', applyAppSearchFilter);
+if (appSearch) {
+  appSearch.addEventListener('input', applyAppSearchFilter);
+}
 
 // Schedule
 const overnightToggleBtn = document.getElementById('overnightToggleBtn');
 const overnightCollapse = document.getElementById('overnightCollapse');
 const overnightChevron = document.getElementById('overnightChevron');
-overnightToggleBtn.addEventListener('click', () => {
-  const next = overnightCollapse.dataset.open === 'true' ? 'false' : 'true';
-  overnightCollapse.dataset.open = next;
-  overnightChevron.dataset.open = next;
-  overnightToggleBtn.setAttribute('aria-expanded', next);
-});
+if (overnightToggleBtn && overnightCollapse && overnightChevron) {
+  overnightToggleBtn.addEventListener('click', () => {
+    const next = overnightCollapse.dataset.open === 'true' ? 'false' : 'true';
+    overnightCollapse.dataset.open = next;
+    overnightChevron.dataset.open = next;
+    overnightToggleBtn.setAttribute('aria-expanded', next);
+  });
+}
 
-const dayOrder = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const dayShortMap = { Sunday: 'Sun', Monday: 'Mon', Tuesday: 'Tue', Wednesday: 'Wed', Thursday: 'Thu', Friday: 'Fri', Saturday: 'Sat' };
 
 function setDayPillState(pill, on) {
@@ -626,9 +762,9 @@ document.querySelectorAll('.day-pill').forEach(pill => {
 
 function getSelectedDays() {
   const result = [];
-  document.querySelectorAll('.day-pill').forEach((pill, i) => {
-    if (pill.dataset.on === 'true' && dayOrder[i]) {
-      result.push(dayOrder[i]);
+  document.querySelectorAll('.day-pill').forEach(pill => {
+    if (pill.dataset.on === 'true' && pill.dataset.day) {
+      result.push(pill.dataset.day);
     }
   });
   return result;
@@ -637,10 +773,10 @@ function getSelectedDays() {
 const pickerState = {
   activeStep: 'start',
   mode: 'hour',
-  start: { hour: 15, minute: 52, savedHour: 15, savedMinute: 52 },
-  end:   { hour: 16, minute: 0,  savedHour: 16, savedMinute: 0 }
+  start: { hour: 9, minute: 0, savedHour: 9, savedMinute: 0 },
+  end:   { hour: 17, minute: 0, savedHour: 17, savedMinute: 0 }
 };
-let currentArmDeg = 90;
+let currentArmDeg = 270;
 let stepAdvanceTimer = null;
 
 const stepStartBtn = document.getElementById('stepStartBtn');
@@ -656,6 +792,7 @@ const clockKnob = document.getElementById('clockKnob');
 const clockNumbers = document.getElementById('clockNumbers');
 
 function setArm(targetDeg, radius) {
+  if (!clockArm || !clockLine || !clockKnob) return;
   const normCurrent = ((currentArmDeg % 360) + 360) % 360;
   let delta = targetDeg - normCurrent;
   if (delta > 180) delta -= 360;
@@ -667,6 +804,7 @@ function setArm(targetDeg, radius) {
 }
 
 function renderUnifiedPicker() {
+  if (!stepStartBtn || !stepEndBtn || !summaryStart || !summaryEnd || !pickerActiveLabel || !pickerHourBtn || !pickerMinBtn || !clockNumbers) return;
   const step = pickerState.activeStep;
   const cur = pickerState[step];
   summaryStart.textContent = `${String(pickerState.start.hour).padStart(2, '0')}:${String(pickerState.start.minute).padStart(2, '0')}`;
@@ -678,7 +816,8 @@ function renderUnifiedPicker() {
   stepStartBtn.className = step === 'start' ? activeTabCls : inactiveTabCls;
   stepEndBtn.className = step === 'end' ? activeTabCls : inactiveTabCls;
   pickerActiveLabel.textContent = step === 'start' ? 'Start time' : 'End time';
-  document.getElementById('pickerNextOkBtn').textContent = step === 'start' ? 'NEXT: END TIME' : 'OK';
+  const nextBtn = document.getElementById('pickerNextOkBtn');
+  if (nextBtn) nextBtn.textContent = step === 'start' ? 'NEXT: END TIME' : 'OK';
   pickerHourBtn.textContent = String(cur.hour).padStart(2, '0');
   pickerMinBtn.textContent = String(cur.minute).padStart(2, '0');
   pickerHourBtn.className = `font-display text-display-lg tabular-nums leading-none px-1.5 py-0.5 rounded-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-tint ${pickerState.mode === 'hour' ? 'text-on-primary' : 'text-primary-tint/60'}`;
@@ -708,7 +847,7 @@ function renderUnifiedPicker() {
         clearTimeout(stepAdvanceTimer);
         cur.hour = h;
         renderUnifiedPicker();
-        stepAdvanceTimer = setTimeout(() => { pickerState.mode = 'minute'; renderUnifiedPicker(); }, 260);
+        stepAdvanceTimer = setTimeout(() => { pickerState.mode = 'minute'; renderUnifiedPicker(); }, 220);
       });
       clockNumbers.appendChild(btn);
     });
@@ -724,7 +863,7 @@ function renderUnifiedPicker() {
         clearTimeout(stepAdvanceTimer);
         cur.hour = h;
         renderUnifiedPicker();
-        stepAdvanceTimer = setTimeout(() => { pickerState.mode = 'minute'; renderUnifiedPicker(); }, 260);
+        stepAdvanceTimer = setTimeout(() => { pickerState.mode = 'minute'; renderUnifiedPicker(); }, 220);
       });
       clockNumbers.appendChild(btn);
     });
@@ -743,7 +882,7 @@ function renderUnifiedPicker() {
         cur.minute = m;
         renderUnifiedPicker();
         if (pickerState.activeStep === 'start') {
-          stepAdvanceTimer = setTimeout(() => { pickerState.activeStep = 'end'; pickerState.mode = 'hour'; renderUnifiedPicker(); }, 300);
+          stepAdvanceTimer = setTimeout(() => { pickerState.activeStep = 'end'; pickerState.mode = 'hour'; renderUnifiedPicker(); }, 260);
         }
       });
       clockNumbers.appendChild(btn);
@@ -751,32 +890,38 @@ function renderUnifiedPicker() {
   }
 }
 
-stepStartBtn.addEventListener('click', () => { clearTimeout(stepAdvanceTimer); pickerState.activeStep = 'start'; pickerState.mode = 'hour'; renderUnifiedPicker(); });
-stepEndBtn.addEventListener('click', () => { clearTimeout(stepAdvanceTimer); pickerState.activeStep = 'end'; pickerState.mode = 'hour'; renderUnifiedPicker(); });
-pickerHourBtn.addEventListener('click', () => { clearTimeout(stepAdvanceTimer); pickerState.mode = 'hour'; renderUnifiedPicker(); });
-pickerMinBtn.addEventListener('click', () => { clearTimeout(stepAdvanceTimer); pickerState.mode = 'minute'; renderUnifiedPicker(); });
-document.getElementById('pickerCancelBtn').addEventListener('click', () => {
-  clearTimeout(stepAdvanceTimer);
-  pickerState.start.hour = pickerState.start.savedHour;
-  pickerState.start.minute = pickerState.start.savedMinute;
-  pickerState.end.hour = pickerState.end.savedHour;
-  pickerState.end.minute = pickerState.end.savedMinute;
-  pickerState.activeStep = 'start'; pickerState.mode = 'hour';
-  renderUnifiedPicker();
-  notify('Time range reset');
-});
-document.getElementById('pickerNextOkBtn').addEventListener('click', () => {
-  clearTimeout(stepAdvanceTimer);
-  if (pickerState.activeStep === 'start') {
-    pickerState.activeStep = 'end'; pickerState.mode = 'hour'; renderUnifiedPicker();
-  } else {
-    pickerState.start.savedHour = pickerState.start.hour;
-    pickerState.start.savedMinute = pickerState.start.minute;
-    pickerState.end.savedHour = pickerState.end.hour;
-    pickerState.end.savedMinute = pickerState.end.minute;
-    notify(`Window time set: ${summaryStart.textContent} → ${summaryEnd.textContent}`);
-  }
-});
+if (stepStartBtn) stepStartBtn.addEventListener('click', () => { clearTimeout(stepAdvanceTimer); pickerState.activeStep = 'start'; pickerState.mode = 'hour'; renderUnifiedPicker(); });
+if (stepEndBtn) stepEndBtn.addEventListener('click', () => { clearTimeout(stepAdvanceTimer); pickerState.activeStep = 'end'; pickerState.mode = 'hour'; renderUnifiedPicker(); });
+if (pickerHourBtn) pickerHourBtn.addEventListener('click', () => { clearTimeout(stepAdvanceTimer); pickerState.mode = 'hour'; renderUnifiedPicker(); });
+if (pickerMinBtn) pickerMinBtn.addEventListener('click', () => { clearTimeout(stepAdvanceTimer); pickerState.mode = 'minute'; renderUnifiedPicker(); });
+const pickerCancelBtn = document.getElementById('pickerCancelBtn');
+if (pickerCancelBtn) {
+  pickerCancelBtn.addEventListener('click', () => {
+    clearTimeout(stepAdvanceTimer);
+    pickerState.start.hour = pickerState.start.savedHour;
+    pickerState.start.minute = pickerState.start.savedMinute;
+    pickerState.end.hour = pickerState.end.savedHour;
+    pickerState.end.minute = pickerState.end.savedMinute;
+    pickerState.activeStep = 'start'; pickerState.mode = 'hour';
+    renderUnifiedPicker();
+    notify('Time range reset');
+  });
+}
+const pickerNextOkBtn = document.getElementById('pickerNextOkBtn');
+if (pickerNextOkBtn) {
+  pickerNextOkBtn.addEventListener('click', () => {
+    clearTimeout(stepAdvanceTimer);
+    if (pickerState.activeStep === 'start') {
+      pickerState.activeStep = 'end'; pickerState.mode = 'hour'; renderUnifiedPicker();
+    } else {
+      pickerState.start.savedHour = pickerState.start.hour;
+      pickerState.start.savedMinute = pickerState.start.minute;
+      pickerState.end.savedHour = pickerState.end.hour;
+      pickerState.end.savedMinute = pickerState.end.minute;
+      notify(`Window time set: ${summaryStart.textContent} → ${summaryEnd.textContent}`);
+    }
+  });
+}
 renderUnifiedPicker();
 
 const nowDate = new Date();
@@ -793,26 +938,38 @@ function formatBigDate(iso) { if (!iso) return 'Always active'; const [y, m, d] 
 function renderDatePicker() {
   const step = datePickerState.activeStep;
   const curIso = datePickerState[step];
-  document.getElementById('dateSummaryStart').textContent = formatShortDate(datePickerState.start);
-  document.getElementById('dateSummaryEnd').textContent = formatShortDate(datePickerState.end);
-  const sBtn = document.getElementById('dateStepStartBtn'), eBtn = document.getElementById('dateStepEndBtn');
+  const dateSummaryStart = document.getElementById('dateSummaryStart');
+  const dateSummaryEnd = document.getElementById('dateSummaryEnd');
+  const sBtn = document.getElementById('dateStepStartBtn');
+  const eBtn = document.getElementById('dateStepEndBtn');
+  const activeLbl = document.getElementById('datePickerActiveLabel');
+  const bigDisp = document.getElementById('datePickerBigDisplay');
+  const yearDisp = document.getElementById('datePickerYearDisplay');
+  const nextOk = document.getElementById('datePickerNextOkBtn');
+  const calPrev = document.getElementById('calPrevMonth');
+  const calMonthLabel = document.getElementById('calMonthLabel');
+  const grid = document.getElementById('calDaysGrid');
+  if (!grid || !sBtn || !eBtn) return;
+
+  if (dateSummaryStart) dateSummaryStart.textContent = formatShortDate(datePickerState.start);
+  if (dateSummaryEnd) dateSummaryEnd.textContent = formatShortDate(datePickerState.end);
   sBtn.setAttribute('aria-selected', step === 'start' ? 'true' : 'false');
   eBtn.setAttribute('aria-selected', step === 'end' ? 'true' : 'false');
   const activeTabCls = 'flex items-center justify-between gap-2 px-3 py-2 rounded bg-primary-deep border border-primary text-on-primary-deep font-label text-label-sm transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-tint';
   const inactiveTabCls = 'flex items-center justify-between gap-2 px-3 py-2 rounded bg-surface-container border border-outline-variant text-outline hover:text-on-surface font-label text-label-sm transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-tint';
   sBtn.className = step === 'start' ? activeTabCls : inactiveTabCls;
   eBtn.className = step === 'end' ? activeTabCls : inactiveTabCls;
-  document.getElementById('datePickerActiveLabel').textContent = step === 'start' ? 'Start date (optional)' : 'End date (optional)';
-  document.getElementById('datePickerBigDisplay').textContent = formatBigDate(curIso);
-  document.getElementById('datePickerYearDisplay').textContent = curIso ? curIso.split('-')[0] : String(datePickerState.viewYear);
-  document.getElementById('datePickerNextOkBtn').textContent = step === 'start' ? 'NEXT: END DATE' : 'OK';
+  if (activeLbl) activeLbl.textContent = step === 'start' ? 'Start date (optional)' : 'End date (optional)';
+  if (bigDisp) bigDisp.textContent = formatBigDate(curIso);
+  if (yearDisp) yearDisp.textContent = curIso ? curIso.split('-')[0] : String(datePickerState.viewYear);
+  if (nextOk) nextOk.textContent = step === 'start' ? 'NEXT: END DATE' : 'OK';
 
-  const calPrev = document.getElementById('calPrevMonth');
-  const isAtMinMonth = datePickerState.viewYear === todayYear && datePickerState.viewMonth === todayMonth;
-  calPrev.disabled = isAtMinMonth;
-  calPrev.className = `w-7 h-7 rounded-full flex items-center justify-center transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-tint ${isAtMinMonth ? 'text-outline/40 cursor-not-allowed' : 'text-on-surface-variant hover:bg-surface-container-highest'}`;
-  document.getElementById('calMonthLabel').textContent = `${monthNames[datePickerState.viewMonth]} ${datePickerState.viewYear}`;
-  const grid = document.getElementById('calDaysGrid');
+  if (calPrev) {
+    const isAtMinMonth = datePickerState.viewYear === todayYear && datePickerState.viewMonth === todayMonth;
+    calPrev.disabled = isAtMinMonth;
+    calPrev.className = `w-7 h-7 rounded-full flex items-center justify-center transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-tint ${isAtMinMonth ? 'text-outline/40 cursor-not-allowed' : 'text-on-surface-variant hover:bg-surface-container-highest'}`;
+  }
+  if (calMonthLabel) calMonthLabel.textContent = `${monthNames[datePickerState.viewMonth]} ${datePickerState.viewYear}`;
   grid.innerHTML = '';
 
   const firstDay = new Date(datePickerState.viewYear, datePickerState.viewMonth, 1).getDay();
@@ -848,37 +1005,54 @@ function renderDatePicker() {
     grid.appendChild(btn);
   }
 }
-document.getElementById('dateStepStartBtn').addEventListener('click', () => { datePickerState.activeStep = 'start'; renderDatePicker(); });
-document.getElementById('dateStepEndBtn').addEventListener('click', () => { datePickerState.activeStep = 'end'; renderDatePicker(); });
-document.getElementById('calPrevMonth').addEventListener('click', () => {
-  if (datePickerState.viewYear === todayYear && datePickerState.viewMonth === todayMonth) return;
-  datePickerState.viewMonth--;
-  if (datePickerState.viewMonth < 0) { datePickerState.viewMonth = 11; datePickerState.viewYear--; }
-  renderDatePicker();
-});
-document.getElementById('calNextMonth').addEventListener('click', () => {
-  datePickerState.viewMonth++;
-  if (datePickerState.viewMonth > 11) { datePickerState.viewMonth = 0; datePickerState.viewYear++; }
-  renderDatePicker();
-});
-document.getElementById('datePickerClearBtn').addEventListener('click', () => { datePickerState.start = null; datePickerState.end = null; datePickerState.activeStep = 'start'; renderDatePicker(); notify('Optional dates cleared (Always active)'); });
-document.getElementById('datePickerCancelBtn').addEventListener('click', () => { datePickerState.start = datePickerState.savedStart; datePickerState.end = datePickerState.savedEnd; datePickerState.activeStep = 'start'; renderDatePicker(); notify('Date range reset'); });
-document.getElementById('datePickerNextOkBtn').addEventListener('click', () => {
-  if (datePickerState.activeStep === 'start') { datePickerState.activeStep = 'end'; renderDatePicker(); }
-  else {
-    datePickerState.savedStart = datePickerState.start; datePickerState.savedEnd = datePickerState.end;
-    const label = (datePickerState.start || datePickerState.end) ? `${formatShortDate(datePickerState.start)} → ${formatShortDate(datePickerState.end)}` : 'Always active';
-    notify(`Date range set: ${label}`);
-  }
-});
+
+const dateStepStartBtn = document.getElementById('dateStepStartBtn');
+const dateStepEndBtn = document.getElementById('dateStepEndBtn');
+const calPrevMonth = document.getElementById('calPrevMonth');
+const calNextMonth = document.getElementById('calNextMonth');
+const datePickerClearBtn = document.getElementById('datePickerClearBtn');
+const datePickerCancelBtn = document.getElementById('datePickerCancelBtn');
+const datePickerNextOkBtn = document.getElementById('datePickerNextOkBtn');
+
+if (dateStepStartBtn) dateStepStartBtn.addEventListener('click', () => { datePickerState.activeStep = 'start'; renderDatePicker(); });
+if (dateStepEndBtn) dateStepEndBtn.addEventListener('click', () => { datePickerState.activeStep = 'end'; renderDatePicker(); });
+if (calPrevMonth) {
+  calPrevMonth.addEventListener('click', () => {
+    if (datePickerState.viewYear === todayYear && datePickerState.viewMonth === todayMonth) return;
+    datePickerState.viewMonth--;
+    if (datePickerState.viewMonth < 0) { datePickerState.viewMonth = 11; datePickerState.viewYear--; }
+    renderDatePicker();
+  });
+}
+if (calNextMonth) {
+  calNextMonth.addEventListener('click', () => {
+    datePickerState.viewMonth++;
+    if (datePickerState.viewMonth > 11) { datePickerState.viewMonth = 0; datePickerState.viewYear++; }
+    renderDatePicker();
+  });
+}
+if (datePickerClearBtn) datePickerClearBtn.addEventListener('click', () => { datePickerState.start = null; datePickerState.end = null; datePickerState.activeStep = 'start'; renderDatePicker(); notify('Optional dates cleared (Always active)'); });
+if (datePickerCancelBtn) datePickerCancelBtn.addEventListener('click', () => { datePickerState.start = datePickerState.savedStart; datePickerState.end = datePickerState.savedEnd; datePickerState.activeStep = 'start'; renderDatePicker(); notify('Date range reset'); });
+if (datePickerNextOkBtn) {
+  datePickerNextOkBtn.addEventListener('click', () => {
+    if (datePickerState.activeStep === 'start') { datePickerState.activeStep = 'end'; renderDatePicker(); }
+    else {
+      datePickerState.savedStart = datePickerState.start; datePickerState.savedEnd = datePickerState.end;
+      const label = (datePickerState.start || datePickerState.end) ? `${formatShortDate(datePickerState.start)} → ${formatShortDate(datePickerState.end)}` : 'Always active';
+      notify(`Date range set: ${label}`);
+    }
+  });
+}
 renderDatePicker();
 
 let scheduleWindows = [];
 let selectedScheduleId = null;
+let lastScheduleTzDisplay = '';
 const scheduleTableBody = document.getElementById('scheduleTableBody');
 const windowIdInput = document.getElementById('windowId');
 const selectedWindowLabel = document.getElementById('selectedWindowLabel');
 const chkWindowEnabled = document.getElementById('chkWindowEnabled');
+const newWindowBtn = document.getElementById('newWindowBtn');
 const saveWindowBtn = document.getElementById('saveWindowBtn');
 const removeWindowBtn = document.getElementById('removeWindowBtn');
 
@@ -889,11 +1063,33 @@ function parseTimeHm(hm) {
   return { hour: h, minute: m };
 }
 
+function resetWindowEditor() {
+  selectedScheduleId = null;
+  if (windowIdInput) windowIdInput.value = '';
+  if (selectedWindowLabel) selectedWindowLabel.textContent = 'New window';
+  pickerState.start = { hour: 9, minute: 0, savedHour: 9, savedMinute: 0 };
+  pickerState.end = { hour: 17, minute: 0, savedHour: 17, savedMinute: 0 };
+  pickerState.activeStep = 'start';
+  pickerState.mode = 'hour';
+  renderUnifiedPicker();
+  datePickerState.start = null;
+  datePickerState.end = null;
+  datePickerState.savedStart = null;
+  datePickerState.savedEnd = null;
+  datePickerState.activeStep = 'start';
+  renderDatePicker();
+  const weekdays = new Set(['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday']);
+  document.querySelectorAll('.day-pill').forEach(pill => setDayPillState(pill, weekdays.has(pill.dataset.day)));
+  if (chkWindowEnabled) chkWindowEnabled.checked = true;
+  if (removeWindowBtn) removeWindowBtn.disabled = true;
+  if (windowIdInput) windowIdInput.focus();
+}
+
 function loadWindowIntoEditor(w) {
   if (!w) return;
   selectedScheduleId = w.windowId;
   if (windowIdInput) windowIdInput.value = w.windowId || '';
-  if (selectedWindowLabel) selectedWindowLabel.textContent = `Selected window: ${w.windowId || 'new'}`;
+  if (selectedWindowLabel) selectedWindowLabel.textContent = `Editing window: ${w.windowId || 'new'}`;
 
   const s = parseTimeHm(w.startLocal);
   const e = parseTimeHm(w.endLocal);
@@ -908,32 +1104,20 @@ function loadWindowIntoEditor(w) {
   renderDatePicker();
 
   const activeSet = new Set(Array.isArray(w.daysOfWeek) ? w.daysOfWeek : []);
-  document.querySelectorAll('.day-pill').forEach((pill, i) => {
-    setDayPillState(pill, activeSet.has(dayOrder[i]));
+  document.querySelectorAll('.day-pill').forEach(pill => {
+    setDayPillState(pill, activeSet.has(pill.dataset.day));
   });
 
   if (chkWindowEnabled) chkWindowEnabled.checked = w.enabled !== false;
+  if (removeWindowBtn) removeWindowBtn.disabled = false;
 }
 
-function renderScheduleList(data) {
-  scheduleWindows = Array.isArray(data?.items) ? data.items : [];
-  const tzDisplay = data?.timeZoneDisplayName || data?.timeZoneId || '';
-  const tzText = document.getElementById('timeZoneText');
-  if (tzText && tzDisplay) tzText.textContent = tzDisplay;
-
-  const enabledCount = scheduleWindows.filter(w => w.enabled !== false).length;
-  const badge = document.getElementById('scheduleCountBadge');
-  if (badge) badge.textContent = `${enabledCount} enabled window${enabledCount === 1 ? '' : 's'}`;
-
+function renderScheduleTableRows() {
   if (!scheduleTableBody) return;
   if (scheduleWindows.length === 0) {
-    selectedScheduleId = null;
     scheduleTableBody.innerHTML = '<tr><td colspan="7" class="px-4 py-6 text-center font-body text-body-sm text-outline" data-design-text-token="body-sm">No schedule windows configured.</td></tr>';
+    if (removeWindowBtn) removeWindowBtn.disabled = true;
     return;
-  }
-
-  if (!selectedScheduleId || !scheduleWindows.some(w => w.windowId === selectedScheduleId)) {
-    selectedScheduleId = scheduleWindows[0].windowId;
   }
 
   scheduleTableBody.innerHTML = scheduleWindows.map(w => {
@@ -952,9 +1136,12 @@ function renderScheduleList(data) {
         <td class="px-4 py-3 font-mono text-mono-sm text-on-surface-variant tabular-nums" data-design-text-token="mono-sm">${escapeHtml(w.endLocal)}</td>
         <td class="px-4 py-3 font-body text-body-sm text-on-surface-variant" data-design-text-token="body-sm">${escapeHtml(dateLabel)}</td>
         <td class="px-4 py-3 font-body text-body-sm text-on-surface-variant" data-design-text-token="body-sm">${escapeHtml(daysLabel)}</td>
-        <td class="px-4 py-3 font-body text-body-sm text-on-surface-variant" data-design-text-token="body-sm">${escapeHtml(tzDisplay || w.timeZoneId || 'Local')}</td>
-        <td class="px-4 py-3 text-right">
-          <span class="inline-flex items-center px-2.5 py-1 rounded-sm ${enabled ? 'bg-success-container border border-success-border text-on-success-container' : 'bg-surface-container-high border border-outline-variant text-outline'} font-label text-label-sm" data-design-text-token="label-sm">${enabled ? 'Yes' : 'No'}</span>
+        <td class="px-4 py-3 font-body text-body-sm text-on-surface-variant" data-design-text-token="body-sm">${escapeHtml(lastScheduleTzDisplay || w.timeZoneId || 'Local')}</td>
+        <td class="px-4 py-3 text-right whitespace-nowrap">
+          <div class="inline-flex items-center gap-2">
+            <button type="button" class="toggle-window-btn px-2.5 py-1 rounded-sm ${enabled ? 'bg-success-container border border-success-border text-on-success-container' : 'bg-surface-container-high border border-outline-variant text-outline'} font-label text-label-sm" data-window-id="${escapeHtml(w.windowId)}">${enabled ? 'Enabled' : 'Disabled'}</button>
+            <button type="button" class="remove-window-row-btn px-2.5 py-1 rounded-sm bg-surface-container-high border border-outline-variant text-on-surface-variant hover:text-on-surface hover:border-warning font-label text-label-sm" data-window-id="${escapeHtml(w.windowId)}">Remove</button>
+          </div>
         </td>
       </tr>`;
   }).join('');
@@ -964,37 +1151,110 @@ function renderScheduleList(data) {
       const target = scheduleWindows.find(w => w.windowId === row.dataset.windowId);
       if (target) {
         loadWindowIntoEditor(target);
-        scheduleTableBody.querySelectorAll('.schedule-row').forEach(r => {
-          r.className = r.dataset.windowId === selectedScheduleId
-            ? 'schedule-row cursor-pointer bg-primary-deep/40'
-            : 'schedule-row cursor-pointer hover:bg-surface-container-high';
-        });
+        renderScheduleTableRows();
       }
     });
   });
 
+  scheduleTableBody.querySelectorAll('.toggle-window-btn').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const target = scheduleWindows.find(w => w.windowId === btn.dataset.windowId);
+      if (!target) return;
+      if (!hasWebView) {
+        notify(`Would toggle ${target.windowId}`);
+        return;
+      }
+      selectedScheduleId = target.windowId;
+      sendHost('schedule.save', {
+        windowId: target.windowId,
+        startLocal: target.startLocal,
+        endLocal: target.endLocal,
+        startDate: target.startDate || null,
+        endDate: target.endDate || null,
+        daysOfWeek: Array.isArray(target.daysOfWeek) ? target.daysOfWeek : [],
+        enabled: target.enabled === false
+      });
+    });
+  });
+
+  scheduleTableBody.querySelectorAll('.remove-window-row-btn').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const id = btn.dataset.windowId;
+      if (!id) return;
+      if (!hasWebView) {
+        notify(`Would remove window: ${id}`);
+        return;
+      }
+      sendHost('schedule.remove', { windowId: id });
+    });
+  });
+
+  if (removeWindowBtn) removeWindowBtn.disabled = !selectedScheduleId;
+}
+
+function renderScheduleList(data) {
+  scheduleWindows = Array.isArray(data?.items) ? data.items : [];
+  lastScheduleTzDisplay = data?.timeZoneDisplayName || data?.timeZoneId || '';
+  const tzText = document.getElementById('timeZoneText');
+  if (tzText && lastScheduleTzDisplay) tzText.textContent = lastScheduleTzDisplay;
+
+  const enabledCount = scheduleWindows.filter(w => w.enabled !== false).length;
+  const badge = document.getElementById('scheduleCountBadge');
+  if (badge) badge.textContent = `${enabledCount} enabled window${enabledCount === 1 ? '' : 's'}`;
+
+  if (scheduleWindows.length === 0) {
+    selectedScheduleId = null;
+    renderScheduleTableRows();
+    return;
+  }
+
+  if (!selectedScheduleId || !scheduleWindows.some(w => w.windowId === selectedScheduleId)) {
+    selectedScheduleId = scheduleWindows[0].windowId;
+  }
+
+  renderScheduleTableRows();
   const active = scheduleWindows.find(w => w.windowId === selectedScheduleId);
   if (active) loadWindowIntoEditor(active);
+}
+
+if (windowIdInput) {
+  windowIdInput.addEventListener('input', () => {
+    const val = windowIdInput.value.trim();
+    if (selectedWindowLabel) {
+      selectedWindowLabel.textContent = val ? `Editing window: ${val}` : 'New window';
+    }
+  });
+}
+
+if (newWindowBtn) {
+  newWindowBtn.addEventListener('click', () => {
+    resetWindowEditor();
+    renderScheduleTableRows();
+  });
 }
 
 if (saveWindowBtn) {
   saveWindowBtn.addEventListener('click', () => {
     const id = windowIdInput ? windowIdInput.value.trim() : '';
     if (!id) {
-      notify('Enter a Window ID before saving');
+      notify('Enter a Window ID before saving', 'warning');
+      if (windowIdInput) windowIdInput.focus();
       return;
     }
     const startLocal = `${String(pickerState.start.hour).padStart(2, '0')}:${String(pickerState.start.minute).padStart(2, '0')}`;
     const endLocal = `${String(pickerState.end.hour).padStart(2, '0')}:${String(pickerState.end.minute).padStart(2, '0')}`;
     const daysOfWeek = getSelectedDays();
     if (daysOfWeek.length === 0) {
-      notify('Select at least one day of the week');
+      notify('Select at least one day of the week', 'warning');
       return;
     }
     if (!hasWebView) {
-      notify('Schedule window saved in this preview');
+      notify('Saving windows requires the Windows desktop app');
       return;
     }
+    selectedScheduleId = id;
     sendHost('schedule.save', {
       windowId: id,
       startLocal,
@@ -1011,11 +1271,11 @@ if (removeWindowBtn) {
   removeWindowBtn.addEventListener('click', () => {
     const id = (windowIdInput && windowIdInput.value.trim()) || selectedScheduleId;
     if (!id) {
-      notify('Select a schedule window to remove');
+      notify('Select a schedule window to remove', 'warning');
       return;
     }
     if (!hasWebView) {
-      notify('Selected schedule window would be removed');
+      notify('Removing windows requires the Windows desktop app');
       return;
     }
     sendHost('schedule.remove', { windowId: id });
@@ -1040,11 +1300,13 @@ const cooldownTableBody = document.getElementById('cooldownTableBody');
 let selectedPendingId = null;
 
 function setStartupToggleVisual(enabled) {
-  chkStartup.checked = !!enabled;
-  startupSwitch.setAttribute('aria-checked', String(!!enabled));
-  startupTrack.className = enabled
-    ? 'toggle-track relative inline-flex items-center w-11 h-6 rounded-full bg-primary border border-primary-bright p-0.5'
-    : 'toggle-track relative inline-flex items-center w-11 h-6 rounded-full bg-surface-container-highest border border-outline-variant p-0.5';
+  if (chkStartup) chkStartup.checked = !!enabled;
+  if (startupSwitch) startupSwitch.setAttribute('aria-checked', String(!!enabled));
+  if (startupTrack) {
+    startupTrack.className = enabled
+      ? 'toggle-track relative inline-flex items-center w-11 h-6 rounded-full bg-primary border border-primary-bright p-0.5'
+      : 'toggle-track relative inline-flex items-center w-11 h-6 rounded-full bg-surface-container-highest border border-outline-variant p-0.5';
+  }
 }
 
 function updateDetectionLockUi(locked) {
@@ -1052,7 +1314,16 @@ function updateDetectionLockUi(locked) {
   if (lockBadgeText && hasWebView) {
     lockBadgeText.textContent = locked ? 'Locked · Active window/monitoring' : 'Unlocked · Local configuration';
   }
-  const controls = [inputThreshold, inputConfirmCount, inputGraceMs, inputFrameAge, inputQueueCap, inputCpuThreads, inputManifest, document.getElementById('resetDefaultsBtn')];
+  const controls = [
+    inputThreshold,
+    inputConfirmCount,
+    inputGraceMs,
+    inputFrameAge,
+    inputQueueCap,
+    inputCpuThreads,
+    inputManifest,
+    document.getElementById('resetDefaultsBtn')
+  ];
   controls.forEach(el => {
     if (!el) return;
     el.disabled = !!locked;
@@ -1063,20 +1334,22 @@ function updateDetectionLockUi(locked) {
 
 function renderSettingsData(data) {
   if (!data) return;
-  if (typeof data.positiveThreshold === 'number') inputThreshold.value = data.positiveThreshold.toFixed(2);
-  if (typeof data.confirmationCount === 'number') inputConfirmCount.value = String(data.confirmationCount);
-  if (typeof data.gracePeriodMs === 'number') inputGraceMs.value = String(data.gracePeriodMs);
-  if (typeof data.maxFrameAgeMs === 'number') inputFrameAge.value = String(data.maxFrameAgeMs);
-  if (typeof data.queueCapacity === 'number') inputQueueCap.value = String(data.queueCapacity);
-  if (typeof data.cpuThreadLimit === 'number') inputCpuThreads.value = String(data.cpuThreadLimit);
-  if (typeof data.auditRetentionDays === 'number') inputAuditDays.value = String(data.auditRetentionDays);
-  if (typeof data.auditMaxEntries === 'number') inputAuditMax.value = String(data.auditMaxEntries);
-  if (typeof data.modelManifestPath === 'string') inputManifest.value = data.modelManifestPath;
+  if (inputThreshold && typeof data.positiveThreshold === 'number') inputThreshold.value = data.positiveThreshold.toFixed(2);
+  if (inputConfirmCount && typeof data.confirmationCount === 'number') inputConfirmCount.value = String(data.confirmationCount);
+  if (inputGraceMs && typeof data.gracePeriodMs === 'number') inputGraceMs.value = String(data.gracePeriodMs);
+  if (inputFrameAge && typeof data.maxFrameAgeMs === 'number') inputFrameAge.value = String(data.maxFrameAgeMs);
+  if (inputQueueCap && typeof data.queueCapacity === 'number') inputQueueCap.value = String(data.queueCapacity);
+  if (inputCpuThreads && typeof data.cpuThreadLimit === 'number') inputCpuThreads.value = String(data.cpuThreadLimit);
+  if (inputAuditDays && typeof data.auditRetentionDays === 'number') inputAuditDays.value = String(data.auditRetentionDays);
+  if (inputAuditMax && typeof data.auditMaxEntries === 'number') inputAuditMax.value = String(data.auditMaxEntries);
+  if (inputManifest && typeof data.modelManifestPath === 'string') inputManifest.value = data.modelManifestPath;
   setStartupToggleVisual(!!data.startWithWindows);
 
   const modelStatusTitle = document.getElementById('modelStatusTitle');
   const modelStatusDesc = document.getElementById('modelStatusDesc');
   const modelStatusBanner = document.getElementById('modelStatusBanner');
+  const modelStatusDot = document.getElementById('modelStatusDot');
+  const modelStatusChip = document.getElementById('modelStatusChip');
   if (modelStatusTitle && modelStatusDesc && modelStatusBanner) {
     const ready = !!data.modelReady;
     modelStatusTitle.textContent = ready ? 'Verified · Ready' : 'Not Ready · Fail-Closed';
@@ -1084,6 +1357,11 @@ function renderSettingsData(data) {
     modelStatusBanner.className = ready
       ? 'flex flex-wrap items-center justify-between gap-3 rounded-md bg-success-container border border-success-border px-4 py-3 text-on-success-container'
       : 'flex flex-wrap items-center justify-between gap-3 rounded-md bg-warning-container border border-warning-border px-4 py-3 text-on-warning-container';
+    if (modelStatusDot) modelStatusDot.className = `w-2.5 h-2.5 rounded-full shrink-0 ${ready ? 'bg-success' : 'bg-warning'}`;
+    if (modelStatusChip) {
+      modelStatusChip.textContent = ready ? 'ONNX OK' : 'CHECK';
+      modelStatusChip.className = `px-2.5 py-1 rounded-sm bg-surface-container-lowest/40 border ${ready ? 'border-success-border' : 'border-warning-border'} font-mono text-mono-sm`;
+    }
   }
 
   updateDetectionLockUi(!!data.detectionSettingsLocked);
@@ -1135,8 +1413,8 @@ function renderDiagnosticsStatus(data) {
 
   if (adbHeaderBadge) adbHeaderBadge.textContent = data.tamperValid ? 'Local · Ready' : 'Local · Check';
   if (adbBridgeStatus) {
-    adbBridgeStatus.textContent = data.localOnly ? '127.0.0.1 · Local only (no ADB)' : 'Unavailable';
-    adbBridgeStatus.className = 'font-mono text-mono-sm text-on-surface';
+    adbBridgeStatus.textContent = data.localOnly ? '127.0.0.1 · Local only (no cloud)' : 'Unavailable';
+    adbBridgeStatus.className = `font-mono text-mono-sm ${data.localOnly ? 'text-success' : 'text-warning'}`;
   }
   if (adbLockPolicy) {
     adbLockPolicy.textContent = data.tamperValid
@@ -1148,115 +1426,149 @@ function renderDiagnosticsStatus(data) {
   }
 }
 
-startupSwitch.addEventListener('click', () => {
-  const next = !chkStartup.checked;
-  setStartupToggleVisual(next);
-  notify(`Start with Windows ${next ? 'enabled' : 'disabled'} (save to apply)`);
-});
+if (startupSwitch) {
+  startupSwitch.addEventListener('click', () => {
+    const next = chkStartup ? !chkStartup.checked : false;
+    setStartupToggleVisual(next);
+    notify(`Start with Windows ${next ? 'enabled' : 'disabled'} (click Save Settings to apply)`);
+  });
+}
 
 const adbToggleBtn = document.getElementById('adbToggleBtn');
 const adbCollapse = document.getElementById('adbCollapse');
 const adbChevron = document.getElementById('adbChevron');
-adbToggleBtn.addEventListener('click', () => {
-  const next = adbCollapse.dataset.open === 'true' ? 'false' : 'true';
-  adbCollapse.dataset.open = next;
-  adbChevron.dataset.open = next;
-  adbToggleBtn.setAttribute('aria-expanded', next);
-  if (next === 'true' && hasWebView) {
-    sendHost('diagnostics.check');
-  }
-});
-document.getElementById('runAdbCheckBtn').addEventListener('click', () => {
-  if (hasWebView) {
-    sendHost('diagnostics.check');
-  } else {
-    document.getElementById('adbHeartbeatText').textContent = 'Preview mode · 127.0.0.1 local only';
-    notify('Local diagnostics checked in preview');
-  }
-});
+if (adbToggleBtn && adbCollapse && adbChevron) {
+  adbToggleBtn.addEventListener('click', () => {
+    const next = adbCollapse.dataset.open === 'true' ? 'false' : 'true';
+    adbCollapse.dataset.open = next;
+    adbChevron.dataset.open = next;
+    adbToggleBtn.setAttribute('aria-expanded', next);
+    if (next === 'true' && hasWebView) {
+      sendHost('diagnostics.check');
+    }
+  });
+}
+
+const runAdbCheckBtn = document.getElementById('runAdbCheckBtn');
+if (runAdbCheckBtn) {
+  runAdbCheckBtn.addEventListener('click', () => {
+    if (hasWebView) {
+      sendHost('diagnostics.check');
+      notify('Diagnostics checked');
+    } else {
+      const hb = document.getElementById('adbHeartbeatText');
+      if (hb) hb.textContent = 'Preview mode · local only';
+      notify('Local diagnostics checked in preview');
+    }
+  });
+}
 
 const unlockModal = document.getElementById('unlockModal');
 let modalCloseTimer = null;
-function openModal() { clearTimeout(modalCloseTimer); unlockModal.hidden = false; unlockModal.dataset.state = 'open'; }
+function openModal() {
+  if (!unlockModal) return;
+  clearTimeout(modalCloseTimer);
+  unlockModal.hidden = false;
+  unlockModal.dataset.state = 'open';
+}
 function closeModal() {
-  if (unlockModal.hidden || unlockModal.dataset.state === 'closing') return;
+  if (!unlockModal || unlockModal.hidden || unlockModal.dataset.state === 'closing') return;
   unlockModal.dataset.state = 'closing';
   modalCloseTimer = setTimeout(() => { unlockModal.hidden = true; unlockModal.dataset.state = 'closed'; }, 160);
 }
-document.getElementById('openUnlockModalBtn').addEventListener('click', openModal);
-document.getElementById('closeUnlockModalX').addEventListener('click', closeModal);
-document.getElementById('cancelUnlockBtn').addEventListener('click', closeModal);
-unlockModal.addEventListener('click', (e) => { if (e.target === unlockModal) closeModal(); });
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !unlockModal.hidden) closeModal(); });
-document.getElementById('confirmUnlockBtn').addEventListener('click', () => {
-  document.getElementById('lockBadgeText').textContent = 'Unlocked · 04:59';
-  closeModal();
-  notify('Temporary unlock requested (tamper guard remains enforced during active windows)');
-});
+const openUnlockModalBtn = document.getElementById('openUnlockModalBtn');
+const closeUnlockModalX = document.getElementById('closeUnlockModalX');
+const cancelUnlockBtn = document.getElementById('cancelUnlockBtn');
+const confirmUnlockBtn = document.getElementById('confirmUnlockBtn');
+if (openUnlockModalBtn) openUnlockModalBtn.addEventListener('click', openModal);
+if (closeUnlockModalX) closeUnlockModalX.addEventListener('click', closeModal);
+if (cancelUnlockBtn) cancelUnlockBtn.addEventListener('click', closeModal);
+if (unlockModal) unlockModal.addEventListener('click', (e) => { if (e.target === unlockModal) closeModal(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && unlockModal && !unlockModal.hidden) closeModal(); });
+if (confirmUnlockBtn) {
+  confirmUnlockBtn.addEventListener('click', () => {
+    if (hasWebView) {
+      sendHost('state.refresh');
+      sendHost('settings.get');
+      sendHost('pending.list');
+    }
+    closeModal();
+    notify('Lock state refreshed');
+  });
+}
 
-document.getElementById('saveSettingsBtn').addEventListener('click', () => {
-  const payload = {
-    positiveThreshold: parseFloat(inputThreshold.value),
-    confirmationCount: parseInt(inputConfirmCount.value, 10),
-    gracePeriodMs: parseInt(inputGraceMs.value, 10),
-    maxFrameAgeMs: parseInt(inputFrameAge.value, 10),
-    queueCapacity: parseInt(inputQueueCap.value, 10),
-    cpuThreadLimit: parseInt(inputCpuThreads.value, 10),
-    auditRetentionDays: parseInt(inputAuditDays.value, 10),
-    auditMaxEntries: parseInt(inputAuditMax.value, 10),
-    modelManifestPath: inputManifest.value.trim(),
-    startWithWindows: chkStartup.checked
-  };
-  if (hasWebView) {
-    sendHost('settings.save', payload);
-  } else {
-    notify(`Settings saved locally (threshold ${inputThreshold.value}, startup ${chkStartup.checked ? 'enabled' : 'disabled'})`);
-  }
-});
+const saveSettingsBtn = document.getElementById('saveSettingsBtn');
+if (saveSettingsBtn) {
+  saveSettingsBtn.addEventListener('click', () => {
+    const payload = {
+      positiveThreshold: parseFloat(inputThreshold ? inputThreshold.value : '0.50'),
+      confirmationCount: parseInt(inputConfirmCount ? inputConfirmCount.value : '3', 10),
+      gracePeriodMs: parseInt(inputGraceMs ? inputGraceMs.value : '3000', 10),
+      maxFrameAgeMs: parseInt(inputFrameAge ? inputFrameAge.value : '5000', 10),
+      queueCapacity: parseInt(inputQueueCap ? inputQueueCap.value : '4', 10),
+      cpuThreadLimit: parseInt(inputCpuThreads ? inputCpuThreads.value : '2', 10),
+      auditRetentionDays: parseInt(inputAuditDays ? inputAuditDays.value : '14', 10),
+      auditMaxEntries: parseInt(inputAuditMax ? inputAuditMax.value : '10000', 10),
+      modelManifestPath: inputManifest ? inputManifest.value.trim() : '',
+      startWithWindows: chkStartup ? chkStartup.checked : false
+    };
+    if (hasWebView) {
+      sendHost('settings.save', payload);
+    } else {
+      notify(`Settings saved in preview (threshold ${payload.positiveThreshold.toFixed(2)})`);
+    }
+  });
+}
 
-document.getElementById('reverifyBtn').addEventListener('click', () => {
-  const customPath = inputManifest.value.trim();
-  if (hasWebView) {
-    sendHost('settings.reverifyModel', { modelManifestPath: customPath });
-  } else {
-    document.getElementById('modelStatusTitle').textContent = 'Verified · Ready';
-    document.getElementById('modelStatusDesc').textContent = customPath ? `Custom manifest · ${customPath}` : 'Bundled model · model_verified';
-    notify('Model manifest verified successfully');
-  }
-});
+const reverifyBtn = document.getElementById('reverifyBtn');
+if (reverifyBtn) {
+  reverifyBtn.addEventListener('click', () => {
+    const customPath = inputManifest ? inputManifest.value.trim() : '';
+    if (hasWebView) {
+      sendHost('settings.reverifyModel', { modelManifestPath: customPath });
+    } else {
+      notify('Model re-verification requires the Windows desktop app');
+    }
+  });
+}
 
-document.getElementById('resetDefaultsBtn').addEventListener('click', () => {
-  inputThreshold.value = '0.50';
-  inputConfirmCount.value = '3';
-  inputGraceMs.value = '3000';
-  inputFrameAge.value = '5000';
-  inputQueueCap.value = '4';
-  inputCpuThreads.value = '2';
-  notify('Detection & processing values reset to defaults (0.50 threshold)');
-});
+const resetDefaultsBtn = document.getElementById('resetDefaultsBtn');
+if (resetDefaultsBtn) {
+  resetDefaultsBtn.addEventListener('click', () => {
+    if (inputThreshold) inputThreshold.value = '0.50';
+    if (inputConfirmCount) inputConfirmCount.value = '3';
+    if (inputGraceMs) inputGraceMs.value = '3000';
+    if (inputFrameAge) inputFrameAge.value = '5000';
+    if (inputQueueCap) inputQueueCap.value = '4';
+    if (inputCpuThreads) inputCpuThreads.value = '2';
+    notify('Detection & processing values reset to defaults (0.50 threshold)');
+  });
+}
 
-document.getElementById('refreshPendingBtn').addEventListener('click', () => {
-  if (hasWebView) sendHost('pending.list');
-  else notify('Pending cooldown queue refreshed (0 requests)');
-});
-document.getElementById('cancelSelectedBtn').addEventListener('click', () => {
-  if (!hasWebView) { notify('No pending cooldown request selected'); return; }
-  if (!selectedPendingId) { notify('Select a pending cooldown request first'); return; }
-  sendHost('pending.cancel', { requestId: selectedPendingId });
-});
-document.getElementById('applyReadyBtn').addEventListener('click', () => {
-  if (!hasWebView) { notify('No cooldown request is ready to apply'); return; }
-  if (!selectedPendingId) { notify('Select a ready cooldown request first'); return; }
-  sendHost('pending.apply', { requestId: selectedPendingId });
-});
+const refreshPendingBtn = document.getElementById('refreshPendingBtn');
+if (refreshPendingBtn) {
+  refreshPendingBtn.addEventListener('click', () => {
+    if (hasWebView) sendHost('pending.list');
+    else notify('Pending cooldown queue refreshed (preview)');
+  });
+}
 
-let toastTimer;
-function notify(msg) {
-  const toast = document.getElementById('toast');
-  toast.textContent = msg;
-  toast.hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { toast.hidden = true; }, 2600);
+const cancelSelectedBtn = document.getElementById('cancelSelectedBtn');
+if (cancelSelectedBtn) {
+  cancelSelectedBtn.addEventListener('click', () => {
+    if (!hasWebView) { notify('No pending cooldown request selected (preview)'); return; }
+    if (!selectedPendingId) { notify('Select a pending cooldown request first', 'warning'); return; }
+    sendHost('pending.cancel', { requestId: selectedPendingId });
+  });
+}
+
+const applyReadyBtn = document.getElementById('applyReadyBtn');
+if (applyReadyBtn) {
+  applyReadyBtn.addEventListener('click', () => {
+    if (!hasWebView) { notify('No cooldown request is ready to apply (preview)'); return; }
+    if (!selectedPendingId) { notify('Select a ready cooldown request first', 'warning'); return; }
+    sendHost('pending.apply', { requestId: selectedPendingId });
+  });
 }
 
 // Inbound host messages
@@ -1272,6 +1584,7 @@ if (hasWebView) {
         renderMonitoringSnapshot(msg.payload);
         break;
       case 'monitoring.singleCheck':
+        if (msg.payload?.output) appendLogEntry(msg.payload.output);
         if (msg.payload?.action) {
           notify(`Single check: ${msg.payload.action} (${msg.payload.reason || 'ok'})`);
         }
@@ -1280,7 +1593,7 @@ if (hasWebView) {
         renderSavedTargets(msg.payload?.items);
         break;
       case 'targets.discovered':
-        renderDiscoveredApps(msg.payload?.items);
+        renderDiscoveredApps(msg.payload?.items, msg.payload?.mode);
         break;
       case 'targets.browsed':
         if (msg.payload && !msg.payload.cancelled && msg.payload.executablePath) {
@@ -1291,7 +1604,7 @@ if (hasWebView) {
             windowCount: 0,
             instanceCount: 0
           });
-          renderDiscoveredApps(discoveredItems);
+          renderDiscoveredApps(discoveredItems, discoverMode);
           notify(`Selected executable: ${msg.payload.displayName || msg.payload.executablePath}`);
         }
         break;
@@ -1308,7 +1621,7 @@ if (hasWebView) {
         renderDiagnosticsStatus(msg.payload);
         break;
       case 'toast':
-        if (msg.payload?.message) notify(msg.payload.message);
+        if (msg.payload?.message) notify(msg.payload.message, msg.payload.level || 'info');
         break;
     }
   });
