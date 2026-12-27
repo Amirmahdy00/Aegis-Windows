@@ -466,9 +466,9 @@ public sealed class MainForm : Form
         var items = _config.Targets.Select(t => new
         {
             policyId = t.PolicyId,
-            displayName = t.DisplayName,
+            displayName = t.DisplayLabel,
             executablePath = t.NormalizedExecutablePath,
-            signerSubjectContains = t.ExpectedSignerSubject,
+            signerSubjectContains = t.RequiredSignerThumbprint,
             allowSingleProcessTermination = t.AllowSingleProcessTermination
         }).ToList();
 
@@ -486,11 +486,11 @@ public sealed class MainForm : Form
                 .Select(a => new
                 {
                     displayName = a.DisplayName,
-                    executablePath = a.ExecutablePath,
+                    executablePath = a.NormalizedExecutablePath,
                     processId = 0,
                     windowCount = 0,
                     instanceCount = 0,
-                    signer = a.Publisher
+                    signer = (string?)null
                 })
                 .ToList();
             SendBridgeMessage("targets.discovered", new { mode = "installed", items = installed });
@@ -499,8 +499,8 @@ public sealed class MainForm : Form
 
         var procs = _processEnumerator.EnumerateAccessibleProcesses();
         var grouped = procs
-            .Where(p => !string.IsNullOrWhiteSpace(p.ExecutablePath))
-            .GroupBy(p => p.ExecutablePath, StringComparer.OrdinalIgnoreCase)
+            .Where(p => !string.IsNullOrWhiteSpace(p.NormalizedPath))
+            .GroupBy(p => p.NormalizedPath, StringComparer.OrdinalIgnoreCase)
             .Select(g =>
             {
                 var first = g.First();
@@ -508,7 +508,9 @@ public sealed class MainForm : Form
                 {
                     try
                     {
-                        return _windowDiscovery.EnumerateTopLevelWindows(p.ProcessId).Count;
+                        return _windowDiscovery.EnumerateWindowsForProcess(p.ProcessId)
+                            .Count(w => w.IsVisible && !w.IsMinimized &&
+                                        ((w.Width == 0 && w.Height == 0) || (w.Width >= 100 && w.Height >= 100)));
                     }
                     catch
                     {
@@ -516,12 +518,13 @@ public sealed class MainForm : Form
                     }
                 });
 
+                var friendlyName = Path.GetFileNameWithoutExtension(first.NormalizedPath);
                 return new
                 {
-                    displayName = string.IsNullOrWhiteSpace(first.ProcessName)
-                        ? Path.GetFileNameWithoutExtension(first.ExecutablePath)
-                        : first.ProcessName,
-                    executablePath = first.ExecutablePath,
+                    displayName = string.IsNullOrWhiteSpace(friendlyName)
+                        ? first.NormalizedPath
+                        : friendlyName,
+                    executablePath = first.NormalizedPath,
                     processId = first.ProcessId,
                     windowCount,
                     instanceCount = g.Count(),
@@ -607,18 +610,19 @@ public sealed class MainForm : Form
 
         var policy = new TargetPolicy(
             PolicyId: policyId,
-            DisplayName: displayName,
+            DisplayLabel: displayName,
             NormalizedExecutablePath: normalizedPath,
-            ExpectedSignerSubject: signer,
+            RequiredSignerThumbprint: signer,
+            Enabled: true,
             AllowSingleProcessTermination: allowSingleTerminate);
 
         var updatedTargets = new List<TargetPolicy>(_config.Targets) { policy };
         var updated = _config with { Targets = updatedTargets };
 
-        var (valid, reason) = JsonConfigStore.Validate(updated);
-        if (!valid)
+        var validationError = JsonConfigStore.Validate(updated);
+        if (validationError is not null)
         {
-            SendToast($"Target validation failed: {reason}", "error");
+            SendToast($"Target validation failed: {validationError}", "error");
             return;
         }
 
@@ -627,7 +631,7 @@ public sealed class MainForm : Form
         AppendSessionLog($"TARGET-ADD: Added {policy.PolicyId} ({policy.NormalizedExecutablePath}).");
         PushTargetsList();
         PushStateSnapshot();
-        SendToast($"Added target: {policy.DisplayName}");
+        SendToast($"Added target: {policy.DisplayLabel}");
     }
 
     private void HandleTargetsRemove(JsonElement root)
@@ -721,11 +725,12 @@ public sealed class MainForm : Form
             StartLocal: startLocal,
             EndLocal: endLocal,
             DaysOfWeek: days,
+            TimeZoneId: TimeZoneInfo.Local.Id,
             Enabled: enabled,
             StartDate: startDate,
             EndDate: endDate);
 
-        if (existing is not null && TamperGuard.IsScheduleLoosening(existing.ToDomainWindow(), candidate.ToDomainWindow()))
+        if (existing is not null && TamperGuard.IsScheduleLoosening([existing.ToDomainWindow()], [candidate.ToDomainWindow()]))
         {
             if (!EnforceTamperGuard(TamperSensitiveAction.LoosenSchedule, $"Loosen schedule window '{windowId}'"))
                 return;
@@ -737,10 +742,10 @@ public sealed class MainForm : Form
         updatedWindows.Add(candidate);
 
         var updated = _config with { ScheduleWindows = updatedWindows };
-        var (valid, reason) = JsonConfigStore.Validate(updated);
-        if (!valid)
+        var validationError = JsonConfigStore.Validate(updated);
+        if (validationError is not null)
         {
-            SendToast($"Schedule validation failed: {reason}", "error");
+            SendToast($"Schedule validation failed: {validationError}", "error");
             return;
         }
 
@@ -832,17 +837,17 @@ public sealed class MainForm : Form
                 return;
             }
 
-            if (!EnforceTamperGuard(TamperSensitiveAction.ModifySettings, "Modify detection settings"))
+            if (!EnforceTamperGuard(TamperSensitiveAction.DisableProtection, "Modify detection settings"))
             {
                 PushSettingsData();
                 return;
             }
         }
 
-        var (valid, reason) = JsonConfigStore.Validate(updated);
-        if (!valid)
+        var validationError = JsonConfigStore.Validate(updated);
+        if (validationError is not null)
         {
-            SendToast($"Settings validation failed: {reason}", "error");
+            SendToast($"Settings validation failed: {validationError}", "error");
             return;
         }
 
@@ -857,7 +862,7 @@ public sealed class MainForm : Form
             try
             {
                 var exePath = Environment.ProcessPath ?? Application.ExecutablePath;
-                _startupHelper.SetEnabled(_config.StartWithWindows, $"\"{exePath}\" --autostart");
+                _startupHelper.SetEnabled(StartupRegistrationHelper.DefaultEntryName, exePath, _config.StartWithWindows, "--autostart");
             }
             catch (Exception ex)
             {
@@ -898,18 +903,23 @@ public sealed class MainForm : Form
         var items = isValid && state is not null
             ? state.PendingChanges.Select(p => new
             {
-                requestId = p.RequestId,
+                requestId = p.ChangeId.ToString("N"),
                 action = p.Action.ToString(),
                 targetId = p.TargetId,
                 requestedUtc = p.RequestedAtUtc.ToString("u"),
-                eligibleUtc = p.EligibleAtUtc.ToString("u"),
-                isReady = nowUtc >= p.EligibleAtUtc,
-                status = nowUtc >= p.EligibleAtUtc ? "Ready" : "Cooldown"
+                eligibleUtc = p.AppliesAtUtc.ToString("u"),
+                isReady = nowUtc >= p.AppliesAtUtc,
+                status = nowUtc >= p.AppliesAtUtc ? "Ready" : "Cooldown"
             }).ToList()
             : [];
 
         SendBridgeMessage("pending.list", new { items });
     }
+
+    private static bool MatchesPendingChangeId(Guid changeId, string requestId) =>
+        string.Equals(changeId.ToString("N"), requestId, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(changeId.ToString(), requestId, StringComparison.OrdinalIgnoreCase) ||
+        changeId.ToString("N").StartsWith(requestId, StringComparison.OrdinalIgnoreCase);
 
     private void HandlePendingCancel(JsonElement root)
     {
@@ -928,7 +938,7 @@ public sealed class MainForm : Form
         }
 
         var remaining = state.PendingChanges
-            .Where(p => !string.Equals(p.RequestId, requestId, StringComparison.OrdinalIgnoreCase))
+            .Where(p => !MatchesPendingChangeId(p.ChangeId, requestId))
             .ToList();
 
         if (remaining.Count == state.PendingChanges.Count)
@@ -961,21 +971,21 @@ public sealed class MainForm : Form
         }
 
         var target = state.PendingChanges
-            .FirstOrDefault(p => string.Equals(p.RequestId, requestId, StringComparison.OrdinalIgnoreCase));
+            .FirstOrDefault(p => MatchesPendingChangeId(p.ChangeId, requestId));
         if (target is null)
         {
             SendToast($"Pending request '{requestId}' not found.", "warning");
             return;
         }
 
-        if (DateTimeOffset.UtcNow < target.EligibleAtUtc)
+        if (DateTimeOffset.UtcNow < target.AppliesAtUtc)
         {
-            SendToast($"Request '{requestId}' is still in cooldown until {target.EligibleAtUtc:u}.", "warning");
+            SendToast($"Request '{requestId}' is still in cooldown until {target.AppliesAtUtc:u}.", "warning");
             return;
         }
 
         var remaining = state.PendingChanges
-            .Where(p => !string.Equals(p.RequestId, requestId, StringComparison.OrdinalIgnoreCase))
+            .Where(p => !MatchesPendingChangeId(p.ChangeId, requestId))
             .ToList();
         _tamperStateStore.Save(state with { PendingChanges = remaining });
         AppendSessionLog($"PENDING-APPLY: Marked eligible request {requestId} applied.");
