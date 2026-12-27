@@ -17,6 +17,16 @@ $publishArgs = @(
 
 Write-Host "Publishing Aegis.DesktopGui (Lite) to $OutputDir..."
 dotnet @publishArgs
+if ($LASTEXITCODE -ne 0) {
+    throw "dotnet publish failed for Aegis.DesktopGui with exit code $LASTEXITCODE."
+}
+
+# Verify Aegis.DesktopGui.exe is present in the published output for Inno Setup packaging.
+$guiExe = Join-Path $OutputDir "Aegis.DesktopGui.exe"
+if (-not (Test-Path $guiExe)) {
+    throw "Aegis.DesktopGui.exe was not found in published output ($OutputDir)."
+}
+Write-Host "Verified Aegis.DesktopGui.exe in published output."
 
 $watchdogPublishArgs = @(
     "publish",
@@ -29,6 +39,9 @@ $watchdogPublishArgs = @(
 
 Write-Host "Publishing Aegis.WatchdogService (Lite) to $OutputDir..."
 dotnet @watchdogPublishArgs
+if ($LASTEXITCODE -ne 0) {
+    throw "dotnet publish failed for Aegis.WatchdogService with exit code $LASTEXITCODE."
+}
 
 # Verify Aegis.WatchdogService.exe is present in the published output for Inno Setup packaging.
 $watchdogExe = Join-Path $OutputDir "Aegis.WatchdogService.exe"
