@@ -2,7 +2,7 @@
 ; Uses a distinct AppId and install path so Lite can run alongside the main Falconsai build.
 ; Requests Administrator elevation to install under Program Files, register AegisWindowsLiteWatchdog,
 ; and apply hardened NTFS ACLs (Standard Users Read & Execute only on install/policy dirs).
-; Includes an active-window uninstall guard (friction only, not administrator-proof).
+; Includes an active-window/cooldown fail-closed uninstall guard (friction only, not administrator-proof).
 
 #define MyAppName "Aegis-Windows Lite"
 #define MyAppVersion "0.1.0-lite-alpha"
@@ -32,34 +32,78 @@ Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 
 [Run]
-; Caveat: {localappdata} resolves to the elevated installer account's profile.
-; If installing via a separate Administrator account for a daily Standard User,
-; re-run Install-AegisService.ps1 with -HeartbeatPath "C:\Users\<DailyUser>\AppData\Local\AegisWindowsLite\heartbeat.json".
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Install-AegisService.ps1"" -BinaryPath ""{app}\Aegis.WatchdogService.exe"" -AgentExecutablePath ""{app}\Aegis.DesktopGui.exe"" -HeartbeatPath ""{localappdata}\AegisWindowsLite\heartbeat.json"" -ApplyHardenedAcls"; StatusMsg: "Installing and securing {#MyAppName} watchdog service..."; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Install-AegisService.ps1"" -Uninstall"; RunOnceId: "UninstallAegisWatchdog"; Flags: runhidden waituntilterminated
 
 [Code]
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+  ScriptPath: String;
+  WatchdogExe: String;
+  AgentExe: String;
+  HeartbeatFile: String;
+  Params: String;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    ScriptPath := ExpandConstant('{app}\Install-AegisService.ps1');
+    WatchdogExe := ExpandConstant('{app}\Aegis.WatchdogService.exe');
+    AgentExe := ExpandConstant('{app}\Aegis.DesktopGui.exe');
+    HeartbeatFile := ExpandConstant('{localappdata}\AegisWindowsLite\heartbeat.json');
+    Params := '-NoProfile -ExecutionPolicy Bypass -File "' + ScriptPath +
+              '" -BinaryPath "' + WatchdogExe +
+              '" -AgentExecutablePath "' + AgentExe +
+              '" -HeartbeatPath "' + HeartbeatFile +
+              '" -ApplyHardenedAcls';
+
+    if not Exec('powershell.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    begin
+      MsgBox('Aegis-Windows Lite could not launch PowerShell to install the watchdog service.' + #13#10 +
+             'Check C:\ProgramData\AegisWindowsLite\install.log and re-run Install-AegisService.ps1 from an elevated PowerShell prompt.',
+             mbError, MB_OK);
+    end
+    else if ResultCode <> 0 then
+    begin
+      MsgBox('Watchdog service installation returned an error (exit code ' + IntToStr(ResultCode) + ').' + #13#10 +
+             'See C:\ProgramData\AegisWindowsLite\install.log for details.',
+             mbError, MB_OK);
+    end;
+  end;
+end;
+
 function InitializeUninstall(): Boolean;
 var
   ResultCode: Integer;
   GuardScript: String;
 begin
-  Result := True;
+  // Fail closed by default: only allow uninstall if Uninstall-Guard.ps1 exists,
+  // runs cleanly, and exits with code 0.
+  Result := False;
   GuardScript := ExpandConstant('{app}\packaging\Uninstall-Guard.ps1');
-  if FileExists(GuardScript) then
+
+  if not FileExists(GuardScript) then
   begin
-    if Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + GuardScript + '" -CheckOnly', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-    begin
-      if ResultCode <> 0 then
-      begin
-        MsgBox('Aegis-Windows Lite cannot be uninstalled while an enforcement window is active.' + #13#10 +
-               'Wait until the window ends, or run packaging\Uninstall-Guard.ps1 -ForceAdminOverride from an elevated Administrator terminal.',
-               mbError, MB_OK);
-        Result := False;
-      end;
-    end;
+    MsgBox('Aegis-Windows Lite uninstall is blocked because the uninstall guard script is missing:' + #13#10 +
+           GuardScript + #13#10#13#10 +
+           'Reinstall Aegis-Windows Lite or perform recovery from an elevated Administrator terminal.',
+           mbError, MB_OK);
+  end
+  else if not Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + GuardScript + '" -CheckOnly', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    MsgBox('Aegis-Windows Lite uninstall is blocked because the uninstall guard could not be executed (fail-closed).',
+           mbError, MB_OK);
+  end
+  else if ResultCode = 0 then
+  begin
+    Result := True;
+  end
+  else
+  begin
+    MsgBox('Aegis-Windows Lite cannot be uninstalled while protection, an active schedule window, or a cooldown lock is in effect (guard exit code ' + IntToStr(ResultCode) + ').' + #13#10#13#10 +
+           'Wait until the window/cooldown ends, or run packaging\Uninstall-Guard.ps1 -ForceAdminOverride from an elevated Administrator terminal.',
+           mbError, MB_OK);
   end;
 end;
