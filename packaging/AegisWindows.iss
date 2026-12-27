@@ -21,6 +21,7 @@ OutputBaseFilename=Aegis-Windows-Lite-Setup
 Compression=lzma
 SolidCompression=yes
 UninstallDisplayIcon={app}\{#MyAppExeName}
+SetupIconFile=..\src\DesktopGui\Assets\aegis.ico
 
 [Files]
 Source: "..\artifacts\win-x64-lite\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
