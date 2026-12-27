@@ -6,12 +6,14 @@
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <RootNamespace>Aegis.DesktopGui</RootNamespace>
     <AssemblyName>Aegis.DesktopGui</AssemblyName>
+    <ApplicationIcon>Assets\aegis.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
   </ItemGroup>
   <ItemGroup>
     <Content Include="wwwroot\**\*" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\aegis.ico" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\SharedContracts\Aegis.SharedContracts.csproj" />
