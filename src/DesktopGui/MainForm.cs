@@ -77,6 +77,20 @@ public sealed class MainForm : Form
         MinimumSize = new Size(920, 620);
         StartPosition = FormStartPosition.CenterScreen;
 
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                var appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                if (appIcon is not null)
+                    Icon = appIcon;
+            }
+            catch
+            {
+                // Ignore icon extraction errors; executable resource remains embedded.
+            }
+        }
+
         Controls.Add(_webView);
 
         var trayMenu = new ContextMenuStrip();
