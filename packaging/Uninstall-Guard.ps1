@@ -64,13 +64,44 @@ function ConvertTo-DayOfWeekSet {
                 [void]$set.Add([System.DayOfWeek]$intVal)
             }
         } elseif ($d -is [string]) {
-            $parsed = [System.DayOfWeek]::Sunday
-            if ([Enum]::TryParse([System.DayOfWeek], $d.Trim(), $true, [ref]$parsed)) {
-                [void]$set.Add($parsed)
+            $trimmed = $d.Trim()
+            if (-not [string]::IsNullOrWhiteSpace($trimmed)) {
+                try {
+                    # Use 3-arg Enum::Parse + IsDefined for Windows PowerShell 5.1 (.NET Framework 4.x) compatibility.
+                    $parsed = [System.DayOfWeek][System.Enum]::Parse([System.DayOfWeek], $trimmed, $true)
+                    if ([System.Enum]::IsDefined([System.DayOfWeek], $parsed)) {
+                        [void]$set.Add($parsed)
+                    }
+                }
+                catch {
+                    # Ignore unrecognized day name strings; an empty set skips the window.
+                }
             }
         }
     }
     return $set
+}
+
+function ConvertTo-DateTimeOffsetUtc {
+    param($Value)
+    if ($Value -is [DateTimeOffset]) {
+        return $Value.ToUniversalTime()
+    }
+    if ($Value -is [DateTime]) {
+        if ($Value.Kind -eq [DateTimeKind]::Unspecified) {
+            return ([DateTimeOffset]::new([DateTime]::SpecifyKind($Value, [DateTimeKind]::Utc))).ToUniversalTime()
+        }
+        return ([DateTimeOffset]::new($Value)).ToUniversalTime()
+    }
+    $raw = [string]$Value
+    if ([string]::IsNullOrWhiteSpace($raw)) {
+        throw "Timestamp value is empty."
+    }
+    return [DateTimeOffset]::Parse(
+        $raw.Trim(),
+        [System.Globalization.CultureInfo]::InvariantCulture,
+        [System.Globalization.DateTimeStyles]::RoundtripKind
+    ).ToUniversalTime()
 }
 
 function Test-ScheduleWindowActiveNow {
@@ -92,10 +123,10 @@ function Test-ScheduleWindowActiveNow {
 
     $startTime = [TimeSpan]::Zero
     $endTime = [TimeSpan]::Zero
-    if (-not [TimeSpan]::TryParse($startRaw.Trim(), [ref]$startTime)) {
+    if (-not [TimeSpan]::TryParse($startRaw.Trim(), [System.Globalization.CultureInfo]::InvariantCulture, [ref]$startTime)) {
         throw "Invalid StartLocal '$startRaw' in schedule window."
     }
-    if (-not [TimeSpan]::TryParse($endRaw.Trim(), [ref]$endTime)) {
+    if (-not [TimeSpan]::TryParse($endRaw.Trim(), [System.Globalization.CultureInfo]::InvariantCulture, [ref]$endTime)) {
         throw "Invalid EndLocal '$endRaw' in schedule window."
     }
     if ($startTime -eq $endTime) {
@@ -220,9 +251,9 @@ foreach ($dir in $candidateDirs) {
             if (-not [string]::IsNullOrWhiteSpace($raw)) {
                 $hb = $raw | ConvertFrom-Json -ErrorAction Stop
                 $schedActive = Get-PropValue -Object $hb -Names @("ScheduleActive", "scheduleActive")
-                $lastRaw = [string](Get-PropValue -Object $hb -Names @("LastHeartbeatUtc", "lastHeartbeatUtc"))
-                if ($schedActive -eq $true -and -not [string]::IsNullOrWhiteSpace($lastRaw)) {
-                    $lastUtc = [DateTimeOffset]::Parse($lastRaw)
+                $lastRaw = Get-PropValue -Object $hb -Names @("LastHeartbeatUtc", "lastHeartbeatUtc")
+                if ($schedActive -eq $true -and $null -ne $lastRaw -and -not [string]::IsNullOrWhiteSpace([string]$lastRaw)) {
+                    $lastUtc = ConvertTo-DateTimeOffsetUtc -Value $lastRaw
                     $ageSeconds = ($nowUtc - $lastUtc).TotalSeconds
                     if ($ageSeconds -le $MaxHeartbeatAgeSeconds) {
                         $winId = [string](Get-PropValue -Object $hb -Names @("ActiveWindowId", "activeWindowId"))
@@ -284,9 +315,9 @@ foreach ($dir in $candidateDirs) {
                 $pending = Get-PropValue -Object $state -Names @("PendingChanges", "pendingChanges")
                 if ($null -ne $pending) {
                     foreach ($item in $pending) {
-                        $appliesRaw = [string](Get-PropValue -Object $item -Names @("AppliesAtUtc", "appliesAtUtc"))
-                        if (-not [string]::IsNullOrWhiteSpace($appliesRaw)) {
-                            $appliesAt = [DateTimeOffset]::Parse($appliesRaw)
+                        $appliesRaw = Get-PropValue -Object $item -Names @("AppliesAtUtc", "appliesAtUtc")
+                        if ($null -ne $appliesRaw -and -not [string]::IsNullOrWhiteSpace([string]$appliesRaw)) {
+                            $appliesAt = ConvertTo-DateTimeOffsetUtc -Value $appliesRaw
                             if ($nowUtc -lt $appliesAt) {
                                 $action = [string](Get-PropValue -Object $item -Names @("Action", "action"))
                                 Write-Host "UNINSTALL BLOCKED: Pending cooldown change '$action' in '$tamperPath' has not elapsed yet (eligible at $($appliesAt.ToString('O')))."
