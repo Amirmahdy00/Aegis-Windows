@@ -353,7 +353,7 @@ function renderStateSnapshot(snap) {
       timedLockCard.hidden = false;
       if (timedLockLabel) timedLockLabel.textContent = `Active timed lock · ${snap.activeWindowId}`;
       if (lockProgressFill) lockProgressFill.style.width = '100%';
-      if (lockProgressText) lockProgressText.textContent = 'Enforced';
+      if (lockProgressText) lockProgressText.textContent = 'Active';
     } else {
       timedLockCard.hidden = true;
     }
@@ -1470,6 +1470,7 @@ function updateDetectionLockUi(locked) {
     inputQueueCap,
     inputCpuThreads,
     inputManifest,
+    document.getElementById('reverifyBtn'),
     document.getElementById('resetDefaultsBtn')
   ];
   controls.forEach(el => {
@@ -1645,21 +1646,51 @@ if (confirmUnlockBtn) {
   });
 }
 
+function parseValidatedNumber(inputEl, label, { integer = false, min = -Infinity, max = Infinity } = {}) {
+  const raw = inputEl ? String(inputEl.value ?? '').trim() : '';
+  if (!raw) {
+    return { ok: false, error: `${label} cannot be blank.` };
+  }
+  const num = Number(raw);
+  if (!Number.isFinite(num)) {
+    return { ok: false, error: `${label} must be a valid number.` };
+  }
+  if (integer && !Number.isInteger(num)) {
+    return { ok: false, error: `${label} must be a whole number.` };
+  }
+  if (num < min || num > max) {
+    return { ok: false, error: `${label} must be between ${min} and ${max}.` };
+  }
+  return { ok: true, value: num };
+}
+
 const saveSettingsBtn = document.getElementById('saveSettingsBtn');
 if (saveSettingsBtn) {
   saveSettingsBtn.addEventListener('click', () => {
+    const checks = [
+      ['positiveThreshold', parseValidatedNumber(inputThreshold, 'Positive threshold', { min: 0.05, max: 1.0 })],
+      ['confirmationCount', parseValidatedNumber(inputConfirmCount, 'Confirmation count', { integer: true, min: 1, max: 20 })],
+      ['gracePeriodMs', parseValidatedNumber(inputGraceMs, 'Grace period (ms)', { integer: true, min: 0, max: 60000 })],
+      ['maxFrameAgeMs', parseValidatedNumber(inputFrameAge, 'Maximum frame age (ms)', { integer: true, min: 500, max: 60000 })],
+      ['queueCapacity', parseValidatedNumber(inputQueueCap, 'Queue capacity', { integer: true, min: 1, max: 32 })],
+      ['cpuThreadLimit', parseValidatedNumber(inputCpuThreads, 'CPU thread limit', { integer: true, min: 1, max: 16 })],
+      ['auditRetentionDays', parseValidatedNumber(inputAuditDays, 'Audit retention (days)', { integer: true, min: 1, max: 365 })],
+      ['auditMaxEntries', parseValidatedNumber(inputAuditMax, 'Audit max entries', { integer: true, min: 100, max: 100000 })]
+    ];
+
     const payload = {
-      positiveThreshold: parseFloat(inputThreshold ? inputThreshold.value : '0.50'),
-      confirmationCount: parseInt(inputConfirmCount ? inputConfirmCount.value : '3', 10),
-      gracePeriodMs: parseInt(inputGraceMs ? inputGraceMs.value : '3000', 10),
-      maxFrameAgeMs: parseInt(inputFrameAge ? inputFrameAge.value : '5000', 10),
-      queueCapacity: parseInt(inputQueueCap ? inputQueueCap.value : '4', 10),
-      cpuThreadLimit: parseInt(inputCpuThreads ? inputCpuThreads.value : '2', 10),
-      auditRetentionDays: parseInt(inputAuditDays ? inputAuditDays.value : '14', 10),
-      auditMaxEntries: parseInt(inputAuditMax ? inputAuditMax.value : '10000', 10),
       modelManifestPath: inputManifest ? inputManifest.value.trim() : '',
       startWithWindows: chkStartup ? chkStartup.checked : false
     };
+
+    for (const [key, result] of checks) {
+      if (!result.ok) {
+        notify(result.error, 'error');
+        return;
+      }
+      payload[key] = result.value;
+    }
+
     if (hasWebView) {
       sendHost('settings.save', payload);
     } else {
@@ -1752,9 +1783,13 @@ if (hasWebView) {
             windowCount: 0,
             instanceCount: 0
           });
+          selectedDiscoveredIndex = 0;
           renderDiscoveredApps(discoveredItems, discoverMode);
           notify(`Selected executable: ${msg.payload.displayName || msg.payload.executablePath}`);
         }
+        break;
+      case 'targets.resetSingleTerminate':
+        if (chkSingleTerminate) chkSingleTerminate.checked = !!msg.payload?.checkedState;
         break;
       case 'schedule.list':
         renderScheduleList(msg.payload);

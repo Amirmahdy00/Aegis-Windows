@@ -593,7 +593,10 @@ public sealed class MainForm : Form
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Warning);
             if (confirm != DialogResult.Yes)
+            {
                 allowSingleTerminate = false;
+                SendBridgeMessage("targets.resetSingleTerminate", new { checkedState = false });
+            }
         }
 
         var normalizedPath = PathNormalizer.NormalizeExecutablePath(exePath);
@@ -882,22 +885,72 @@ public sealed class MainForm : Form
         });
     }
 
+    private static bool TryReadRequiredDouble(JsonElement root, string name, double fallback, out double value, out string? error)
+    {
+        error = null;
+        if (!root.TryGetProperty(name, out var prop))
+        {
+            value = fallback;
+            return true;
+        }
+        if (prop.ValueKind == JsonValueKind.Number && prop.TryGetDouble(out var parsed) && double.IsFinite(parsed))
+        {
+            value = parsed;
+            return true;
+        }
+        value = fallback;
+        error = $"Field '{name}' must be a valid finite number.";
+        return false;
+    }
+
+    private static bool TryReadRequiredInt(JsonElement root, string name, int fallback, out int value, out string? error)
+    {
+        error = null;
+        if (!root.TryGetProperty(name, out var prop))
+        {
+            value = fallback;
+            return true;
+        }
+        if (prop.ValueKind == JsonValueKind.Number && prop.TryGetInt32(out var parsed))
+        {
+            value = parsed;
+            return true;
+        }
+        value = fallback;
+        error = $"Field '{name}' must be a valid whole number.";
+        return false;
+    }
+
     private void HandleSettingsSave(JsonElement root)
     {
         var manifest = GetOptionalString(root, "modelManifestPath")?.Trim();
         if (string.IsNullOrWhiteSpace(manifest))
             manifest = null;
 
+        if (!TryReadRequiredDouble(root, "positiveThreshold", _config.PositiveThresholdPlaceholder, out var threshold, out var numErr) ||
+            !TryReadRequiredInt(root, "confirmationCount", _config.ConfirmationCountPlaceholder, out var confirmCount, out numErr) ||
+            !TryReadRequiredInt(root, "gracePeriodMs", _config.GracePeriodMsPlaceholder, out var graceMs, out numErr) ||
+            !TryReadRequiredInt(root, "maxFrameAgeMs", _config.MaxFrameAgeMsPlaceholder, out var maxFrameAgeMs, out numErr) ||
+            !TryReadRequiredInt(root, "queueCapacity", _config.QueueCapacityPlaceholder, out var queueCap, out numErr) ||
+            !TryReadRequiredInt(root, "cpuThreadLimit", _config.CpuThreadLimitPlaceholder, out var cpuThreads, out numErr) ||
+            !TryReadRequiredInt(root, "auditRetentionDays", _config.AuditRetentionDaysPlaceholder, out var auditDays, out numErr) ||
+            !TryReadRequiredInt(root, "auditMaxEntries", _config.AuditMaxEntriesPlaceholder, out var auditMax, out numErr))
+        {
+            SendToast($"Settings validation failed: {numErr}", "error");
+            PushSettingsData();
+            return;
+        }
+
         var updated = _config with
         {
-            PositiveThresholdPlaceholder = GetOptionalDouble(root, "positiveThreshold", _config.PositiveThresholdPlaceholder),
-            ConfirmationCountPlaceholder = GetOptionalInt(root, "confirmationCount", _config.ConfirmationCountPlaceholder),
-            GracePeriodMsPlaceholder = GetOptionalInt(root, "gracePeriodMs", _config.GracePeriodMsPlaceholder),
-            MaxFrameAgeMsPlaceholder = GetOptionalInt(root, "maxFrameAgeMs", _config.MaxFrameAgeMsPlaceholder),
-            QueueCapacityPlaceholder = GetOptionalInt(root, "queueCapacity", _config.QueueCapacityPlaceholder),
-            CpuThreadLimitPlaceholder = GetOptionalInt(root, "cpuThreadLimit", _config.CpuThreadLimitPlaceholder),
-            AuditRetentionDaysPlaceholder = GetOptionalInt(root, "auditRetentionDays", _config.AuditRetentionDaysPlaceholder),
-            AuditMaxEntriesPlaceholder = GetOptionalInt(root, "auditMaxEntries", _config.AuditMaxEntriesPlaceholder),
+            PositiveThresholdPlaceholder = threshold,
+            ConfirmationCountPlaceholder = confirmCount,
+            GracePeriodMsPlaceholder = graceMs,
+            MaxFrameAgeMsPlaceholder = maxFrameAgeMs,
+            QueueCapacityPlaceholder = queueCap,
+            CpuThreadLimitPlaceholder = cpuThreads,
+            AuditRetentionDaysPlaceholder = auditDays,
+            AuditMaxEntriesPlaceholder = auditMax,
             ModelManifestPath = manifest,
             StartWithWindows = GetOptionalBool(root, "startWithWindows", _config.StartWithWindows)
         };
@@ -927,21 +980,21 @@ public sealed class MainForm : Form
 
         var startupChanged = updated.StartWithWindows != _config.StartWithWindows;
         var detectionChanged = HasDetectionSettingsChanged(updated);
-
-        _config = updated;
-        _configStore.Save(_config);
+        var startupRegistrationFailed = false;
 
         if (startupChanged && _startupHelper.IsSupported)
         {
             try
             {
                 var exePath = Environment.ProcessPath ?? Application.ExecutablePath;
-                _startupHelper.SetEnabled(StartupRegistrationHelper.DefaultEntryName, exePath, _config.StartWithWindows, "--autostart");
+                _startupHelper.SetEnabled(StartupRegistrationHelper.DefaultEntryName, exePath, updated.StartWithWindows, "--autostart");
             }
             catch (Exception ex)
             {
+                startupRegistrationFailed = true;
+                updated = updated with { StartWithWindows = _config.StartWithWindows };
                 AppendSessionLog($"STARTUP-REG-ERROR: {ex.Message}");
-                SendToast($"Saved, but startup registration failed: {ex.Message}", "warning");
+                SendToast($"Startup registration failed; keeping previous Start with Windows setting: {ex.Message}", "warning");
             }
         }
         else if (startupChanged)
@@ -949,23 +1002,50 @@ public sealed class MainForm : Form
             AppendSessionLog("STARTUP-REG: Skipped startup registration (not supported on this platform).");
         }
 
+        _config = updated;
+        _configStore.Save(_config);
+
         if (detectionChanged)
             ReloadClassifier();
 
         AppendSessionLog("SETTINGS-SAVE: Configuration saved locally.");
         PushSettingsData();
         PushStateSnapshot();
-        SendToast("Settings saved locally.");
+        if (!startupRegistrationFailed)
+            SendToast("Settings saved locally.");
     }
 
     private void HandleSettingsReverifyModel(JsonElement root)
     {
+        if (IsDetectionSettingsLocked())
+        {
+            SendToast("Cannot re-verify or change the model manifest while monitoring or a schedule window is active.", "warning");
+            PushSettingsData();
+            return;
+        }
+
+        if (!EnforceTamperGuard(TamperSensitiveAction.ModifySettings, "Re-verify model manifest"))
+        {
+            PushSettingsData();
+            return;
+        }
+
         var manifest = GetOptionalString(root, "modelManifestPath")?.Trim();
         if (string.IsNullOrWhiteSpace(manifest))
             manifest = null;
 
-        _config = _config with { ModelManifestPath = manifest };
+        var updated = _config with { ModelManifestPath = manifest };
+        var validationError = JsonConfigStore.Validate(updated);
+        if (validationError is not null)
+        {
+            SendToast($"Manifest validation failed: {validationError}", "error");
+            PushSettingsData();
+            return;
+        }
+
+        _config = updated;
         ReloadClassifier();
+        _configStore.Save(_config);
         PushSettingsData();
         PushStateSnapshot();
         SendToast(_classifier.IsModelReady
@@ -1704,17 +1784,18 @@ public sealed class MainForm : Form
 
         var selected = orchestrator.SelectCandidatesForTick(procs);
         EnforcementDecision last;
-        if (selected.Count > 0)
+        if (selected.Count == 0)
         {
-            last = await orchestrator.TickAsync(selected[0], nowUtc);
-            for (var i = 1; i < selected.Count && last.Action == EnforcementAction.None; i++)
-            {
-                last = await orchestrator.TickAsync(selected[i], nowUtc);
-            }
+            var noMatchMsg = $"Check completed at {nowUtc:O}\r\nNo running target processes matched.";
+            AppendSessionLog(noMatchMsg);
+            SendBridgeMessage("monitoring.singleCheck", new { output = noMatchMsg });
+            return;
         }
-        else
+
+        last = await orchestrator.TickAsync(selected[0], nowUtc);
+        for (var i = 1; i < selected.Count && last.Action == EnforcementAction.None; i++)
         {
-            last = await orchestrator.TickAsync(procs[0], nowUtc);
+            last = await orchestrator.TickAsync(selected[i], nowUtc);
         }
 
         var formatted = FormatCheckOutput("Check completed at", nowUtc, last, orchestrator.CurrentHealth, orchestrator.LastTelemetry);
