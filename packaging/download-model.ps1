@@ -52,7 +52,7 @@ for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
 
         $delay = $backoffSeconds[[Math]::Min($attempt - 1, $backoffSeconds.Count - 1)]
         $codeLabel = if ($null -ne $statusCode) { "HTTP $statusCode" } else { "transient error" }
-        Write-Warning "Attempt $attempt/$maxAttempts failed ($codeLabel: $msg). Retrying in ${delay}s..."
+        Write-Warning "Attempt $attempt/$maxAttempts failed (${codeLabel}: $msg). Retrying in ${delay}s..."
         Start-Sleep -Seconds $delay
     }
 }
