@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Aegis.SharedContracts;
@@ -23,9 +24,9 @@ public sealed record AegisUserConfig(
     public static AegisUserConfig CreateConservativeDefaults() => new(
         SchemaVersion: 1,
         IsPlaceholder: true,
-        PositiveThresholdPlaceholder: 0.85,
+        PositiveThresholdPlaceholder: 0.5,
         ConfirmationCountPlaceholder: 3,
-        GracePeriodMsPlaceholder: 3000,
+        GracePeriodMsPlaceholder: 0,
         MaxFrameAgeMsPlaceholder: 5000,
         QueueCapacityPlaceholder: 4,
         AuditRetentionDaysPlaceholder: 14,
@@ -43,16 +44,37 @@ public sealed record ScheduleWindowConfig(
     string EndLocal,
     List<DayOfWeek> DaysOfWeek,
     string TimeZoneId,
-    bool Enabled = true)
+    bool Enabled = true,
+    string? StartDate = null,
+    string? EndDate = null)
 {
     public ScheduleWindow ToDomainWindow()
     {
-        if (!TimeOnly.TryParseExact(StartLocal, "HH:mm", out var start))
+        if (!TimeOnly.TryParseExact(StartLocal, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var start))
             throw new FormatException($"Invalid StartLocal '{StartLocal}'. Expected HH:mm.");
-        if (!TimeOnly.TryParseExact(EndLocal, "HH:mm", out var end))
+        if (!TimeOnly.TryParseExact(EndLocal, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var end))
             throw new FormatException($"Invalid EndLocal '{EndLocal}'. Expected HH:mm.");
         if (start == end)
             throw new ArgumentException($"ScheduleWindow '{WindowId}' StartLocal and EndLocal cannot be equal.");
+
+        DateOnly? startDate = null;
+        if (!string.IsNullOrWhiteSpace(StartDate))
+        {
+            if (!DateOnly.TryParseExact(StartDate.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsedStartDate))
+                throw new FormatException($"Invalid StartDate '{StartDate}'. Expected yyyy-MM-dd.");
+            startDate = parsedStartDate;
+        }
+
+        DateOnly? endDate = null;
+        if (!string.IsNullOrWhiteSpace(EndDate))
+        {
+            if (!DateOnly.TryParseExact(EndDate.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsedEndDate))
+                throw new FormatException($"Invalid EndDate '{EndDate}'. Expected yyyy-MM-dd.");
+            endDate = parsedEndDate;
+        }
+
+        if (startDate is { } s && endDate is { } e && e < s)
+            throw new ArgumentException($"ScheduleWindow '{WindowId}' EndDate ({EndDate}) cannot be earlier than StartDate ({StartDate}).");
 
         return new ScheduleWindow(
             WindowId,
@@ -60,7 +82,9 @@ public sealed record ScheduleWindowConfig(
             end,
             DaysOfWeek.ToHashSet(),
             string.IsNullOrWhiteSpace(TimeZoneId) ? "UTC" : TimeZoneId,
-            Enabled);
+            Enabled,
+            startDate,
+            endDate);
     }
 }
 
@@ -153,7 +177,7 @@ public sealed class JsonConfigStore
         ArgumentNullException.ThrowIfNull(current);
         ArgumentNullException.ThrowIfNull(target);
 
-        var normalized = target.NormalizedExecutablePath.Trim().Replace('/', '\\').TrimEnd('\\').ToUpperInvariant();
+        var normalized = PathNormalizer.NormalizeExecutablePath(target.NormalizedExecutablePath);
         var updated = current.Targets
             .Where(t => !string.Equals(t.PolicyId, target.PolicyId, StringComparison.OrdinalIgnoreCase))
             .ToList();
