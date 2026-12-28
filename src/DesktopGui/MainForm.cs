@@ -454,6 +454,7 @@ public sealed class MainForm : Form
             tamperReasonCode = tamperReason,
             detectionSettingsLocked = IsDetectionSettingsLocked(),
             startWithWindows = _config.StartWithWindows,
+            language = JsonConfigStore.NormalizeLanguage(_config.Language),
             timeZoneId = TimeZoneInfo.Local.Id,
             timeZoneDisplayName = TimeZoneInfo.Local.DisplayName,
             configPath = _configPath
@@ -878,6 +879,7 @@ public sealed class MainForm : Form
             auditMaxEntries = _config.AuditMaxEntriesPlaceholder,
             modelManifestPath = _config.ModelManifestPath ?? string.Empty,
             startWithWindows = _config.StartWithWindows,
+            language = JsonConfigStore.NormalizeLanguage(_config.Language),
             detectionSettingsLocked = IsDetectionSettingsLocked(),
             modelReady = _classifier.IsModelReady,
             modelStatusReason = _classifier.StatusReason,
@@ -923,7 +925,9 @@ public sealed class MainForm : Form
 
     private void HandleSettingsSave(JsonElement root)
     {
-        var manifest = GetOptionalString(root, "modelManifestPath")?.Trim();
+        var manifest = root.TryGetProperty("modelManifestPath", out var manifestProp)
+            ? (manifestProp.ValueKind == JsonValueKind.String ? manifestProp.GetString()?.Trim() : null)
+            : _config.ModelManifestPath;
         if (string.IsNullOrWhiteSpace(manifest))
             manifest = null;
 
@@ -952,7 +956,8 @@ public sealed class MainForm : Form
             AuditRetentionDaysPlaceholder = auditDays,
             AuditMaxEntriesPlaceholder = auditMax,
             ModelManifestPath = manifest,
-            StartWithWindows = GetOptionalBool(root, "startWithWindows", _config.StartWithWindows)
+            StartWithWindows = GetOptionalBool(root, "startWithWindows", _config.StartWithWindows),
+            Language = JsonConfigStore.NormalizeLanguage(GetOptionalString(root, "language") ?? _config.Language)
         };
 
         if (HasDetectionSettingsChanged(updated))
