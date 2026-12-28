@@ -532,7 +532,7 @@ input[type="checkbox"]:checked {
 
     /* 2. Hero card & status text transitions */
     .hero-card-transition {
-      transition: background-color 220ms ease-out, border-color 220ms ease-out, color 200ms ease-out, box-shadow 220ms ease-out;
+      transition: background-color 220ms ease-out, border-color 200ms ease-out, color 200ms ease-out, box-shadow 220ms ease-out;
     }
     @keyframes heroStatusPop {
       0% { transform: scale(1.02); }
@@ -647,3 +647,32 @@ input[type="checkbox"]:checked {
     .modal-backdrop[data-state="closing"] { animation: backdropOut 160ms ease-in both; }
     .modal-backdrop[data-state="open"] .modal-box { animation: modalBoxIn 220ms cubic-bezier(0.22, 1, 0.36, 1) both; }
     .modal-backdrop[data-state="closing"] .modal-box { animation: modalBoxOut 160ms ease-in both; }
+
+/* 7. RTL / Persian support (technical content remains LTR for readability) */
+[dir="rtl"] body {
+  text-align: right;
+  font-family: "Segoe UI", Tahoma, "Vazirmatn", "Geist", system-ui, sans-serif;
+}
+[dir="rtl"] table th,
+[dir="rtl"] table td {
+  text-align: right;
+}
+[dir="rtl"] .text-right {
+  text-align: left;
+}
+[dir="rtl"] .log-view,
+[dir="rtl"] pre,
+[dir="rtl"] code,
+[dir="rtl"] .font-mono,
+[dir="rtl"] input[type="number"],
+[dir="rtl"] input[type="time"],
+[dir="rtl"] input[type="search"],
+[dir="rtl"] #input-manifest,
+[dir="rtl"] #inputSigner,
+[dir="rtl"] #windowId {
+  direction: ltr;
+  text-align: left;
+}
+[dir="rtl"] .nav-tab-btn {
+  flex-direction: row;
+}
