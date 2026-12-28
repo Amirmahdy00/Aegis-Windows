@@ -364,6 +364,7 @@ function renderStateSnapshot(snap) {
     footerLastRefresh.textContent = `· Last refresh: ${nowTime}`;
   }
 
+  if (typeof snap.language === 'string') applyLanguage(snap.language);
   updateDetectionLockUi(!!snap.detectionSettingsLocked);
 }
 
@@ -1447,6 +1448,94 @@ const cooldownTableBody = document.getElementById('cooldownTableBody');
 
 let selectedPendingId = null;
 
+// Internationalization (English / Persian RTL)
+const I18N = {
+  en: {
+    tabDashboard: 'Dashboard',
+    tabTargets: 'Targets',
+    tabSchedule: 'Schedule',
+    tabSettings: 'Settings',
+    statusHeading: 'Status & Health',
+    statusSub: 'Overview of protection, capture and model readiness.',
+    localBadge: 'Local processing · No cloud inference',
+    scheduleHeading: 'Protection Schedule',
+    saveWindow: 'Save Window',
+    removeWindow: 'Remove Selected Window',
+    removeTarget: 'Remove Selected Target',
+    savedTargetsHeading: 'Saved target policies',
+    configuredWindowsHeading: 'Configured windows',
+    detectionHeading: 'Detection & processing',
+    auditModelHeading: 'Audit & model',
+    startupLabel: 'Start with Windows (current user)',
+    saveSettings: 'Save Settings',
+    resetDefaults: 'Reset defaults',
+    refreshPending: 'Refresh Pending',
+    lockInfo: 'Lock Info',
+    languageLabel: 'Language / زبان',
+    languageSub: 'Display language & direction (LTR / RTL)',
+    langChanged: 'Language set to English'
+  },
+  fa: {
+    tabDashboard: 'داشبورد',
+    tabTargets: 'برنامه‌های هدف',
+    tabSchedule: 'زمان‌بندی',
+    tabSettings: 'تنظیمات',
+    statusHeading: 'وضعیت و سلامت',
+    statusSub: 'نمای کلی محافظت، تصویربرداری و آمادگی مدل.',
+    localBadge: 'پردازش محلی · بدون فضای ابری',
+    scheduleHeading: 'زمان‌بندی محافظت',
+    saveWindow: 'ذخیره بازه',
+    removeWindow: 'حذف بازه انتخاب‌شده',
+    removeTarget: 'حذف برنامه انتخاب‌شده',
+    savedTargetsHeading: 'سیاست‌های هدف ذخیره‌شده',
+    configuredWindowsHeading: 'بازه‌های پیکربندی‌شده',
+    detectionHeading: 'تشخیص و پردازش',
+    auditModelHeading: 'گزارش و مدل',
+    startupLabel: 'اجرا هنگام ورود به ویندوز',
+    saveSettings: 'ذخیره تنظیمات',
+    resetDefaults: 'بازنشانی پیش‌فرض',
+    refreshPending: 'بروزرسانی صف',
+    lockInfo: 'اطلاعات قفل',
+    languageLabel: 'زبان / Language',
+    languageSub: 'زبان نمایش و جهت صفحه (چپ‌به‌راست / راست‌به‌چپ)',
+    langChanged: 'زبان به فارسی تغییر کرد'
+  }
+};
+
+let currentLanguage = 'en';
+const selectLanguage = document.getElementById('select-language');
+
+function applyLanguage(lang) {
+  const normalized = String(lang || '').trim().toLowerCase() === 'fa' ? 'fa' : 'en';
+  currentLanguage = normalized;
+  document.documentElement.lang = normalized;
+  document.documentElement.dir = normalized === 'fa' ? 'rtl' : 'ltr';
+  if (selectLanguage && selectLanguage.value !== normalized) {
+    selectLanguage.value = normalized;
+  }
+  const dict = I18N[normalized] || I18N.en;
+  document.querySelectorAll('[data-i18n]').forEach(el => {
+    const key = el.getAttribute('data-i18n');
+    if (key && dict[key]) {
+      el.textContent = dict[key];
+    }
+  });
+}
+
+if (selectLanguage) {
+  selectLanguage.addEventListener('change', () => {
+    const nextLang = selectLanguage.value === 'fa' ? 'fa' : 'en';
+    applyLanguage(nextLang);
+    const dict = I18N[nextLang] || I18N.en;
+    if (hasWebView) {
+      sendHost('settings.save', { language: nextLang });
+    } else {
+      notify(dict.langChanged);
+    }
+  });
+}
+
+
 function setStartupToggleVisual(enabled) {
   if (chkStartup) chkStartup.checked = !!enabled;
   if (startupSwitch) startupSwitch.setAttribute('aria-checked', String(!!enabled));
@@ -1493,6 +1582,7 @@ function renderSettingsData(data) {
   if (inputAuditMax && typeof data.auditMaxEntries === 'number') inputAuditMax.value = String(data.auditMaxEntries);
   if (inputManifest && typeof data.modelManifestPath === 'string') inputManifest.value = data.modelManifestPath;
   setStartupToggleVisual(!!data.startWithWindows);
+  if (typeof data.language === 'string') applyLanguage(data.language);
 
   const modelStatusTitle = document.getElementById('modelStatusTitle');
   const modelStatusDesc = document.getElementById('modelStatusDesc');
@@ -1680,7 +1770,8 @@ if (saveSettingsBtn) {
 
     const payload = {
       modelManifestPath: inputManifest ? inputManifest.value.trim() : '',
-      startWithWindows: chkStartup ? chkStartup.checked : false
+      startWithWindows: chkStartup ? chkStartup.checked : false,
+      language: selectLanguage ? (selectLanguage.value === 'fa' ? 'fa' : 'en') : currentLanguage
     };
 
     for (const [key, result] of checks) {
