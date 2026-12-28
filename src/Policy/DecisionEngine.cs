@@ -21,7 +21,7 @@ public readonly record struct ConfirmationKey(
 /// - Fresh, distinct frames above threshold
 /// - Bounded sliding-window confirmation tracking (size = ConfirmationCount + 1)
 ///   with gradual decay strictly isolated per (PolicyId, Pid, CreationTimeUtc)
-/// - Immediate enforcement when GracePeriod <= 0, or grace period completion with revalidation
+/// - Immediate enforcement when GracePeriod &lt;= 0, or grace period completion with revalidation
 /// </summary>
 public sealed class DecisionEngine
 {
