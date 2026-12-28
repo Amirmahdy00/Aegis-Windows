@@ -19,7 +19,8 @@ public sealed record AegisUserConfig(
     List<ScheduleWindowConfig> ScheduleWindows,
     string? ModelManifestPath = null,
     int CpuThreadLimitPlaceholder = 2,
-    bool StartWithWindows = false)
+    bool StartWithWindows = false,
+    string Language = "en")
 {
     public static AegisUserConfig CreateConservativeDefaults() => new(
         SchemaVersion: 1,
@@ -35,7 +36,8 @@ public sealed record AegisUserConfig(
         ScheduleWindows: new List<ScheduleWindowConfig>(),
         ModelManifestPath: null,
         CpuThreadLimitPlaceholder: 2,
-        StartWithWindows: false);
+        StartWithWindows: false,
+        Language: "en");
 }
 
 public sealed record ScheduleWindowConfig(
@@ -114,6 +116,9 @@ public sealed class JsonConfigStore
 
     public string FilePath => _filePath;
 
+    public static string NormalizeLanguage(string? language) =>
+        string.Equals(language?.Trim(), "fa", StringComparison.OrdinalIgnoreCase) ? "fa" : "en";
+
     public ConfigLoadResult Load()
     {
         if (!File.Exists(_filePath))
@@ -133,6 +138,10 @@ public sealed class JsonConfigStore
             var config = JsonSerializer.Deserialize<AegisUserConfig>(json, SerializerOptions);
             if (config is null)
                 return new ConfigLoadResult(false, null, "config_null_fail_closed", "Deserialized configuration was null.");
+
+            var normalizedLanguage = NormalizeLanguage(config.Language);
+            if (!string.Equals(config.Language, normalizedLanguage, StringComparison.Ordinal))
+                config = config with { Language = normalizedLanguage };
 
             var validationError = Validate(config);
             if (validationError is not null)
@@ -247,6 +256,10 @@ public sealed class JsonConfigStore
             return "AuditMaxEntriesPlaceholder must be positive.";
         if (config.CpuThreadLimitPlaceholder <= 0)
             return "CpuThreadLimitPlaceholder must be positive.";
+        if (!string.IsNullOrWhiteSpace(config.Language) &&
+            !string.Equals(config.Language.Trim(), "en", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(config.Language.Trim(), "fa", StringComparison.OrdinalIgnoreCase))
+            return "Language must be 'en' or 'fa'.";
 
         foreach (var target in config.Targets)
         {
