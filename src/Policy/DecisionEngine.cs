@@ -17,23 +17,47 @@ public readonly record struct ConfirmationKey(
 /// <summary>
 /// Stateful enforcement decision engine requiring:
 /// - Active schedule window
-/// - Healthy classifier (fail closed on ModelUnavailable / Error)
+/// - Healthy classifier (fail closed on ModelUnavailable / Error / invalid score)
 /// - Fresh, distinct frames above threshold
-/// - Confirmation tracking strictly isolated per (PolicyId, Pid, CreationTimeUtc)
-/// - Grace period completion with revalidation
+/// - Bounded sliding-window confirmation tracking (size = ConfirmationCount + 1)
+///   with gradual decay strictly isolated per (PolicyId, Pid, CreationTimeUtc)
+/// - Immediate enforcement when GracePeriod <= 0, or grace period completion with revalidation
 /// </summary>
 public sealed class DecisionEngine
 {
     private sealed class InstanceDecisionState
     {
         public ProcessInstanceId? BoundInstance { get; set; }
+        public Queue<bool> RecentOutcomes { get; } = new();
         public int ConsecutivePositives { get; set; }
         public DateTimeOffset? GraceStartedAtUtc { get; set; }
         public HashSet<Guid> SeenFrameIds { get; } = new();
 
+        public void RecordOutcome(bool isPositive, int requiredConfirmations)
+        {
+            var effectiveRequired = Math.Max(1, requiredConfirmations);
+            var windowSize = effectiveRequired + 1;
+
+            RecentOutcomes.Enqueue(isPositive);
+            while (RecentOutcomes.Count > windowSize)
+            {
+                RecentOutcomes.Dequeue();
+            }
+
+            var positives = 0;
+            foreach (var outcome in RecentOutcomes)
+            {
+                if (outcome)
+                    positives++;
+            }
+
+            ConsecutivePositives = Math.Min(effectiveRequired, positives);
+        }
+
         public void Reset()
         {
             BoundInstance = null;
+            RecentOutcomes.Clear();
             ConsecutivePositives = 0;
             GraceStartedAtUtc = null;
             SeenFrameIds.Clear();
@@ -126,6 +150,17 @@ public sealed class DecisionEngine
                 FailClosed: true);
         }
 
+        if (!double.IsFinite(score.ConfidenceScore))
+        {
+            ResetInstance(policyId, score.InstanceId);
+            return new EnforcementDecision(
+                EnforcementAction.None,
+                null,
+                "invalid_score_fail_closed",
+                nowUtc,
+                FailClosed: true);
+        }
+
         if (nowUtc - score.CapturedAtUtc > _config.MaxFrameAge)
         {
             return new EnforcementDecision(EnforcementAction.None, null, "stale_frame_rejected", nowUtc, FailClosed: true);
@@ -150,29 +185,42 @@ public sealed class DecisionEngine
             state.SeenFrameIds.Add(score.FrameId);
         }
 
+        var requiredConfirmations = Math.Max(1, _config.ConfirmationCount);
+
         if (score.ConfidenceScore < _config.PositiveThreshold)
         {
-            state.Reset();
+            state.RecordOutcome(isPositive: false, requiredConfirmations);
+            if (state.ConsecutivePositives < requiredConfirmations)
+            {
+                state.GraceStartedAtUtc = null;
+            }
+            if (state.ConsecutivePositives == 0)
+            {
+                state.BoundInstance = null;
+            }
             return new EnforcementDecision(EnforcementAction.None, null, "below_threshold", nowUtc);
         }
 
         state.BoundInstance = score.InstanceId;
-        state.ConsecutivePositives++;
+        state.RecordOutcome(isPositive: true, requiredConfirmations);
 
-        if (state.ConsecutivePositives < _config.ConfirmationCount)
+        if (state.ConsecutivePositives < requiredConfirmations)
         {
             return new EnforcementDecision(EnforcementAction.None, state.BoundInstance, "awaiting_confirmation", nowUtc);
         }
 
-        if (state.GraceStartedAtUtc is null)
+        if (_config.GracePeriod > TimeSpan.Zero)
         {
-            state.GraceStartedAtUtc = nowUtc;
-            return new EnforcementDecision(EnforcementAction.None, state.BoundInstance, "grace_period_started", nowUtc);
-        }
+            if (state.GraceStartedAtUtc is null)
+            {
+                state.GraceStartedAtUtc = nowUtc;
+                return new EnforcementDecision(EnforcementAction.None, state.BoundInstance, "grace_period_started", nowUtc);
+            }
 
-        if (nowUtc - state.GraceStartedAtUtc.Value < _config.GracePeriod)
-        {
-            return new EnforcementDecision(EnforcementAction.None, state.BoundInstance, "grace_period_active", nowUtc);
+            if (nowUtc - state.GraceStartedAtUtc.Value < _config.GracePeriod)
+            {
+                return new EnforcementDecision(EnforcementAction.None, state.BoundInstance, "grace_period_active", nowUtc);
+            }
         }
 
         var allowTerminate = allowSingleProcessTerminationOverride ?? _config.AllowSingleProcessTermination;
