@@ -26,7 +26,7 @@ public sealed record AegisUserConfig(
         IsPlaceholder: true,
         PositiveThresholdPlaceholder: 0.5,
         ConfirmationCountPlaceholder: 3,
-        GracePeriodMsPlaceholder: 3000,
+        GracePeriodMsPlaceholder: 0,
         MaxFrameAgeMsPlaceholder: 5000,
         QueueCapacityPlaceholder: 4,
         AuditRetentionDaysPlaceholder: 14,
