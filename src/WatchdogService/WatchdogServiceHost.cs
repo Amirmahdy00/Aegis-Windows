@@ -61,7 +61,7 @@ public sealed record WatchdogServiceOptions(
     {
         var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         if (!string.IsNullOrWhiteSpace(localAppData))
-            return Path.Combine(localAppData, "AegisWindows", "heartbeat.json");
+            return Path.Combine(localAppData, "AegisWindowsLite", "heartbeat.json");
 
         return Path.Combine(AppContext.BaseDirectory, "heartbeat.json");
     }
