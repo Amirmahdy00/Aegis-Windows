@@ -104,7 +104,7 @@ try {
     }
 
     if ([string]::IsNullOrWhiteSpace($HeartbeatPath)) {
-        $HeartbeatPath = Join-Path $PolicyDir "heartbeat.json"
+        $HeartbeatPath = Join-Path $env:LOCALAPPDATA "AegisWindowsLite\heartbeat.json"
     } else {
         $HeartbeatPath = [System.IO.Path]::GetFullPath($HeartbeatPath)
     }
