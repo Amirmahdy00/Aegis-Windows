@@ -507,31 +507,36 @@ public sealed class MainForm : Form
             .GroupBy(p => p.NormalizedPath, StringComparer.OrdinalIgnoreCase)
             .Select(g =>
             {
-                var first = g.First();
-                var windowCount = g.Sum(p =>
+                var scored = g.Select(p =>
                 {
+                    int count;
                     try
                     {
-                        return _windowDiscovery.EnumerateWindowsForProcess(p.ProcessId)
-                            .Count(w => w.IsVisible && !w.IsMinimized &&
-                                        ((w.Width == 0 && w.Height == 0) || (w.Width >= 100 && w.Height >= 100)));
+                        count = _windowDiscovery.EnumerateWindowsForProcess(p.ProcessId)
+                            .Count(w => w.IsVisible &&
+                                        (w.IsMinimized ||
+                                         (w.Width == 0 && w.Height == 0) ||
+                                         (w.Width >= 100 && w.Height >= 100)));
                     }
                     catch
                     {
-                        return 0;
+                        count = 0;
                     }
-                });
+                    return (Process: p, Count: count);
+                }).ToList();
 
-                var friendlyName = Path.GetFileNameWithoutExtension(first.NormalizedPath);
+                var preferred = scored.OrderByDescending(x => x.Count).First().Process;
+                var windowCount = scored.Sum(x => x.Count);
+                var friendlyName = Path.GetFileNameWithoutExtension(preferred.NormalizedPath);
                 return new
                 {
                     displayName = string.IsNullOrWhiteSpace(friendlyName)
-                        ? first.NormalizedPath
+                        ? preferred.NormalizedPath
                         : friendlyName,
-                    executablePath = first.NormalizedPath,
-                    processId = first.ProcessId,
+                    executablePath = preferred.NormalizedPath,
+                    processId = preferred.ProcessId,
                     windowCount,
-                    instanceCount = g.Count(),
+                    instanceCount = scored.Count,
                     signer = (string?)null
                 };
             })
@@ -830,6 +835,8 @@ public sealed class MainForm : Form
         _config = updated;
         _configStore.Save(_config);
         AppendSessionLog($"SCHEDULE-SAVE: Saved window '{windowId}' ({startLocal}-{endLocal}).");
+        if (_monitoringHost is { IsRunning: true })
+            _ = ReloadRunningMonitoringForScheduleChangeAsync();
         PushScheduleList();
         PushStateSnapshot();
         SendToast($"Saved schedule window: {windowId}");
@@ -859,6 +866,8 @@ public sealed class MainForm : Form
 
         _config = _config with { ScheduleWindows = remaining };
         _configStore.Save(_config);
+        if (_monitoringHost is { IsRunning: true })
+            _ = ReloadRunningMonitoringForScheduleChangeAsync();
         AppendSessionLog($"SCHEDULE-REMOVE: Removed window '{windowId}'.");
         PushScheduleList();
         PushStateSnapshot();
@@ -1606,7 +1615,8 @@ public sealed class MainForm : Form
         _monitoringHost.SnapshotUpdated += OnMonitoringSnapshot;
         _monitoringHost.Start();
 
-        var scheduleActiveNow = EvaluateScheduleActiveNow();
+        var eval = BuildScheduleEngine().Evaluate(DateTimeOffset.UtcNow);
+        var scheduleActiveNow = eval.IsActive;
         _wasScheduleActiveInSession = scheduleActiveNow;
         _isAutoExitingAfterSchedule = false;
 
@@ -1617,7 +1627,7 @@ public sealed class MainForm : Form
                 ProcessId: Environment.ProcessId,
                 LastHeartbeatUtc: nowUtc,
                 ScheduleActive: scheduleActiveNow,
-                ActiveWindowId: null,
+                ActiveWindowId: eval.ActiveWindowId,
                 Version: "lite"));
             _lastHeartbeatUtc = nowUtc;
         }
@@ -1626,10 +1636,40 @@ public sealed class MainForm : Form
             // Best-effort initial heartbeat; MonitoringHost continues refreshing every tick.
         }
 
+        if (!scheduleActiveNow)
+        {
+            var standbyMsg = $"Monitoring loop started in standby — schedule is not active right now ({eval.ReasonCode}).";
+            AppendSessionLog($"SCHEDULE-STANDBY: {standbyMsg}");
+            SendToast(standbyMsg, "warning");
+        }
+
         var state = _classifier.IsModelReady ? TrayBadgeState.ActiveHealthy : TrayBadgeState.DegradedFailClosed;
-        var label = _classifier.IsModelReady ? "Active" : "Active (Fail-Closed)";
+        var label = !_classifier.IsModelReady
+            ? "Active (Fail-Closed)"
+            : scheduleActiveNow
+                ? "Active"
+                : $"Waiting ({eval.ReasonCode})";
         UpdateTrayBadge(state, $"Aegis-Windows ({label})");
         PushStateSnapshot();
+    }
+
+    private async Task ReloadRunningMonitoringForScheduleChangeAsync()
+    {
+        if (_monitoringHost is not { IsRunning: true })
+            return;
+
+        var host = _monitoringHost;
+        _monitoringHost = null;
+        try
+        {
+            await host.StopAsync();
+        }
+        catch
+        {
+            // Best-effort stop before restarting with the updated schedule.
+        }
+
+        StartMonitoring();
     }
 
     private async Task PauseMonitoringAsync()
