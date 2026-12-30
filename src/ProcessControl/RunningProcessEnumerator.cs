@@ -1,6 +1,8 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using Aegis.SharedContracts;
 
 namespace Aegis.ProcessControl;
@@ -12,11 +14,14 @@ public interface IProcessEnumerator
 
 /// <summary>
 /// Read-only enumerator of running processes returning strong ProcessInstanceId metadata.
+/// Uses QueryFullProcessImageNameW as a fallback when Process.MainModule is inaccessible.
 /// Performs best-effort Authenticode signer thumbprint inspection and friendly name lookup on Windows.
 /// Gracefully skips elevated, protected, or exited processes without failing.
 /// </summary>
 public sealed class RunningProcessEnumerator : IProcessEnumerator
 {
+    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+
     public IReadOnlyList<ProcessInstanceId> EnumerateAccessibleProcesses()
     {
         var results = new List<ProcessInstanceId>();
@@ -36,11 +41,11 @@ public sealed class RunningProcessEnumerator : IProcessEnumerator
             try
             {
                 var pid = proc.Id;
-                var startTimeUtc = proc.StartTime.ToUniversalTime();
-                var path = proc.MainModule?.FileName;
+                var path = TryGetExecutablePath(proc);
                 if (string.IsNullOrWhiteSpace(path))
                     continue;
 
+                var startTimeUtc = TryGetStartTimeUtc(proc);
                 var normalized = path.Trim().Replace('/', '\\').TrimEnd('\\').ToUpperInvariant();
                 var signerThumbprint = TryReadSignerThumbprint(path);
                 results.Add(new ProcessInstanceId(pid, new DateTimeOffset(startTimeUtc, TimeSpan.Zero), normalized, signerThumbprint));
@@ -57,6 +62,74 @@ public sealed class RunningProcessEnumerator : IProcessEnumerator
 
         return results.OrderBy(p => p.ProcessId).ToList();
     }
+
+    private static string? TryGetExecutablePath(Process proc)
+    {
+        try
+        {
+            var path = proc.MainModule?.FileName;
+            if (!string.IsNullOrWhiteSpace(path))
+                return path;
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or UnauthorizedAccessException or NotSupportedException)
+        {
+            // Fall through to QueryFullProcessImageNameW on Windows.
+        }
+
+        if (!OperatingSystem.IsWindows())
+            return null;
+
+        return TryQueryFullProcessImageName(proc.Id);
+    }
+
+    private static DateTime TryGetStartTimeUtc(Process proc)
+    {
+        try
+        {
+            return proc.StartTime.ToUniversalTime();
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return DateTime.UnixEpoch;
+        }
+    }
+
+    private static string? TryQueryFullProcessImageName(int processId)
+    {
+        if (processId <= 0)
+            return null;
+
+        var handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, bInheritHandle: false, processId);
+        if (handle == IntPtr.Zero)
+            return null;
+
+        try
+        {
+            var capacity = 1024;
+            var buffer = new StringBuilder(capacity);
+            if (QueryFullProcessImageNameW(handle, 0, buffer, ref capacity) && capacity > 0)
+                return buffer.ToString(0, capacity);
+
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            CloseHandle(handle);
+        }
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool QueryFullProcessImageNameW(IntPtr hProcess, int dwFlags, StringBuilder lpExeName, ref int lpdwSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
 
     public static string GetFriendlyDisplayName(string executablePath)
     {
